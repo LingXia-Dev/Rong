@@ -107,6 +107,14 @@ pub(crate) fn check() -> Result<usize, String> {
             matches!(canonical_zone(bad), Err(TzError::InvalidName(_))),
         )?;
     }
+    // HarmonyOS: the zone `Intl` defaults to is the device's, as ICU reports it.
+    #[cfg(target_env = "ohos")]
+    if let Some(device) = crate::icu_system_zone() {
+        expect(
+            "the system zone is the device's (ICU)",
+            crate::system_zone().as_deref() == Some(device.as_str()),
+        )?;
+    }
     Ok(passed)
 }
 

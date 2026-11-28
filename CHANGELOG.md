@@ -56,6 +56,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `intl`. Its V8 is built without ICU: no `Intl`, `toLocaleString` ignores
   the locale, `localeCompare` compares code units. `init` leaves a JSVM with
   its own `Intl` alone.
+- On HarmonyOS, the zone `Intl` defaults to is the device setting, read from
+  the system ICU first. Before, the process environment won: a bare `CST`
+  resolved to US Central, so 02:05 UTC printed as 20:05 on a device set to
+  Asia/Shanghai.
 
 ### JSVM
 
