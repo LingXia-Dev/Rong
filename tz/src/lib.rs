@@ -615,13 +615,23 @@ pub fn instant_from_wall_clock(name: &str, fields: WallClock) -> Result<i64, TzE
     }
 }
 
-/// The system's own zone, if it has an IANA name. On HarmonyOS the sandbox
-/// hides `/etc/localtime`; the system ICU follows the device setting.
+/// The system's own zone, if it has an IANA name. On HarmonyOS the system
+/// ICU is asked first: it follows the device setting, while the process
+/// environment can name a bare abbreviation such as `CST` that the tz
+/// database reads as US Central.
 pub fn system_zone() -> Option<String> {
-    TimeZone::try_system()
-        .ok()
-        .and_then(|tz| tz.iana_name().map(str::to_string))
-        .or_else(icu_system_zone)
+    first_zone(icu_system_zone, || {
+        TimeZone::try_system()
+            .ok()
+            .and_then(|tz| tz.iana_name().map(str::to_string))
+    })
+}
+
+fn first_zone(
+    icu: impl FnOnce() -> Option<String>,
+    environment: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    icu().or_else(environment)
 }
 
 fn icu_system_zone() -> Option<String> {
@@ -645,3 +655,20 @@ pub fn check_cases() -> Result<usize, String> {
 }
 
 mod cases;
+
+#[cfg(test)]
+mod system_zone_tests {
+    #[test]
+    fn the_system_icu_outranks_the_environment() {
+        let icu = || Some("Asia/Shanghai".to_string());
+        let environment = || Some("CST".to_string());
+        assert_eq!(
+            super::first_zone(icu, environment).as_deref(),
+            Some("Asia/Shanghai")
+        );
+        assert_eq!(
+            super::first_zone(|| None, environment).as_deref(),
+            Some("CST")
+        );
+    }
+}
