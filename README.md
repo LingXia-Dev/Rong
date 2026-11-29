@@ -167,8 +167,9 @@ cargo run -p rong_cli
 ```
 
 Enable `intl` to add ECMA-402 `Intl` where the engine has none (QuickJS, and
-HarmonyOS's JSVM, a V8 built without ICU): `rong::intl` gives a context its
-locale data, the engine's `intl::init` installs it. Enable `quickjs-jit` to add the optional Cranelift baseline JIT compiler
+HarmonyOS's JSVM, a V8 built without ICU): `rong::intl::install(ctx, data,
+settings)` installs it on the primary engine and leaves an engine's own `Intl`
+alone. Enable `quickjs-jit` to add the optional Cranelift baseline JIT compiler
 (`rong::quickjs::jit`, active on `x86_64` and `aarch64` except iOS). Both are
 off by default so pure-interpreter builds carry zero extra code or hook overhead.
 
