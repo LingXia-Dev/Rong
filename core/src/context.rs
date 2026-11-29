@@ -1033,6 +1033,15 @@ impl<C: JSContextImpl> JSContext<C> {
         self.task_registry().shutdown().await;
     }
 
+    /// Run every service's [`JSContextService::on_shutdown`] now, without waiting for the last
+    /// lifecycle owner to drop. A host tearing a context down calls this so resources such as an
+    /// open database close at a known point, even when an engine keeps an owner alive until its
+    /// garbage collector finalizes it. Later service lookups return `None`; the owner drop then
+    /// skips the services. Idempotent.
+    pub fn shutdown_services(&self) {
+        self.rc.services.shutdown();
+    }
+
     /// Open a task scope and make it current.
     ///
     /// Every host promise created from now on — `Promise::from_future`, which

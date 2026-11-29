@@ -150,3 +150,41 @@ fn owned_context_clone_keeps_lifecycle_alive() {
         Ok(())
     });
 }
+
+#[derive(Clone)]
+struct CountingContextService {
+    shutdowns: Arc<AtomicUsize>,
+}
+
+impl JSContextService for CountingContextService {
+    fn on_shutdown(&self) {
+        self.shutdowns.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn shutdown_services_closes_services_while_an_owner_lives_and_only_once() {
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let counted = shutdowns.clone();
+    let seen = shutdowns.clone();
+    run(move |ctx| {
+        ctx.set_service(CountingContextService { shutdowns: counted });
+        // An owner kept past teardown, as an engine that finalizes late keeps one.
+        let kept = ctx.clone();
+        ctx.shutdown_services();
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "closed before the owners drop"
+        );
+        assert!(ctx.get_service::<CountingContextService>().is_none());
+        ctx.shutdown_services();
+        drop(kept);
+        Ok(())
+    });
+    assert_eq!(
+        shutdowns.load(Ordering::SeqCst),
+        1,
+        "the owner drop does not close it again"
+    );
+}
