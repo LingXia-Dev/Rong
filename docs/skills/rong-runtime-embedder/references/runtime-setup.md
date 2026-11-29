@@ -15,8 +15,9 @@ Engine features:
 
 - `quickjs`: bundled QuickJS engine with native hard interruption.
 - `intl`: opt-in ECMA-402 `Intl` for engines without one, QuickJS and
-  HarmonyOS's JSVM (data and settings via `rong::intl`, installed with
-  `rong::quickjs::intl::init` or `rong::jsvm::intl::init`).
+  HarmonyOS's JSVM. `rong::intl::install(ctx, || data, settings)` installs it
+  on the primary engine; an engine with its own `Intl` keeps it and the data
+  is never loaded.
   `intl-bundled-tzdb` adds a tz database copy on Android and HarmonyOS.
 - `quickjs-jit`: opt-in Cranelift baseline JIT for QuickJS (`rong::quickjs::jit`,
   supported on `x86_64` and `aarch64` excluding iOS; activate per runtime via

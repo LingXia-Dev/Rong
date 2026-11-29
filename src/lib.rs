@@ -100,20 +100,38 @@ pub mod quickjs {
 }
 
 /// ECMA-402 `Intl` for the engines that have none (the `intl` feature): its
-/// locale data and settings. Each engine's `intl::init` installs it:
-/// `rong::quickjs::intl::init`, `rong::jsvm::intl::init`.
+/// locale data and settings. [`intl::install`] puts it on the primary engine;
+/// `rong::quickjs::intl::init` and `rong::jsvm::intl::init` put it on a
+/// context of that engine beside another.
 #[cfg(feature = "intl")]
 pub mod intl {
     pub use rong_intl::{
         HourCycle, ICU4X_VERSION, IntlData, IntlSettings, configure, set_reporter, set_settings,
         settings,
     };
+
+    /// Gives `ctx` rong's `Intl` over `data`, with `settings` as its defaults.
+    /// An engine with an `Intl` of its own keeps it: `data` is not called and
+    /// [`set_settings`] then changes nothing.
+    #[cfg(any(feature = "quickjs", feature = "jscore", feature = "jsvm"))]
+    pub fn install(
+        ctx: &crate::JSContext,
+        data: impl FnOnce() -> crate::JSResult<IntlData>,
+        settings: IntlSettings,
+    ) -> crate::JSResult<()> {
+        if ctx.global().has_property("Intl")? {
+            return Ok(());
+        }
+        configure(ctx, data()?, settings);
+        rong_intl::init::<crate::RongJS>(ctx)
+    }
 }
 
-#[cfg(all(feature = "intl", not(any(feature = "quickjs", feature = "jsvm"))))]
-compile_error!(
-    "the `rong` feature `intl` gives QuickJS and JSVM an `Intl`; enable `quickjs` or `jsvm` too. JavaScriptCore has its own."
-);
+#[cfg(all(
+    feature = "intl",
+    not(any(feature = "quickjs", feature = "jscore", feature = "jsvm"))
+))]
+compile_error!("the `rong` feature `intl` needs an engine: enable `quickjs`, `jscore` or `jsvm`.");
 
 #[cfg(all(feature = "quickjs-jit", not(feature = "quickjs")))]
 compile_error!(
