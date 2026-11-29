@@ -247,12 +247,31 @@ unsafe extern "C" fn promise_reject_handler(
 
 static JSVM_INIT: Once = Once::new();
 
+/// Stack for the threads rong runs JSVM on.
+const THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+/// V8's JS stack limit below where a VM is created, in KiB. V8's own default (under 1 MiB)
+/// fits Rust's 2 MiB thread, but a debug build polls host futures over a MiB below the VM's
+/// creation point, and the first JS call then trips the limit. This keeps 1 MiB of the
+/// thread for native frames beneath JS.
+const JS_STACK_KIB: usize = THREAD_STACK_BYTES / 1024 - 1024;
+
 fn ensure_jsvm_initialized() {
     JSVM_INIT.call_once(|| {
+        // V8 reads flags from argv[1..]; argv[0] stands for the program name.
+        let mut flags = [
+            std::ffi::CString::new("rong").unwrap(),
+            std::ffi::CString::new(format!("--stack-size={JS_STACK_KIB}")).unwrap(),
+        ];
+        let mut argv: Vec<*mut std::os::raw::c_char> = flags
+            .iter_mut()
+            .map(|flag| flag.as_ptr() as *mut std::os::raw::c_char)
+            .chain(std::iter::once(ptr::null_mut()))
+            .collect();
+        let mut argc = flags.len() as std::os::raw::c_int;
         let init_options = jsvm::JSVM_InitOptions {
             externalReferences: ptr::null(),
-            argc: ptr::null_mut(),
-            argv: ptr::null_mut(),
+            argc: &mut argc,
+            argv: argv.as_mut_ptr(),
             removeFlags: false,
         };
 
@@ -291,6 +310,9 @@ pub struct JSVMRuntime {
 impl JSRuntimeImpl for JSVMRuntime {
     type RawRuntime = jsvm::JSVM_VM;
     type Context = JSVMContext;
+
+    // The JS stack limit is set to match (see `JS_STACK_KIB`).
+    const THREAD_STACK_SIZE: Option<usize> = Some(THREAD_STACK_BYTES);
 
     fn new() -> Self {
         ensure_jsvm_initialized();
