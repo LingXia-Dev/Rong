@@ -64,6 +64,9 @@ pub enum Op {
     SetVarRef(u16),
 
     // Global variables
+    PushAtomValue(u32),
+    PushEmptyString,
+    Typeof,
     GetVar(u32),
     GetVarUndef(u32),
     PutVar(u32),
@@ -208,7 +211,9 @@ impl Op {
             | Op::GetArg(_)
             | Op::GetVarRef(_)
             | Op::GetVar(_)
-            | Op::GetVarUndef(_) => (0, 1),
+            | Op::GetVarUndef(_)
+            | Op::PushAtomValue(_)
+            | Op::PushEmptyString => (0, 1),
             Op::GetLoc0Loc1 => (0, 2),
             Op::Drop
             | Op::PutLoc(_)
@@ -235,6 +240,7 @@ impl Op {
             | Op::Inc
             | Op::Dec
             | Op::Not
+            | Op::Typeof
             | Op::LNot
             | Op::IsUndefined
             | Op::IsNull
@@ -484,6 +490,11 @@ pub fn decode_bytecode(
             x if x == sys::QJSJitOp_QJS_OP_post_inc as u32 => (Op::PostInc, 1),
             x if x == sys::QJSJitOp_QJS_OP_post_dec as u32 => (Op::PostDec, 1),
             x if x == sys::QJSJitOp_QJS_OP_not as u32 => (Op::Not, 1),
+            x if x == sys::QJSJitOp_QJS_OP_typeof as u32 => (Op::Typeof, 1),
+            x if x == sys::QJSJitOp_QJS_OP_push_atom_value as u32 => {
+                (Op::PushAtomValue(read_u32(buf, pc + 1)?), 5)
+            }
+            x if x == sys::QJSJitOp_QJS_OP_push_empty_string as u32 => (Op::PushEmptyString, 1),
             x if x == sys::QJSJitOp_QJS_OP_lnot as u32 => (Op::LNot, 1),
             x if x == sys::QJSJitOp_QJS_OP_is_undefined as u32 => (Op::IsUndefined, 1),
             x if x == sys::QJSJitOp_QJS_OP_is_null as u32 => (Op::IsNull, 1),

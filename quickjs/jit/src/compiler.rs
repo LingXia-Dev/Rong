@@ -69,6 +69,8 @@ struct Helpers {
     binary_slow: FuncId,
     unary_slow: FuncId,
     post_inc_slow: FuncId,
+    push_atom_value: FuncId,
+    push_empty_string: FuncId,
     get_var: FuncId,
     get_var_undef: FuncId,
     put_var: FuncId,
@@ -165,6 +167,14 @@ impl CraneliftBackend {
         builder.symbol("QJS_JitBinarySlow", sys::QJS_JitBinarySlow as *const u8);
         builder.symbol("QJS_JitUnarySlow", sys::QJS_JitUnarySlow as *const u8);
         builder.symbol("QJS_JitPostIncSlow", sys::QJS_JitPostIncSlow as *const u8);
+        builder.symbol(
+            "QJS_JitPushAtomValue",
+            sys::QJS_JitPushAtomValue as *const u8,
+        );
+        builder.symbol(
+            "QJS_JitPushEmptyString",
+            sys::QJS_JitPushEmptyString as *const u8,
+        );
         builder.symbol("QJS_JitGetVar", sys::QJS_JitGetVar as *const u8);
         builder.symbol("QJS_JitGetVarUndef", sys::QJS_JitGetVarUndef as *const u8);
         builder.symbol("QJS_JitPutVar", sys::QJS_JitPutVar as *const u8);
@@ -267,6 +277,18 @@ impl CraneliftBackend {
                 &mut module,
                 "QJS_JitPostIncSlow",
                 &[ptr_ty, types::I32, ptr_ty, ptr_ty, ptr_ty],
+                Some(types::I32),
+            )?,
+            push_atom_value: decl(
+                &mut module,
+                "QJS_JitPushAtomValue",
+                &[ptr_ty, types::I32, ptr_ty],
+                Some(types::I32),
+            )?,
+            push_empty_string: decl(
+                &mut module,
+                "QJS_JitPushEmptyString",
+                &[ptr_ty, ptr_ty],
                 Some(types::I32),
             )?,
             get_var: decl(
@@ -417,6 +439,12 @@ impl CraneliftBackend {
         let f_post_inc_slow = self
             .module
             .declare_func_in_func(self.helpers.post_inc_slow, &mut ctx.func);
+        let f_push_atom_value = self
+            .module
+            .declare_func_in_func(self.helpers.push_atom_value, &mut ctx.func);
+        let f_push_empty_string = self
+            .module
+            .declare_func_in_func(self.helpers.push_empty_string, &mut ctx.func);
         let f_get_var = self
             .module
             .declare_func_in_func(self.helpers.get_var, &mut ctx.func);
@@ -850,6 +878,34 @@ impl CraneliftBackend {
                             .call(f_put_closure, &[p_ctx, p_func_obj, idx_val, src_ptr]);
                         let err = b.inst_results(c)[0];
                         emit_check_exc(&mut b, err, exc_block);
+                    }
+
+                    Op::PushAtomValue(atom) => {
+                        let dst_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp));
+                        let atom_v = b.ins().iconst(types::I32, atom as i64);
+                        let c = b.ins().call(f_push_atom_value, &[p_ctx, atom_v, dst_ptr]);
+                        let err = b.inst_results(c)[0];
+                        emit_check_exc(&mut b, err, exc_block);
+                    }
+                    Op::PushEmptyString => {
+                        let dst_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp));
+                        let c = b.ins().call(f_push_empty_string, &[p_ctx, dst_ptr]);
+                        let err = b.inst_results(c)[0];
+                        emit_check_exc(&mut b, err, exc_block);
+                    }
+                    Op::Typeof => {
+                        // Always the runtime's own `typeof`: it names the value's type as an atom.
+                        let s0 = slot_off(sp - 1);
+                        let src_ptr = b.ins().stack_addr(ptr_ty, frame_slot, s0);
+                        let out_ptr = b.ins().stack_addr(ptr_ty, frame_slot, scratch0_off);
+                        let op_v = b
+                            .ins()
+                            .iconst(types::I32, sys::QJSJitOp_QJS_OP_typeof as i64);
+                        let c = b.ins().call(f_un_slow, &[p_ctx, op_v, src_ptr, out_ptr]);
+                        let err = b.inst_results(c)[0];
+                        emit_check_exc(&mut b, err, exc_block);
+                        emit_free_slot(&mut b, f_free, ptr_ty, p_ctx, frame_slot, s0);
+                        copy_slot(&mut b, frame_slot, scratch0_off, s0);
                     }
 
                     // Globals

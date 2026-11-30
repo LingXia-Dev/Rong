@@ -599,3 +599,25 @@ fn differential_stack_trace_and_tdz_messages() {
         "#,
     );
 }
+
+#[test]
+fn differential_string_literals_and_typeof_compile() {
+    let script = r#"
+        function label(kind) { return kind === 1 ? "one" : kind === 2 ? "" : "many"; }
+        function kindOf(v) { return typeof v; }
+        function described(v) { return typeof v === "string" ? "s:" + v : "other"; }
+        var out = "";
+        var values = [1, "x", undefined, null, {}, [], function () {}, 2n, Symbol.iterator, true, 1.5];
+        for (var i = 0; i < values.length; i++) {
+            out += label(i % 3) + "|" + kindOf(values[i]) + "|" + described(values[i]) + ";";
+        }
+        out;
+    "#;
+    assert_jit_matches_interpreter("string_literals_and_typeof", script);
+    if jit::is_supported() {
+        // Each function above is made of string literals, `typeof` and comparisons only: all compile.
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 3, "{stats:?}");
+    }
+}

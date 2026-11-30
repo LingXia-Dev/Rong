@@ -453,6 +453,13 @@ int QJS_JitUnarySlow(
     case OP_not:
         ret = js_not_slow(ctx, sp + 1);
         break;
+    case OP_typeof: {
+        JSAtom atom = js_operator_typeof(ctx, sp[0]);
+        JS_FreeValue(ctx, sp[0]);
+        sp[0] = JS_AtomToString(ctx, atom);
+        ret = JS_IsException(sp[0]) ? -1 : 0;
+        break;
+    }
     default:
         JS_FreeValue(ctx, sp[0]);
         JS_ThrowInternalError(ctx, "unsupported JIT unary slow opcode %d", opcode);
@@ -488,6 +495,18 @@ int QJS_JitPostIncSlow(
     }
     *old_out = sp[0];
     *new_out = sp[1];
+    return 0;
+}
+
+int QJS_JitPushAtomValue(JSContext *ctx, uint32_t atom, JSValue *out)
+{
+    *out = JS_AtomToValue(ctx, (JSAtom)atom);
+    return JS_IsException(*out) ? 1 : 0;
+}
+
+int QJS_JitPushEmptyString(JSContext *ctx, JSValue *out)
+{
+    *out = js_empty_string(ctx->rt);
     return 0;
 }
 

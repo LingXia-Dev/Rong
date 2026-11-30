@@ -200,6 +200,8 @@ int QJS_JitPostIncSlow(
     JSValue *old_out,
     JSValue *new_out
 );
+int QJS_JitPushAtomValue(JSContext *ctx, uint32_t atom, JSValue *out);
+int QJS_JitPushEmptyString(JSContext *ctx, JSValue *out);
 int QJS_JitGetVar(JSContext *ctx, uint32_t atom, JSValue *out);
 int QJS_JitGetVarUndef(JSContext *ctx, uint32_t atom, JSValue *out);
 int QJS_JitPutVar(JSContext *ctx, uint32_t atom, const JSValue *val);
