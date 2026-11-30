@@ -16,6 +16,27 @@ struct BenchCase {
 }
 
 const CASES: &[BenchCase] = &[
+    // UI-shaped code: property reads, small calls and object literals, as a View runtime runs.
+    BenchCase {
+        name: "props+calls (UI-like)",
+        setup: r#"
+            function style(node) { return node.width > 10 ? node.width : node.min; }
+            function visit(node) {
+                var w = style(node);
+                if (node.kind === "text") w = w + node.size;
+                return { w: w, k: node.kind };
+            }
+            function walk(nodes, n) {
+                var total = 0;
+                for (var r = 0; r < n; r++)
+                    for (var i = 0; i < nodes.length; i++) total += visit(nodes[i]).w;
+                return total;
+            }
+            var nodes = [];
+            for (var i = 0; i < 200; i++) nodes.push({ width: i % 20, min: 3, kind: i % 3 ? "view" : "text", size: 2 });
+        "#,
+        call: "walk(nodes, 2000)",
+    },
     BenchCase {
         name: "int_loop (5M iters)",
         setup: r#"

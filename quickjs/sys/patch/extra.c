@@ -585,7 +585,30 @@ int QJS_JitPutVar(JSContext *ctx, uint32_t atom, const JSValue *val)
 
 int QJS_JitGetField(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *out)
 {
-    JSValue val = JS_GetProperty(ctx, *obj, (JSAtom)atom);
+    /* The interpreter's OP_get_field fast path: an own or inherited plain data property is read
+       straight from the shape, without JS_GetProperty's generic lookup. */
+    if (likely(JS_VALUE_GET_TAG(*obj) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(*obj);
+        JSProperty *pr;
+        JSShapeProperty *prs;
+        for (;;) {
+            prs = find_own_property(&pr, p, (JSAtom)atom);
+            if (prs) {
+                if (unlikely(prs->flags & JS_PROP_TMASK))
+                    break;
+                *out = js_dup(pr->u.value);
+                return 0;
+            }
+            if (unlikely(p->is_exotic))
+                break;
+            p = p->shape->proto;
+            if (!p) {
+                *out = JS_UNDEFINED;
+                return 0;
+            }
+        }
+    }
+    JSValue val = JS_GetPropertyInternal(ctx, *obj, (JSAtom)atom, *obj, false);
     *out = val;
     return JS_IsException(val) ? 1 : 0;
 }
