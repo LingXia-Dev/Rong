@@ -65,6 +65,14 @@ pub enum Op {
 
     // Global variables
     PushAtomValue(u32),
+    NewObject,
+    DefineField(u32),
+    DefineArrayEl,
+    Append,
+    ArrayFrom(u16),
+    In,
+    ToPropKey,
+    Throw,
     PushEmptyString,
     Typeof,
     GetVar(u32),
@@ -213,6 +221,7 @@ impl Op {
             | Op::GetVar(_)
             | Op::GetVarUndef(_)
             | Op::PushAtomValue(_)
+            | Op::NewObject
             | Op::PushEmptyString => (0, 1),
             Op::GetLoc0Loc1 => (0, 2),
             Op::Drop
@@ -241,6 +250,7 @@ impl Op {
             | Op::Dec
             | Op::Not
             | Op::Typeof
+            | Op::ToPropKey
             | Op::LNot
             | Op::IsUndefined
             | Op::IsNull
@@ -271,6 +281,11 @@ impl Op {
             | Op::StrictEq
             | Op::StrictNeq => (2, 1),
             Op::Call(argc) => (1 + argc as u32, 1),
+            Op::ArrayFrom(n) => (n as u32, 1),
+            Op::DefineField(_) => (2, 1),
+            Op::DefineArrayEl | Op::Append => (3, 2),
+            Op::In => (2, 1),
+            Op::Throw => (1, 0),
             Op::TailCall(argc) => (1 + argc as u32, 0),
             Op::CallMethod(argc) => (2 + argc as u32, 1),
             Op::TailCallMethod(argc) => (2 + argc as u32, 0),
@@ -491,6 +506,18 @@ pub fn decode_bytecode(
             x if x == sys::QJSJitOp_QJS_OP_post_dec as u32 => (Op::PostDec, 1),
             x if x == sys::QJSJitOp_QJS_OP_not as u32 => (Op::Not, 1),
             x if x == sys::QJSJitOp_QJS_OP_typeof as u32 => (Op::Typeof, 1),
+            x if x == sys::QJSJitOp_QJS_OP_object as u32 => (Op::NewObject, 1),
+            x if x == sys::QJSJitOp_QJS_OP_define_field as u32 => {
+                (Op::DefineField(read_u32(buf, pc + 1)?), 5)
+            }
+            x if x == sys::QJSJitOp_QJS_OP_define_array_el as u32 => (Op::DefineArrayEl, 1),
+            x if x == sys::QJSJitOp_QJS_OP_append as u32 => (Op::Append, 1),
+            x if x == sys::QJSJitOp_QJS_OP_array_from as u32 => {
+                (Op::ArrayFrom(read_u16(buf, pc + 1)?), 3)
+            }
+            x if x == sys::QJSJitOp_QJS_OP_in as u32 => (Op::In, 1),
+            x if x == sys::QJSJitOp_QJS_OP_to_propkey as u32 => (Op::ToPropKey, 1),
+            x if x == sys::QJSJitOp_QJS_OP_throw as u32 => (Op::Throw, 1),
             x if x == sys::QJSJitOp_QJS_OP_push_atom_value as u32 => {
                 (Op::PushAtomValue(read_u32(buf, pc + 1)?), 5)
             }
@@ -620,7 +647,7 @@ pub fn decode_bytecode(
                     block_starts.insert(next_pc);
                 }
             }
-            Op::Return | Op::ReturnUndef | Op::TailCall(_) | Op::TailCallMethod(_)
+            Op::Return | Op::ReturnUndef | Op::Throw | Op::TailCall(_) | Op::TailCallMethod(_)
                 if next_pc < len =>
             {
                 block_starts.insert(next_pc);
@@ -680,7 +707,7 @@ pub fn decode_bytecode(
                     visit(insn.next_pc)?;
                 }
             }
-            Op::Return | Op::ReturnUndef | Op::TailCall(_) | Op::TailCallMethod(_) => {}
+            Op::Return | Op::ReturnUndef | Op::Throw | Op::TailCall(_) | Op::TailCallMethod(_) => {}
             _ => {
                 if insn.next_pc < len {
                     visit(insn.next_pc)?;

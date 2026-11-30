@@ -202,6 +202,12 @@ int QJS_JitPostIncSlow(
 );
 int QJS_JitPushAtomValue(JSContext *ctx, uint32_t atom, JSValue *out);
 int QJS_JitPushEmptyString(JSContext *ctx, JSValue *out);
+int QJS_JitNewObject(JSContext *ctx, JSValue *out);
+int QJS_JitArrayFrom(JSContext *ctx, int argc, const JSValue *argv, JSValue *out);
+int QJS_JitThrow(JSContext *ctx, const JSValue *val);
+int QJS_JitDefineField(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val);
+int QJS_JitDefineArrayEl(JSContext *ctx, const JSValue *arr, const JSValue *idx, const JSValue *val);
+int QJS_JitAppend(JSContext *ctx, JSValue *sp);
 int QJS_JitGetVar(JSContext *ctx, uint32_t atom, JSValue *out);
 int QJS_JitGetVarUndef(JSContext *ctx, uint32_t atom, JSValue *out);
 int QJS_JitPutVar(JSContext *ctx, uint32_t atom, const JSValue *val);

@@ -621,3 +621,66 @@ fn differential_string_literals_and_typeof_compile() {
         assert!(stats.compiled_functions >= 3, "{stats:?}");
     }
 }
+
+#[test]
+fn differential_literals_in_throw_and_computed_keys_compile() {
+    let script = r#"
+        function has(key, obj) { return key in obj; }
+        function pair(a, b) { return [a, b, [a], {}]; }
+        function keyed(obj, key, value) { obj[key] = value; return obj; }
+        function check(v) { if (v < 0) throw "negative " + v; return v * 2; }
+        function emptyArray() { return []; }
+        var out = [];
+        var o = { a: 1 };
+        var sym = Symbol("s");
+        var bad = { toString: function () { throw new Error("no key"); } };
+        for (var i = 0; i < 4; i++) {
+            out.push(has("a", o), has("b", o), has(0, [7]));
+            try { has("a", 1); } catch (e) { out.push(e.name); }
+            var p = pair(o, i);
+            out.push(p.length, p[0] === o, p[2][0] === o, typeof p[3], emptyArray().length);
+            keyed(o, "k" + i, i);
+            keyed(o, sym, i);
+            keyed(o, 1.5, i);
+            try { keyed(o, bad, i); } catch (e) { out.push(e.message); }
+            try { out.push(check(i)); out.push(check(-i - 1)); } catch (e) { out.push(e); }
+        }
+        out.push(Object.keys(o).join(","), o[sym]);
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("literals_in_throw_keys", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        // has, pair, keyed, check and emptyArray use only the new opcodes and ones already supported.
+        assert!(stats.compiled_functions >= 5, "{stats:?}");
+    }
+}
+
+#[test]
+fn differential_object_fields_array_spread_and_holes_compile() {
+    let script = r#"
+        function point(x, y) { return { x: x, y: y, label: "p" + x, nested: { y: y } }; }
+        function spread(a, b) { return [0, ...a, 1, ...b]; }
+        function holes(v) { return [v, , v, ...[v]]; }
+        function spreadBad(v) { return [...v]; }
+        var out = [];
+        var set = new Set([3, 4]);
+        for (var i = 0; i < 4; i++) {
+            var p = point(i, i * 2);
+            out.push(JSON.stringify(p), Object.keys(p).join(","));
+            out.push(JSON.stringify(spread([i, i + 1], set)), JSON.stringify(spread("ab", [])));
+            var h = holes(i);
+            out.push(h.length, 1 in h, h[3]);
+            try { spreadBad(i); } catch (e) { out.push(e.name); }
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("object_fields_array_spread", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        // point, spread, holes and spreadBad all compile now.
+        assert!(stats.compiled_functions >= 4, "{stats:?}");
+    }
+}

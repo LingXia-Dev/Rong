@@ -71,6 +71,12 @@ struct Helpers {
     post_inc_slow: FuncId,
     push_atom_value: FuncId,
     push_empty_string: FuncId,
+    new_object: FuncId,
+    define_field: FuncId,
+    define_array_el: FuncId,
+    append: FuncId,
+    array_from: FuncId,
+    throw_value: FuncId,
     get_var: FuncId,
     get_var_undef: FuncId,
     put_var: FuncId,
@@ -175,6 +181,15 @@ impl CraneliftBackend {
             "QJS_JitPushEmptyString",
             sys::QJS_JitPushEmptyString as *const u8,
         );
+        builder.symbol("QJS_JitNewObject", sys::QJS_JitNewObject as *const u8);
+        builder.symbol("QJS_JitDefineField", sys::QJS_JitDefineField as *const u8);
+        builder.symbol(
+            "QJS_JitDefineArrayEl",
+            sys::QJS_JitDefineArrayEl as *const u8,
+        );
+        builder.symbol("QJS_JitAppend", sys::QJS_JitAppend as *const u8);
+        builder.symbol("QJS_JitArrayFrom", sys::QJS_JitArrayFrom as *const u8);
+        builder.symbol("QJS_JitThrow", sys::QJS_JitThrow as *const u8);
         builder.symbol("QJS_JitGetVar", sys::QJS_JitGetVar as *const u8);
         builder.symbol("QJS_JitGetVarUndef", sys::QJS_JitGetVarUndef as *const u8);
         builder.symbol("QJS_JitPutVar", sys::QJS_JitPutVar as *const u8);
@@ -288,6 +303,42 @@ impl CraneliftBackend {
             push_empty_string: decl(
                 &mut module,
                 "QJS_JitPushEmptyString",
+                &[ptr_ty, ptr_ty],
+                Some(types::I32),
+            )?,
+            new_object: decl(
+                &mut module,
+                "QJS_JitNewObject",
+                &[ptr_ty, ptr_ty],
+                Some(types::I32),
+            )?,
+            define_field: decl(
+                &mut module,
+                "QJS_JitDefineField",
+                &[ptr_ty, ptr_ty, types::I32, ptr_ty],
+                Some(types::I32),
+            )?,
+            define_array_el: decl(
+                &mut module,
+                "QJS_JitDefineArrayEl",
+                &[ptr_ty, ptr_ty, ptr_ty, ptr_ty],
+                Some(types::I32),
+            )?,
+            append: decl(
+                &mut module,
+                "QJS_JitAppend",
+                &[ptr_ty, ptr_ty],
+                Some(types::I32),
+            )?,
+            array_from: decl(
+                &mut module,
+                "QJS_JitArrayFrom",
+                &[ptr_ty, types::I32, ptr_ty, ptr_ty],
+                Some(types::I32),
+            )?,
+            throw_value: decl(
+                &mut module,
+                "QJS_JitThrow",
                 &[ptr_ty, ptr_ty],
                 Some(types::I32),
             )?,
@@ -445,6 +496,24 @@ impl CraneliftBackend {
         let f_push_empty_string = self
             .module
             .declare_func_in_func(self.helpers.push_empty_string, &mut ctx.func);
+        let f_new_object = self
+            .module
+            .declare_func_in_func(self.helpers.new_object, &mut ctx.func);
+        let f_define_field = self
+            .module
+            .declare_func_in_func(self.helpers.define_field, &mut ctx.func);
+        let f_define_array_el = self
+            .module
+            .declare_func_in_func(self.helpers.define_array_el, &mut ctx.func);
+        let f_append = self
+            .module
+            .declare_func_in_func(self.helpers.append, &mut ctx.func);
+        let f_array_from = self
+            .module
+            .declare_func_in_func(self.helpers.array_from, &mut ctx.func);
+        let f_throw = self
+            .module
+            .declare_func_in_func(self.helpers.throw_value, &mut ctx.func);
         let f_get_var = self
             .module
             .declare_func_in_func(self.helpers.get_var, &mut ctx.func);
@@ -893,14 +962,106 @@ impl CraneliftBackend {
                         let err = b.inst_results(c)[0];
                         emit_check_exc(&mut b, err, exc_block);
                     }
-                    Op::Typeof => {
-                        // Always the runtime's own `typeof`: it names the value's type as an atom.
+                    Op::NewObject => {
+                        let dst_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp));
+                        let c = b.ins().call(f_new_object, &[p_ctx, dst_ptr]);
+                        let err = b.inst_results(c)[0];
+                        emit_check_exc(&mut b, err, exc_block);
+                    }
+                    Op::DefineField(atom) => {
+                        // obj val -> obj: the property takes its own reference to the value.
+                        let obj_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 2));
+                        let val_off = slot_off(sp - 1);
+                        let val_ptr = b.ins().stack_addr(ptr_ty, frame_slot, val_off);
+                        let atom_v = b.ins().iconst(types::I32, atom as i64);
+                        let c = b
+                            .ins()
+                            .call(f_define_field, &[p_ctx, obj_ptr, atom_v, val_ptr]);
+                        let err = b.inst_results(c)[0];
+                        emit_check_exc(&mut b, err, exc_block);
+                        emit_free_and_undef(&mut b, f_free, ptr_ty, p_ctx, frame_slot, val_off);
+                    }
+                    Op::DefineArrayEl => {
+                        // array idx val -> array idx
+                        let arr_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 3));
+                        let idx_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 2));
+                        let val_off = slot_off(sp - 1);
+                        let val_ptr = b.ins().stack_addr(ptr_ty, frame_slot, val_off);
+                        let c = b
+                            .ins()
+                            .call(f_define_array_el, &[p_ctx, arr_ptr, idx_ptr, val_ptr]);
+                        let err = b.inst_results(c)[0];
+                        emit_check_exc(&mut b, err, exc_block);
+                        emit_free_and_undef(&mut b, f_free, ptr_ty, p_ctx, frame_slot, val_off);
+                    }
+                    Op::Append => {
+                        // array pos spread -> array pos, the position advanced past the spread.
+                        let base = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 3));
+                        let c = b.ins().call(f_append, &[p_ctx, base]);
+                        let err = b.inst_results(c)[0];
+                        emit_check_exc(&mut b, err, exc_block);
+                        emit_free_and_undef(
+                            &mut b,
+                            f_free,
+                            ptr_ty,
+                            p_ctx,
+                            frame_slot,
+                            slot_off(sp - 1),
+                        );
+                    }
+                    Op::ArrayFrom(n) => {
+                        // The array takes the elements, failed or not: clear their slots first.
+                        let first = sp - n as u32;
+                        let argv = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(first));
+                        let out_ptr = b.ins().stack_addr(ptr_ty, frame_slot, scratch0_off);
+                        let argc = b.ins().iconst(types::I32, n as i64);
+                        let c = b.ins().call(f_array_from, &[p_ctx, argc, argv, out_ptr]);
+                        let err = b.inst_results(c)[0];
+                        for i in 0..n as u32 {
+                            store_slot_const(
+                                &mut b,
+                                frame_slot,
+                                slot_off(first + i),
+                                0,
+                                TAG_UNDEFINED,
+                            );
+                        }
+                        emit_check_exc(&mut b, err, exc_block);
+                        copy_slot(&mut b, frame_slot, scratch0_off, slot_off(first));
+                    }
+                    Op::In => {
+                        let s0 = slot_off(sp - 2);
+                        let s1 = slot_off(sp - 1);
+                        let a_ptr = b.ins().stack_addr(ptr_ty, frame_slot, s0);
+                        let b_ptr = b.ins().stack_addr(ptr_ty, frame_slot, s1);
+                        let out_ptr = b.ins().stack_addr(ptr_ty, frame_slot, scratch0_off);
+                        let op_v = b.ins().iconst(types::I32, sys::QJSJitOp_QJS_OP_in as i64);
+                        let c = b
+                            .ins()
+                            .call(f_bin_slow, &[p_ctx, op_v, a_ptr, b_ptr, out_ptr]);
+                        let err = b.inst_results(c)[0];
+                        emit_check_exc(&mut b, err, exc_block);
+                        emit_free_and_undef(&mut b, f_free, ptr_ty, p_ctx, frame_slot, s1);
+                        emit_free_slot(&mut b, f_free, ptr_ty, p_ctx, frame_slot, s0);
+                        copy_slot(&mut b, frame_slot, scratch0_off, s0);
+                    }
+                    Op::Throw => {
+                        let v_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 1));
+                        b.ins().call(f_throw, &[p_ctx, v_ptr]);
+                        b.ins().jump(exc_block, &[]);
+                        terminated = true;
+                    }
+                    Op::Typeof | Op::ToPropKey => {
+                        // The runtime's own conversions, through the unary slow helper.
+                        let opcode = if matches!(insn.op, Op::Typeof) {
+                            sys::QJSJitOp_QJS_OP_typeof
+                        } else {
+                            sys::QJSJitOp_QJS_OP_to_propkey
+                        };
                         let s0 = slot_off(sp - 1);
                         let src_ptr = b.ins().stack_addr(ptr_ty, frame_slot, s0);
                         let out_ptr = b.ins().stack_addr(ptr_ty, frame_slot, scratch0_off);
-                        let op_v = b
-                            .ins()
-                            .iconst(types::I32, sys::QJSJitOp_QJS_OP_typeof as i64);
+                        let op_v = b.ins().iconst(types::I32, opcode as i64);
                         let c = b.ins().call(f_un_slow, &[p_ctx, op_v, src_ptr, out_ptr]);
                         let err = b.inst_results(c)[0];
                         emit_check_exc(&mut b, err, exc_block);

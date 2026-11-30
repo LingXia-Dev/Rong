@@ -418,6 +418,14 @@ int QJS_JitBinarySlow(
     case OP_strict_neq:
         ret = js_strict_eq_slow(ctx, sp + 2, true);
         break;
+    case OP_in:
+        /* Unlike the arithmetic helpers it leaves its operands to the caller on failure. */
+        ret = js_operator_in(ctx, sp + 2);
+        if (ret) {
+            JS_FreeValue(ctx, sp[0]);
+            JS_FreeValue(ctx, sp[1]);
+        }
+        break;
     default:
         JS_FreeValue(ctx, sp[0]);
         JS_FreeValue(ctx, sp[1]);
@@ -453,6 +461,13 @@ int QJS_JitUnarySlow(
     case OP_not:
         ret = js_not_slow(ctx, sp + 1);
         break;
+    case OP_to_propkey: {
+        JSValue key = JS_ToPropertyKey(ctx, sp[0]);
+        JS_FreeValue(ctx, sp[0]);
+        sp[0] = key;
+        ret = JS_IsException(key) ? -1 : 0;
+        break;
+    }
     case OP_typeof: {
         JSAtom atom = js_operator_typeof(ctx, sp[0]);
         JS_FreeValue(ctx, sp[0]);
@@ -502,6 +517,44 @@ int QJS_JitPushAtomValue(JSContext *ctx, uint32_t atom, JSValue *out)
 {
     *out = JS_AtomToValue(ctx, (JSAtom)atom);
     return JS_IsException(*out) ? 1 : 0;
+}
+
+int QJS_JitNewObject(JSContext *ctx, JSValue *out)
+{
+    *out = JS_NewObject(ctx);
+    return JS_IsException(*out) ? 1 : 0;
+}
+
+/* Takes `argv` whatever happens, as JS_NewArrayFrom does: the caller clears those slots. */
+int QJS_JitArrayFrom(JSContext *ctx, int argc, const JSValue *argv, JSValue *out)
+{
+    *out = JS_NewArrayFrom(ctx, argc, argv);
+    return JS_IsException(*out) ? 1 : 0;
+}
+
+int QJS_JitDefineField(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val)
+{
+    return JS_DefinePropertyValue(ctx, *obj, (JSAtom)atom, js_dup(*val),
+                                  JS_PROP_C_W_E | JS_PROP_THROW) < 0;
+}
+
+int QJS_JitDefineArrayEl(JSContext *ctx, const JSValue *arr, const JSValue *idx, const JSValue *val)
+{
+    return JS_DefinePropertyValueValue(ctx, *arr, js_dup(*idx), js_dup(*val),
+                                       JS_PROP_C_W_E | JS_PROP_THROW) < 0;
+}
+
+/* `sp` is the array's slot: array, position and the spread value follow it, as on the
+   interpreter's stack. Only the position changes, and only on success. */
+int QJS_JitAppend(JSContext *ctx, JSValue *sp)
+{
+    return js_append_enumerate(ctx, sp + 3) ? 1 : 0;
+}
+
+int QJS_JitThrow(JSContext *ctx, const JSValue *val)
+{
+    JS_Throw(ctx, JS_DupValue(ctx, *val));
+    return 1;
 }
 
 int QJS_JitPushEmptyString(JSContext *ctx, JSValue *out)
