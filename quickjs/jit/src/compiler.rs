@@ -125,6 +125,18 @@ impl CraneliftBackend {
         flag_builder
             .set("opt_level", "speed")
             .map_err(|e| e.to_string())?;
+        // The IR verifier re-checks every compiled function, about a quarter of a baseline
+        // compile, and finds only compiler bugs: debug builds keep it.
+        flag_builder
+            .set(
+                "enable_verifier",
+                if cfg!(debug_assertions) {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .map_err(|e| e.to_string())?;
 
         let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
         let isa = isa_builder
