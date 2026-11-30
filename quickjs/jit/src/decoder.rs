@@ -27,6 +27,48 @@ pub enum RejectReason {
     UnsupportedOpcode(u8),
 }
 
+/// QuickJS's stack shuffles: each rearranges the top `window` slots into `out`, where `out[i]`
+/// names the source slot (0 the deepest of the window). A source used twice takes a reference
+/// per extra copy; one not used is freed. Mirrors the interpreter's cases exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shuffle {
+    Nip1,
+    Dup2,
+    Dup3,
+    Insert2,
+    Insert3,
+    Insert4,
+    Perm3,
+    Perm4,
+    Perm5,
+    Swap2,
+    Rot3l,
+    Rot3r,
+    Rot4l,
+    Rot5l,
+}
+
+impl Shuffle {
+    pub fn spec(self) -> (u8, &'static [u8]) {
+        match self {
+            Shuffle::Nip1 => (3, &[1, 2]),
+            Shuffle::Dup2 => (2, &[0, 1, 0, 1]),
+            Shuffle::Dup3 => (3, &[0, 1, 2, 0, 1, 2]),
+            Shuffle::Insert2 => (2, &[1, 0, 1]),
+            Shuffle::Insert3 => (3, &[2, 0, 1, 2]),
+            Shuffle::Insert4 => (4, &[3, 0, 1, 2, 3]),
+            Shuffle::Perm3 => (3, &[1, 0, 2]),
+            Shuffle::Perm4 => (4, &[2, 0, 1, 3]),
+            Shuffle::Perm5 => (5, &[3, 0, 1, 2, 4]),
+            Shuffle::Swap2 => (4, &[2, 3, 0, 1]),
+            Shuffle::Rot3l => (3, &[1, 2, 0]),
+            Shuffle::Rot3r => (3, &[2, 0, 1]),
+            Shuffle::Rot4l => (4, &[1, 2, 3, 0]),
+            Shuffle::Rot5l => (5, &[1, 2, 3, 4, 0]),
+        }
+    }
+}
+
 /// Decoded QuickJS instruction normalized into a compact enum for Cranelift lowering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
@@ -45,6 +87,8 @@ pub enum Op {
     Dup,
     Dup1,
     Swap,
+    /// A fixed rearrangement of the top stack slots; see [`Shuffle`].
+    Shuffle(Shuffle),
 
     // Locals & arguments
     GetLoc(u16),
@@ -72,6 +116,8 @@ pub enum Op {
     ArrayFrom(u16),
     In,
     ToPropKey,
+    ToPropKey2,
+    ToObject,
     Throw,
     PushEmptyString,
     Typeof,
@@ -238,7 +284,11 @@ impl Op {
             Op::Dup | Op::PostInc | Op::PostDec => (1, 2),
             Op::Dup1 => (2, 3),
             Op::Nip => (2, 1),
-            Op::Swap => (2, 2),
+            Op::Swap | Op::ToPropKey2 => (2, 2),
+            Op::Shuffle(s) => {
+                let (window, out) = s.spec();
+                (window as u32, out.len() as u32)
+            }
             Op::SetLoc(_)
             | Op::SetArg(_)
             | Op::SetVarRef(_)
@@ -251,6 +301,7 @@ impl Op {
             | Op::Not
             | Op::Typeof
             | Op::ToPropKey
+            | Op::ToObject
             | Op::LNot
             | Op::IsUndefined
             | Op::IsNull
@@ -367,6 +418,20 @@ pub fn decode_bytecode(
             x if x == sys::QJSJitOp_QJS_OP_dup as u32 => (Op::Dup, 1),
             x if x == sys::QJSJitOp_QJS_OP_dup1 as u32 => (Op::Dup1, 1),
             x if x == sys::QJSJitOp_QJS_OP_swap as u32 => (Op::Swap, 1),
+            x if x == sys::QJSJitOp_QJS_OP_nip1 as u32 => (Op::Shuffle(Shuffle::Nip1), 1),
+            x if x == sys::QJSJitOp_QJS_OP_dup2 as u32 => (Op::Shuffle(Shuffle::Dup2), 1),
+            x if x == sys::QJSJitOp_QJS_OP_dup3 as u32 => (Op::Shuffle(Shuffle::Dup3), 1),
+            x if x == sys::QJSJitOp_QJS_OP_insert2 as u32 => (Op::Shuffle(Shuffle::Insert2), 1),
+            x if x == sys::QJSJitOp_QJS_OP_insert3 as u32 => (Op::Shuffle(Shuffle::Insert3), 1),
+            x if x == sys::QJSJitOp_QJS_OP_insert4 as u32 => (Op::Shuffle(Shuffle::Insert4), 1),
+            x if x == sys::QJSJitOp_QJS_OP_perm3 as u32 => (Op::Shuffle(Shuffle::Perm3), 1),
+            x if x == sys::QJSJitOp_QJS_OP_perm4 as u32 => (Op::Shuffle(Shuffle::Perm4), 1),
+            x if x == sys::QJSJitOp_QJS_OP_perm5 as u32 => (Op::Shuffle(Shuffle::Perm5), 1),
+            x if x == sys::QJSJitOp_QJS_OP_swap2 as u32 => (Op::Shuffle(Shuffle::Swap2), 1),
+            x if x == sys::QJSJitOp_QJS_OP_rot3l as u32 => (Op::Shuffle(Shuffle::Rot3l), 1),
+            x if x == sys::QJSJitOp_QJS_OP_rot3r as u32 => (Op::Shuffle(Shuffle::Rot3r), 1),
+            x if x == sys::QJSJitOp_QJS_OP_rot4l as u32 => (Op::Shuffle(Shuffle::Rot4l), 1),
+            x if x == sys::QJSJitOp_QJS_OP_rot5l as u32 => (Op::Shuffle(Shuffle::Rot5l), 1),
 
             // Locals
             x if x == sys::QJSJitOp_QJS_OP_get_loc as u32 => {
@@ -517,6 +582,8 @@ pub fn decode_bytecode(
             }
             x if x == sys::QJSJitOp_QJS_OP_in as u32 => (Op::In, 1),
             x if x == sys::QJSJitOp_QJS_OP_to_propkey as u32 => (Op::ToPropKey, 1),
+            x if x == sys::QJSJitOp_QJS_OP_to_propkey2 as u32 => (Op::ToPropKey2, 1),
+            x if x == sys::QJSJitOp_QJS_OP_to_object as u32 => (Op::ToObject, 1),
             x if x == sys::QJSJitOp_QJS_OP_throw as u32 => (Op::Throw, 1),
             x if x == sys::QJSJitOp_QJS_OP_push_atom_value as u32 => {
                 (Op::PushAtomValue(read_u32(buf, pc + 1)?), 5)

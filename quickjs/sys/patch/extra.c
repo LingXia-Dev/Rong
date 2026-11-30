@@ -461,6 +461,15 @@ int QJS_JitUnarySlow(
     case OP_not:
         ret = js_not_slow(ctx, sp + 1);
         break;
+    case OP_to_object:
+        ret = 0;
+        if (JS_VALUE_GET_TAG(sp[0]) != JS_TAG_OBJECT) {
+            JSValue obj = JS_ToObject(ctx, sp[0]);
+            JS_FreeValue(ctx, sp[0]);
+            sp[0] = obj;
+            ret = JS_IsException(obj) ? -1 : 0;
+        }
+        break;
     case OP_to_propkey: {
         JSValue key = JS_ToPropertyKey(ctx, sp[0]);
         JS_FreeValue(ctx, sp[0]);
@@ -549,6 +558,17 @@ int QJS_JitDefineArrayEl(JSContext *ctx, const JSValue *arr, const JSValue *idx,
 int QJS_JitAppend(JSContext *ctx, JSValue *sp)
 {
     return js_append_enumerate(ctx, sp + 3) ? 1 : 0;
+}
+
+/* obj key -> obj key': the object is tested first, then the key converted. */
+int QJS_JitToPropKey2(JSContext *ctx, const JSValue *obj, const JSValue *key, JSValue *out)
+{
+    if (unlikely(JS_IsUndefined(*obj) || JS_IsNull(*obj))) {
+        JS_ThrowTypeError(ctx, "value has no property");
+        return 1;
+    }
+    *out = JS_ToPropertyKey(ctx, *key);
+    return JS_IsException(*out) ? 1 : 0;
 }
 
 int QJS_JitThrow(JSContext *ctx, const JSValue *val)

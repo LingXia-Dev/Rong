@@ -684,3 +684,33 @@ fn differential_object_fields_array_spread_and_holes_compile() {
         assert!(stats.compiled_functions >= 4, "{stats:?}");
     }
 }
+
+#[test]
+fn differential_stack_shuffles_from_compound_and_member_assignment() {
+    // Compound and kept-value assignments to properties and elements, and postfix updates on
+    // them, are where QuickJS emits dup2, insert2/3, perm3/4 and the rot family.
+    let script = r#"
+        function bumpEl(a, i, v) { a[i] += v; return a[i]; }
+        function keepField(o, v) { return (o.x = v); }
+        function keepEl(a, i, v) { return (a[i] = v); }
+        function postField(o) { var old = o.n++; return old * 10 + o.n; }
+        function postEl(a, i) { var old = a[i]++; return old * 10 + a[i]; }
+        function chain(o, a, i) { o.x = a[i] = o.y = i; return o.x + a[i] + o.y; }
+        function destructure(o, a, src) { ({ p: o.a, q: a[0] } = src); return o.a + a[0]; }
+        var out = [];
+        for (var i = 0; i < 5; i++) {
+            var o = { x: 0, n: i, y: 1 }, a = [i, i + 1, { v: i }];
+            out.push(bumpEl(a, 1, 3), keepField(o, i * 2), keepEl(a, 0, "s" + i));
+            out.push(postField(o), postEl(a, 1), chain(o, a, i));
+            out.push(destructure(o, a, { p: i, q: i * 3 }));
+            out.push(JSON.stringify(o), JSON.stringify(a));
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("stack_shuffles", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 7, "{stats:?}");
+    }
+}

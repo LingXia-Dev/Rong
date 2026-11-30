@@ -77,6 +77,7 @@ struct Helpers {
     append: FuncId,
     array_from: FuncId,
     throw_value: FuncId,
+    to_propkey2: FuncId,
     get_var: FuncId,
     get_var_undef: FuncId,
     put_var: FuncId,
@@ -190,6 +191,7 @@ impl CraneliftBackend {
         builder.symbol("QJS_JitAppend", sys::QJS_JitAppend as *const u8);
         builder.symbol("QJS_JitArrayFrom", sys::QJS_JitArrayFrom as *const u8);
         builder.symbol("QJS_JitThrow", sys::QJS_JitThrow as *const u8);
+        builder.symbol("QJS_JitToPropKey2", sys::QJS_JitToPropKey2 as *const u8);
         builder.symbol("QJS_JitGetVar", sys::QJS_JitGetVar as *const u8);
         builder.symbol("QJS_JitGetVarUndef", sys::QJS_JitGetVarUndef as *const u8);
         builder.symbol("QJS_JitPutVar", sys::QJS_JitPutVar as *const u8);
@@ -340,6 +342,12 @@ impl CraneliftBackend {
                 &mut module,
                 "QJS_JitThrow",
                 &[ptr_ty, ptr_ty],
+                Some(types::I32),
+            )?,
+            to_propkey2: decl(
+                &mut module,
+                "QJS_JitToPropKey2",
+                &[ptr_ty, ptr_ty, ptr_ty, ptr_ty],
                 Some(types::I32),
             )?,
             get_var: decl(
@@ -514,6 +522,9 @@ impl CraneliftBackend {
         let f_throw = self
             .module
             .declare_func_in_func(self.helpers.throw_value, &mut ctx.func);
+        let f_to_propkey2 = self
+            .module
+            .declare_func_in_func(self.helpers.to_propkey2, &mut ctx.func);
         let f_get_var = self
             .module
             .declare_func_in_func(self.helpers.get_var, &mut ctx.func);
@@ -820,6 +831,51 @@ impl CraneliftBackend {
                         let tag = copy_slot(&mut b, frame_slot, s0, s1);
                         emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, s1, tag);
                     }
+                    Op::Shuffle(shuffle) => {
+                        let (window, out) = shuffle.spec();
+                        let base = sp - window as u32;
+                        // Read the window first: the writes below overlap it.
+                        let values: Vec<(Value, Value)> = (0..window as u32)
+                            .map(|i| {
+                                let off = slot_off(base + i);
+                                (
+                                    sload(&mut b, frame_slot, off),
+                                    sload(&mut b, frame_slot, off + 8),
+                                )
+                            })
+                            .collect();
+                        for (i, _) in values.iter().enumerate() {
+                            if !out.contains(&(i as u8)) {
+                                emit_free_slot(
+                                    &mut b,
+                                    f_free,
+                                    ptr_ty,
+                                    p_ctx,
+                                    frame_slot,
+                                    slot_off(base + i as u32),
+                                );
+                            }
+                        }
+                        let mut seen = [false; 8];
+                        for (i, &src) in out.iter().enumerate() {
+                            let dst = slot_off(base + i as u32);
+                            let (u, tag) = values[src as usize];
+                            sstore(&mut b, u, frame_slot, dst);
+                            sstore(&mut b, tag, frame_slot, dst + 8);
+                            if std::mem::replace(&mut seen[src as usize], true) {
+                                emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, dst, tag);
+                            }
+                        }
+                        for i in out.len()..window as usize {
+                            store_slot_const(
+                                &mut b,
+                                frame_slot,
+                                slot_off(base + i as u32),
+                                0,
+                                TAG_UNDEFINED,
+                            );
+                        }
+                    }
                     Op::Swap => {
                         let s0 = slot_off(sp - 2);
                         let s1 = slot_off(sp - 1);
@@ -1051,12 +1107,25 @@ impl CraneliftBackend {
                         b.ins().jump(exc_block, &[]);
                         terminated = true;
                     }
-                    Op::Typeof | Op::ToPropKey => {
+                    Op::ToPropKey2 => {
+                        let key_off = slot_off(sp - 1);
+                        let obj_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 2));
+                        let key_ptr = b.ins().stack_addr(ptr_ty, frame_slot, key_off);
+                        let out_ptr = b.ins().stack_addr(ptr_ty, frame_slot, scratch0_off);
+                        let c = b
+                            .ins()
+                            .call(f_to_propkey2, &[p_ctx, obj_ptr, key_ptr, out_ptr]);
+                        let err = b.inst_results(c)[0];
+                        emit_check_exc(&mut b, err, exc_block);
+                        emit_free_slot(&mut b, f_free, ptr_ty, p_ctx, frame_slot, key_off);
+                        copy_slot(&mut b, frame_slot, scratch0_off, key_off);
+                    }
+                    Op::Typeof | Op::ToPropKey | Op::ToObject => {
                         // The runtime's own conversions, through the unary slow helper.
-                        let opcode = if matches!(insn.op, Op::Typeof) {
-                            sys::QJSJitOp_QJS_OP_typeof
-                        } else {
-                            sys::QJSJitOp_QJS_OP_to_propkey
+                        let opcode = match insn.op {
+                            Op::Typeof => sys::QJSJitOp_QJS_OP_typeof,
+                            Op::ToPropKey => sys::QJSJitOp_QJS_OP_to_propkey,
+                            _ => sys::QJSJitOp_QJS_OP_to_object,
                         };
                         let s0 = slot_off(sp - 1);
                         let src_ptr = b.ins().stack_addr(ptr_ty, frame_slot, s0);

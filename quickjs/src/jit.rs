@@ -12,7 +12,7 @@
 use crate::{QJSContext, qjs};
 use rong_core::{HostError, JSContext, JSResult};
 
-pub use rong_quickjs_jit::{JitConfig, JitStats, is_supported};
+pub use rong_quickjs_jit::{JitConfig, JitStats, compiled_opcode_counts, is_supported};
 
 fn raw_runtime(ctx: &JSContext<QJSContext>) -> *mut qjs::JSRuntime {
     unsafe { qjs::JS_GetRuntime(ctx.as_ref().ctx) }

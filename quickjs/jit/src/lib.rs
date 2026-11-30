@@ -46,6 +46,19 @@ pub struct JitStats {
     pub interpreter_fallbacks: u64,
 }
 
+/// How many times each QuickJS opcode has been compiled to native code in this process, indexed
+/// by opcode number. Counted when a function compiles, never on a call: a coverage test reads it
+/// to check that every opcode the JIT claims is really compiled by some test.
+pub fn compiled_opcode_counts() -> Vec<u32> {
+    COMPILED_OPCODES
+        .iter()
+        .map(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+        .collect()
+}
+
+static COMPILED_OPCODES: [std::sync::atomic::AtomicU32; 256] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 256];
+
 /// Returns `true` if the Cranelift JIT backend is supported on this target.
 pub const fn is_supported() -> bool {
     cfg!(all(
@@ -169,6 +182,12 @@ mod engine {
 
                 match engine.backend.compile(&decoded, &info) {
                     Ok(func) => {
+                        let code =
+                            unsafe { std::slice::from_raw_parts(info.buf, info.len as usize) };
+                        for insn in &decoded.insns {
+                            COMPILED_OPCODES[code[insn.pc] as usize]
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let entry = Box::into_raw(Box::new(CompiledEntry {
                             func,
                             realm: info.realm,
