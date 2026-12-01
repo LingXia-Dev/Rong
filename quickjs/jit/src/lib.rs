@@ -74,7 +74,7 @@ pub const fn is_supported() -> bool {
 mod engine {
     use super::*;
     use crate::compiler::{CompiledFn, CraneliftBackend};
-    use crate::decoder::decode_bytecode;
+    use crate::decoder::{Op, decode_bytecode};
 
     /// Sentinel stored in `JSFunctionBytecode::jit_data` for functions that
     /// cannot be compiled so we do not retry compilation on subsequent calls.
@@ -181,7 +181,19 @@ mod engine {
                     }
                 };
 
-                match engine.backend.compile(&decoded, &info) {
+                let read_sites = decoded
+                    .insns
+                    .iter()
+                    .filter(|insn| {
+                        matches!(insn.op, Op::GetField(_) | Op::GetField2(_) | Op::GetLength)
+                    })
+                    .count() as u32;
+                let caches = if read_sites > 0 {
+                    unsafe { sys::QJS_JitAllocCaches(caller_ctx, bc, read_sites) }
+                } else {
+                    std::ptr::null_mut()
+                };
+                match engine.backend.compile(&decoded, &info, caches) {
                     Ok(func) => {
                         let code =
                             unsafe { std::slice::from_raw_parts(info.buf, info.len as usize) };

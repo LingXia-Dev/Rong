@@ -87,10 +87,10 @@ struct Helpers {
     get_var_undef: FuncId,
     put_var: FuncId,
     get_field: FuncId,
+    get_field_cached: FuncId,
     put_field: FuncId,
     get_array_el: FuncId,
     put_array_el: FuncId,
-    get_length: FuncId,
     get_closure_var: FuncId,
     put_closure_var: FuncId,
     throw_uninitialized: FuncId,
@@ -205,10 +205,13 @@ impl CraneliftBackend {
         builder.symbol("QJS_JitGetVarUndef", sys::QJS_JitGetVarUndef as *const u8);
         builder.symbol("QJS_JitPutVar", sys::QJS_JitPutVar as *const u8);
         builder.symbol("QJS_JitGetField", sys::QJS_JitGetField as *const u8);
+        builder.symbol(
+            "QJS_JitGetFieldCached",
+            sys::QJS_JitGetFieldCached as *const u8,
+        );
         builder.symbol("QJS_JitPutField", sys::QJS_JitPutField as *const u8);
         builder.symbol("QJS_JitGetArrayEl", sys::QJS_JitGetArrayEl as *const u8);
         builder.symbol("QJS_JitPutArrayEl", sys::QJS_JitPutArrayEl as *const u8);
-        builder.symbol("QJS_JitGetLength", sys::QJS_JitGetLength as *const u8);
         builder.symbol(
             "QJS_JitGetClosureVar",
             sys::QJS_JitGetClosureVar as *const u8,
@@ -418,6 +421,12 @@ impl CraneliftBackend {
                 &[ptr_ty, ptr_ty, types::I32, ptr_ty],
                 Some(types::I32),
             )?,
+            get_field_cached: decl(
+                &mut module,
+                "QJS_JitGetFieldCached",
+                &[ptr_ty, ptr_ty, types::I32, ptr_ty, ptr_ty],
+                Some(types::I32),
+            )?,
             put_field: decl(
                 &mut module,
                 "QJS_JitPutField",
@@ -434,12 +443,6 @@ impl CraneliftBackend {
                 &mut module,
                 "QJS_JitPutArrayEl",
                 &[ptr_ty, ptr_ty, ptr_ty, ptr_ty],
-                Some(types::I32),
-            )?,
-            get_length: decl(
-                &mut module,
-                "QJS_JitGetLength",
-                &[ptr_ty, ptr_ty, ptr_ty],
                 Some(types::I32),
             )?,
             get_closure_var: decl(
@@ -480,7 +483,10 @@ impl CraneliftBackend {
         &mut self,
         decoded: &DecodedFunction,
         info: &sys::QJSJitBytecodeInfo,
+        caches: *mut sys::QJSJitPropCache,
     ) -> Result<CompiledFn, String> {
+        // One cache per property read site, in instruction order; none if allocation failed.
+        let mut next_cache = 0usize;
         if self.broken {
             return Err("cranelift module unavailable after previous compilation error".into());
         }
@@ -593,6 +599,9 @@ impl CraneliftBackend {
         let f_get_field = self
             .module
             .declare_func_in_func(self.helpers.get_field, &mut ctx.func);
+        let f_get_field_cached = self
+            .module
+            .declare_func_in_func(self.helpers.get_field_cached, &mut ctx.func);
         let f_put_field = self
             .module
             .declare_func_in_func(self.helpers.put_field, &mut ctx.func);
@@ -602,9 +611,6 @@ impl CraneliftBackend {
         let f_put_array_el = self
             .module
             .declare_func_in_func(self.helpers.put_array_el, &mut ctx.func);
-        let f_get_length = self
-            .module
-            .declare_func_in_func(self.helpers.get_length, &mut ctx.func);
         let f_get_closure = self
             .module
             .declare_func_in_func(self.helpers.get_closure_var, &mut ctx.func);
@@ -1335,10 +1341,14 @@ impl CraneliftBackend {
                         let obj_ptr = b.ins().stack_addr(ptr_ty, frame_slot, s0);
                         let out_ptr = b.ins().stack_addr(ptr_ty, frame_slot, scratch0_off);
                         let atom_v = b.ins().iconst(types::I32, atom as i64);
-                        let c = b
-                            .ins()
-                            .call(f_get_field, &[p_ctx, obj_ptr, atom_v, out_ptr]);
-                        let err = b.inst_results(c)[0];
+                        let err = emit_get_field(
+                            &mut b,
+                            (f_get_field, f_get_field_cached),
+                            ptr_ty,
+                            caches,
+                            &mut next_cache,
+                            [p_ctx, obj_ptr, atom_v, out_ptr],
+                        );
                         emit_free_slot(&mut b, f_free, ptr_ty, p_ctx, frame_slot, s0);
                         copy_slot(&mut b, frame_slot, scratch0_off, s0);
                         emit_check_exc(&mut b, err, exc_block);
@@ -1349,10 +1359,14 @@ impl CraneliftBackend {
                         let obj_ptr = b.ins().stack_addr(ptr_ty, frame_slot, s0);
                         let out_ptr = b.ins().stack_addr(ptr_ty, frame_slot, s1);
                         let atom_v = b.ins().iconst(types::I32, atom as i64);
-                        let c = b
-                            .ins()
-                            .call(f_get_field, &[p_ctx, obj_ptr, atom_v, out_ptr]);
-                        let err = b.inst_results(c)[0];
+                        let err = emit_get_field(
+                            &mut b,
+                            (f_get_field, f_get_field_cached),
+                            ptr_ty,
+                            caches,
+                            &mut next_cache,
+                            [p_ctx, obj_ptr, atom_v, out_ptr],
+                        );
                         emit_check_exc(&mut b, err, exc_block);
                     }
                     Op::PutField(atom) => {
@@ -1418,8 +1432,17 @@ impl CraneliftBackend {
                         let s0 = slot_off(sp - 1);
                         let obj_ptr = b.ins().stack_addr(ptr_ty, frame_slot, s0);
                         let out_ptr = b.ins().stack_addr(ptr_ty, frame_slot, scratch0_off);
-                        let c = b.ins().call(f_get_length, &[p_ctx, obj_ptr, out_ptr]);
-                        let err = b.inst_results(c)[0];
+                        let atom_v = b
+                            .ins()
+                            .iconst(types::I32, unsafe { sys::QJS_JitAtomLength() } as i64);
+                        let err = emit_get_field(
+                            &mut b,
+                            (f_get_field, f_get_field_cached),
+                            ptr_ty,
+                            caches,
+                            &mut next_cache,
+                            [p_ctx, obj_ptr, atom_v, out_ptr],
+                        );
                         emit_free_slot(&mut b, f_free, ptr_ty, p_ctx, frame_slot, s0);
                         copy_slot(&mut b, frame_slot, scratch0_off, s0);
                         emit_check_exc(&mut b, err, exc_block);
@@ -2100,6 +2123,30 @@ fn emit_cleanup_slots(
         let cnt_val = b.ins().iconst(types::I32, slot_count as i64);
         b.ins().call(f_free_slots, &[p_ctx, base_ptr, cnt_val]);
     }
+}
+
+/// A property read through its site's cache when there is one.
+fn emit_get_field(
+    b: &mut FunctionBuilder,
+    (f_plain, f_cached): (
+        cranelift_codegen::ir::FuncRef,
+        cranelift_codegen::ir::FuncRef,
+    ),
+    ptr_ty: types::Type,
+    caches: *mut sys::QJSJitPropCache,
+    next_cache: &mut usize,
+    args: [Value; 4],
+) -> Value {
+    let site = *next_cache;
+    *next_cache += 1;
+    let c = if caches.is_null() {
+        b.ins().call(f_plain, &args)
+    } else {
+        let cache = b.ins().iconst(ptr_ty, unsafe { caches.add(site) } as i64);
+        b.ins()
+            .call(f_cached, &[args[0], args[1], args[2], args[3], cache])
+    };
+    b.inst_results(c)[0]
 }
 
 fn emit_check_exc(b: &mut FunctionBuilder, err_i32: Value, exc_block: Block) {

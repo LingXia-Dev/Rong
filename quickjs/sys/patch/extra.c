@@ -1181,6 +1181,149 @@ int QJS_JitGetField(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *
     return JS_IsException(val) ? 1 : 0;
 }
 
+typedef struct QJSJitCaches {
+    uint32_t count;
+    QJSJitPropCache entries[];
+} QJSJitCaches;
+
+/* Zeroed caches for a function's read sites, owned by its bytecode. */
+QJSJitPropCache *QJS_JitAllocCaches(JSContext *ctx, void *bc, uint32_t count)
+{
+    JSFunctionBytecode *b = bc;
+    QJSJitCaches *c;
+    if (b->jit_caches)
+        return NULL;
+    c = js_mallocz_rt(ctx->rt, sizeof(*c) + count * sizeof(QJSJitPropCache));
+    if (!c)
+        return NULL;
+    c->count = count;
+    b->jit_caches = c;
+    return c->entries;
+}
+
+void QJS_JitFreeCaches(JSRuntime *rt, void *bc)
+{
+    JSFunctionBytecode *b = bc;
+    QJSJitCaches *c = b->jit_caches;
+    if (!c)
+        return;
+    for (uint32_t i = 0; i < c->count; i++) {
+        if (c->entries[i].shape)
+            js_free_shape(rt, c->entries[i].shape);
+    }
+    js_free_rt(rt, c);
+    b->jit_caches = NULL;
+}
+
+void QJS_JitMarkCaches(JSRuntime *rt, void *bc, JS_MarkFunc *mark_func)
+{
+    JSFunctionBytecode *b = bc;
+    QJSJitCaches *c = b->jit_caches;
+    if (!c)
+        return;
+    for (uint32_t i = 0; i < c->count; i++) {
+        if (c->entries[i].shape)
+            mark_func(rt, &((JSShape *)c->entries[i].shape)->header);
+    }
+}
+
+/* A site whose receivers keep moving the property stops refilling: it reads as the interpreter
+   does. */
+#define JIT_CACHE_MAX_FILLS 16
+
+enum { JIT_CACHE_EMPTY, JIT_CACHE_OWN, JIT_CACHE_PROTO };
+
+static void jit_cache_set(JSRuntime *rt, QJSJitPropCache *cache, int kind, JSShape *sh,
+                          uint32_t idx)
+{
+    if (cache->fills >= JIT_CACHE_MAX_FILLS)
+        return;
+    cache->fills++;
+    if (cache->shape)
+        js_free_shape(rt, cache->shape);
+    cache->shape = sh ? js_dup_shape(sh) : NULL;
+    cache->kind = kind;
+    cache->idx = idx;
+}
+
+/* Whether slot `idx` of `o` holds data property `atom`. Atoms are unique within a shape and a
+   deleted entry's atom is cleared, so this alone identifies the property. */
+static inline bool jit_slot_is(JSObject *o, uint32_t idx, JSAtom atom)
+{
+    JSShape *sh = o->shape;
+    JSShapeProperty *prs;
+    if (unlikely(idx >= (uint32_t)sh->prop_count))
+        return false;
+    prs = &get_shape_prop(sh)[idx];
+    return prs->atom == atom && !(prs->flags & JS_PROP_TMASK);
+}
+
+/* Whether an object's shape alone answers a lookup of a non-index atom: true for ordinary
+   objects and for fast arrays, whose exotic part is their index elements only. */
+static inline bool jit_shape_lookup_ok(JSObject *p)
+{
+    return !p->is_exotic || p->fast_array;
+}
+
+/*
+ * get_field with a per-site cache of where the property was. On the receiver: its slot, checked
+ * against the receiver's own shape, so it holds for any receiver that keeps the property in that
+ * slot. On the prototype: also the receiver's shape, which must be a hashed one, held. A hashed
+ * shape is shared and never changed in place while anyone else holds it (js_shape_prepare_update
+ * clones it), so it still lacks the property and still names the same prototype, whose slot is
+ * then checked like an own one. Shapes do not record the class, so the receiver is checked to be
+ * one whose shape answers the lookup.
+ */
+int QJS_JitGetFieldCached(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *out,
+                          QJSJitPropCache *cache)
+{
+    JSValue val;
+    if (likely(JS_VALUE_GET_TAG(*obj) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(*obj);
+        JSShape *sh = p->shape;
+        JSProperty *pr;
+        JSShapeProperty *prs;
+        JSObject *o;
+        if (likely(cache->kind == JIT_CACHE_OWN)) {
+            if (likely(jit_slot_is(p, cache->idx, (JSAtom)atom))) {
+                *out = js_dup(p->prop[cache->idx].u.value);
+                return 0;
+            }
+        } else if (cache->kind == JIT_CACHE_PROTO && sh == cache->shape &&
+                   jit_shape_lookup_ok(p) && jit_slot_is(sh->proto, cache->idx, (JSAtom)atom)) {
+            *out = js_dup(sh->proto->prop[cache->idx].u.value);
+            return 0;
+        }
+        if (unlikely(__JS_AtomIsTaggedInt((JSAtom)atom)))
+            goto generic;
+        /* JS_GetPropertyInternal's walk for a plain data property, filling the cache. */
+        for (o = p;;) {
+            prs = find_own_property(&pr, o, (JSAtom)atom);
+            if (prs) {
+                if (unlikely(prs->flags & JS_PROP_TMASK))
+                    goto generic;
+                if (o == p)
+                    jit_cache_set(ctx->rt, cache, JIT_CACHE_OWN, NULL, (uint32_t)(pr - p->prop));
+                else if (o == sh->proto && sh->is_hashed)
+                    jit_cache_set(ctx->rt, cache, JIT_CACHE_PROTO, sh, (uint32_t)(pr - o->prop));
+                *out = js_dup(pr->u.value);
+                return 0;
+            }
+            if (unlikely(!jit_shape_lookup_ok(o)))
+                goto generic;
+            o = o->shape->proto;
+            if (!o) {
+                *out = JS_UNDEFINED;
+                return 0;
+            }
+        }
+    }
+generic:
+    val = JS_GetPropertyInternal(ctx, *obj, (JSAtom)atom, *obj, false);
+    *out = val;
+    return JS_IsException(val) ? 1 : 0;
+}
+
 int QJS_JitPutField(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val)
 {
     int ret = JS_SetPropertyInternal(
@@ -1238,11 +1381,9 @@ int QJS_JitPutArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, co
     return ret < 0 ? 1 : 0;
 }
 
-int QJS_JitGetLength(JSContext *ctx, const JSValue *obj, JSValue *out)
+uint32_t QJS_JitAtomLength(void)
 {
-    JSValue val = JS_GetProperty(ctx, *obj, JS_ATOM_length);
-    *out = val;
-    return JS_IsException(val) ? 1 : 0;
+    return JS_ATOM_length;
 }
 
 int QJS_JitGetClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, JSValue *out)

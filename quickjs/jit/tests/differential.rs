@@ -910,3 +910,61 @@ fn differential_dynamic_import() {
     "#;
     assert_jit_matches_interpreter("dynamic_import", script);
 }
+
+#[test]
+fn differential_cached_property_reads_follow_shape_changes() {
+    let script = r#"
+        function read(o) { return o.x; }
+        function readTwo(o) { var a = o.x; return [a, o.y]; }
+        function Ctor(v) { this.x = v; this.y = v + 1; }
+        Ctor.prototype.z = "proto";
+        function readZ(o) { return o.z; }
+        var out = [];
+        for (var i = 0; i < 6; i++) {
+            var a = { x: i, y: 1 }, b = { y: 2, x: i };
+            out.push(read(a), read(b), readTwo(a), readTwo(new Ctor(i)), readZ(new Ctor(i)));
+            var c = { x: 1, y: 2 };
+            read(c);
+            delete c.x;
+            out.push(read(c));
+            c.x = "back";
+            out.push(read(c));
+            var d = { x: 1, y: 2 };
+            Object.defineProperty(d, "x", { get() { return "getter " + i; } });
+            out.push(read(d), read({ x: 1, y: 2 }));
+            var e = { x: 1, y: 2 };
+            read(e);
+            e.w = 3;
+            e.x = "changed";
+            out.push(read(e), read([1, 2]), read("str"), read(Object.create({ x: "inherited" })));
+            var f = new Ctor(i);
+            f.z = "own";
+            out.push(readZ(f), readZ(new Ctor(i)));
+        }
+        // Cycles through cached shapes are still collected: a function caching its own
+        // object's shape, whose prototype holds the function.
+        for (var k = 0; k < 50; k++) {
+            var proto = {};
+            proto.get = new Function("o", "return o.v;");
+            var obj = Object.create(proto);
+            obj.v = k;
+            for (var j = 0; j < 3; j++) proto.get(obj);
+        }
+        out.push(read({ x: Symbol.iterator }) === Symbol.iterator);
+        // Reads cached on a prototype see the prototype change, and an own property shadow it.
+        function len(a) { return a.push; }
+        function method(o) { return o.m; }
+        class K { m() { return 1; } }
+        for (var r = 0; r < 4; r++) {
+            var k = new K();
+            out.push(typeof len([r]), typeof method(k), method(Object.create(null)));
+            if (r === 1) K.prototype.m = function () { return 2; };
+            if (r === 2) k.m = "own";
+            out.push(method(k) === "own" ? "own" : method(k)(), typeof len("str"), method(new String("s")));
+            if (r === 3) delete K.prototype.m;
+            out.push(typeof method(new K()));
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("cached_property_reads", script);
+}

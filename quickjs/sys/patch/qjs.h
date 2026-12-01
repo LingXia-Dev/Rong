@@ -173,6 +173,22 @@ int QJS_JitPollInterrupts(JSContext *ctx);
 int QJS_JitCheckStack(JSContext *ctx, size_t frame_bytes);
 void QJS_JitFreeLast(JSContext *ctx, const JSValue *v);
 int32_t QJS_JitRefCountOffset(void);
+
+/*
+ * A property read site's cache: the slot the property was found in, on the receiver itself or,
+ * with the receiver's shared shape held, on its prototype.
+ */
+typedef struct QJSJitPropCache {
+    void *shape;
+    uint32_t idx;
+    uint16_t fills;
+    uint8_t kind;
+} QJSJitPropCache;
+QJSJitPropCache *QJS_JitAllocCaches(JSContext *ctx, void *bc, uint32_t count);
+void QJS_JitFreeCaches(JSRuntime *rt, void *bc);
+void QJS_JitMarkCaches(JSRuntime *rt, void *bc, JS_MarkFunc *mark_func);
+int QJS_JitGetFieldCached(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *out,
+                          QJSJitPropCache *cache);
 int QJS_JitToBool(JSContext *ctx, const JSValue *v);
 int QJS_JitBoxThis(JSContext *ctx, const JSValue *this_obj, JSValue *out);
 void QJS_JitThrowUninitialized(JSContext *ctx, uint32_t idx);
@@ -226,7 +242,7 @@ int QJS_JitGetField(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *
 int QJS_JitPutField(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val);
 int QJS_JitGetArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, JSValue *out);
 int QJS_JitPutArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, const JSValue *val);
-int QJS_JitGetLength(JSContext *ctx, const JSValue *obj, JSValue *out);
+uint32_t QJS_JitAtomLength(void);
 int QJS_JitGetClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, JSValue *out);
 int QJS_JitPutClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, const JSValue *val);
 
