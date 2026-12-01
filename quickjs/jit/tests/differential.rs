@@ -296,7 +296,8 @@ fn max_bytecode_bytes_and_reinit_config() {
         ))
         .unwrap();
     assert_eq!(v2, 42);
-    assert_eq!(jit::stats(&ctx).unwrap().compiled_functions, 1);
+    // f2, and the script that defines it: global definitions compile too.
+    assert_eq!(jit::stats(&ctx).unwrap().compiled_functions, 2);
 }
 
 #[test]

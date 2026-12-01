@@ -571,6 +571,351 @@ int QJS_JitToPropKey2(JSContext *ctx, const JSValue *obj, const JSValue *key, JS
     return JS_IsException(*out) ? 1 : 0;
 }
 
+/*
+ * Opcodes compiled through one helper: `sp` points one past the top of the JIT's stack slots,
+ * laid out as the interpreter's stack, and each case is the interpreter's own. Values the
+ * interpreter consumes by moving `sp` down are left as JS_UNDEFINED, as the JIT keeps every slot
+ * above its stack top, so its cleanup frees exactly what the interpreter's unwinding would.
+ * Returns 1 with a pending exception.
+ */
+int QJS_JitOp(
+    JSContext *ctx,
+    int opcode,
+    uint32_t a,
+    uint32_t b,
+    JSValue *sp,
+    JSValue *slots_end,
+    const JSValue *func_obj,
+    const JSValue *this_obj,
+    int argc,
+    const JSValue *argv
+)
+{
+    JSValue *top = sp;
+    JSObject *fp = JS_VALUE_GET_OBJ(*func_obj);
+    JSFunctionBytecode *fb = fp->u.func.function_bytecode;
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    int ret, failed = 0;
+    (void)this_obj;
+
+    switch ((OPCodeEnum)opcode) {
+    case OP_private_symbol:
+        *sp = JS_NewSymbolFromAtom(ctx, (JSAtom)a, JS_ATOM_TYPE_PRIVATE);
+        sp++;
+        if (JS_IsException(sp[-1]))
+            goto exception;
+        break;
+    case OP_regexp:
+        sp[-2] = js_regexp_constructor_internal(ctx, JS_UNDEFINED, sp[-2], sp[-1]);
+        sp--;
+        if (JS_IsException(sp[-1]))
+            goto exception;
+        break;
+    case OP_push_bigint_i32:
+        *sp++ = __JS_NewShortBigInt(ctx, (int)a);
+        break;
+    case OP_delete:
+        if (js_operator_delete(ctx, sp))
+            goto exception;
+        sp--;
+        break;
+    case OP_delete_var:
+        ret = JS_DeleteGlobalVar(ctx, (JSAtom)a);
+        if (ret < 0)
+            goto exception;
+        *sp++ = js_bool(ret);
+        break;
+    case OP_instanceof:
+        if (js_operator_instanceof(ctx, sp))
+            goto exception;
+        sp--;
+        break;
+    case OP_private_in:
+        if (js_operator_private_in(ctx, sp))
+            goto exception;
+        sp--;
+        break;
+    case OP_typeof_is_undefined:
+    case OP_typeof_is_function: {
+        JSAtom want = opcode == OP_typeof_is_undefined ? JS_ATOM_undefined : JS_ATOM_function;
+        bool is = js_operator_typeof(ctx, sp[-1]) == want;
+        JS_FreeValue(ctx, sp[-1]);
+        sp[-1] = js_bool(is);
+        break;
+    }
+    case OP_get_private_field: {
+        JSValue val = JS_GetPrivateField(ctx, sp[-2], sp[-1]);
+        JS_FreeValue(ctx, sp[-1]);
+        JS_FreeValue(ctx, sp[-2]);
+        sp[-2] = val;
+        sp--;
+        if (JS_IsException(val))
+            goto exception;
+        break;
+    }
+    case OP_put_private_field:
+        ret = JS_SetPrivateField(ctx, sp[-3], sp[-1], sp[-2]);
+        JS_FreeValue(ctx, sp[-3]);
+        JS_FreeValue(ctx, sp[-1]);
+        sp -= 3;
+        if (ret < 0)
+            goto exception;
+        break;
+    case OP_define_private_field:
+        ret = JS_DefinePrivateField(ctx, sp[-3], sp[-2], sp[-1]);
+        JS_FreeValue(ctx, sp[-2]);
+        sp -= 2;
+        if (ret < 0)
+            goto exception;
+        break;
+    case OP_check_brand:
+        ret = JS_CheckBrand(ctx, sp[-2], sp[-1]);
+        if (ret < 0)
+            goto exception;
+        if (!ret) {
+            JS_ThrowTypeError(ctx, "invalid brand on object");
+            goto exception;
+        }
+        break;
+    case OP_add_brand:
+        if (JS_AddBrand(ctx, sp[-2], sp[-1]) < 0)
+            goto exception;
+        JS_FreeValue(ctx, sp[-2]);
+        JS_FreeValue(ctx, sp[-1]);
+        sp -= 2;
+        break;
+    case OP_set_name:
+        if (JS_DefineObjectName(ctx, sp[-1], (JSAtom)a, JS_PROP_CONFIGURABLE) < 0)
+            goto exception;
+        break;
+    case OP_set_name_computed:
+        if (JS_DefineObjectNameComputed(ctx, sp[-1], sp[-2], JS_PROP_CONFIGURABLE) < 0)
+            goto exception;
+        break;
+    case OP_set_proto: {
+        JSValue proto = sp[-1];
+        if (JS_IsObject(proto) || JS_IsNull(proto)) {
+            if (JS_SetPrototypeInternal(ctx, sp[-2], proto, true) < 0)
+                goto exception;
+        }
+        JS_FreeValue(ctx, proto);
+        sp--;
+        break;
+    }
+    case OP_set_home_object:
+        js_method_set_home_object(ctx, sp[-1], sp[-2]);
+        break;
+    case OP_copy_data_properties: {
+        int mask = (int)a;
+        if (JS_CopyDataProperties(ctx, sp[-1 - (mask & 3)], sp[-1 - ((mask >> 2) & 7)],
+                                  sp[-1 - ((mask >> 5) & 7)], 0))
+            goto exception;
+        break;
+    }
+    case OP_define_method:
+    case OP_define_method_computed: {
+        JSValue getter = JS_UNDEFINED, setter = JS_UNDEFINED, value = JS_UNDEFINED, obj;
+        JSAtom atom;
+        int flags, op_flags = (int)b;
+        bool is_computed = opcode == OP_define_method_computed;
+        if (is_computed) {
+            atom = JS_ValueToAtom(ctx, sp[-2]);
+            if (atom == JS_ATOM_NULL)
+                goto exception;
+        } else {
+            atom = (JSAtom)a;
+        }
+        obj = sp[-2 - is_computed];
+        flags = JS_PROP_HAS_CONFIGURABLE | JS_PROP_CONFIGURABLE | JS_PROP_HAS_ENUMERABLE | JS_PROP_THROW;
+        if (op_flags & 4)
+            flags |= JS_PROP_ENUMERABLE;
+        op_flags &= 3;
+        if (op_flags == 0) {
+            value = sp[-1];
+            flags |= JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE | JS_PROP_WRITABLE;
+        } else if (op_flags == 1) {
+            getter = sp[-1];
+            flags |= JS_PROP_HAS_GET;
+        } else {
+            setter = sp[-1];
+            flags |= JS_PROP_HAS_SET;
+        }
+        ret = js_method_set_properties(ctx, sp[-1], atom, flags, obj);
+        if (ret >= 0)
+            ret = JS_DefineProperty(ctx, obj, atom, value, getter, setter, flags);
+        JS_FreeValue(ctx, sp[-1]);
+        if (is_computed) {
+            JS_FreeAtom(ctx, atom);
+            JS_FreeValue(ctx, sp[-2]);
+        }
+        sp -= 1 + is_computed;
+        if (ret < 0)
+            goto exception;
+        break;
+    }
+    case OP_get_super: {
+        JSValue proto = JS_GetPrototype(ctx, sp[-1]);
+        if (JS_IsException(proto))
+            goto exception;
+        JS_FreeValue(ctx, sp[-1]);
+        sp[-1] = proto;
+        break;
+    }
+    case OP_get_super_value: {
+        JSValue val;
+        JSAtom atom = JS_ValueToAtom(ctx, sp[-1]);
+        if (atom == JS_ATOM_NULL)
+            goto exception;
+        val = JS_GetPropertyInternal(ctx, sp[-2], atom, sp[-3], false);
+        JS_FreeAtom(ctx, atom);
+        if (JS_IsException(val))
+            goto exception;
+        JS_FreeValue(ctx, sp[-1]);
+        JS_FreeValue(ctx, sp[-2]);
+        JS_FreeValue(ctx, sp[-3]);
+        sp[-3] = val;
+        sp -= 2;
+        break;
+    }
+    case OP_put_super_value: {
+        JSAtom atom;
+        if (JS_VALUE_GET_TAG(sp[-3]) != JS_TAG_OBJECT) {
+            JS_ThrowTypeErrorNotAnObject(ctx);
+            goto exception;
+        }
+        atom = JS_ValueToAtom(ctx, sp[-2]);
+        if (atom == JS_ATOM_NULL)
+            goto exception;
+        ret = JS_SetPropertyInternal2(ctx, sp[-3], atom, sp[-1], sp[-4], JS_PROP_THROW_STRICT);
+        JS_FreeAtom(ctx, atom);
+        JS_FreeValue(ctx, sp[-4]);
+        JS_FreeValue(ctx, sp[-3]);
+        JS_FreeValue(ctx, sp[-2]);
+        sp -= 4;
+        if (ret < 0)
+            goto exception;
+        break;
+    }
+    case OP_throw_error:
+        switch ((int)b) {
+        case 0: JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, (JSAtom)a); break;
+        case 1: JS_ThrowSyntaxErrorVarRedeclaration(ctx, (JSAtom)a); break;
+        case 2: JS_ThrowReferenceErrorUninitialized(ctx, (JSAtom)a); break;
+        case 3: JS_ThrowReferenceError(ctx, "unsupported reference to 'super'"); break;
+        case 4: JS_ThrowTypeError(ctx, "iterator does not have a throw method"); break;
+        default: JS_ThrowInternalError(ctx, "invalid throw var type %d", (int)b); break;
+        }
+        goto exception;
+    case OP_define_var:
+        if (JS_DefineGlobalVar(ctx, (JSAtom)a, (int)b))
+            goto exception;
+        break;
+    case OP_check_define_var:
+        if (JS_CheckDefineGlobalVar(ctx, (JSAtom)a, (int)b))
+            goto exception;
+        break;
+    case OP_define_func:
+        if (JS_DefineGlobalFunction(ctx, (JSAtom)a, sp[-1], (int)b))
+            goto exception;
+        JS_FreeValue(ctx, sp[-1]);
+        sp--;
+        break;
+    case OP_put_var_init:
+        ret = JS_SetGlobalVar(ctx, (JSAtom)a, sp[-1], OP_put_var_init - OP_put_var);
+        sp--;
+        if (ret < 0)
+            goto exception;
+        break;
+    case OP_apply: {
+        JSValue val = js_function_apply(ctx, sp[-3], 2, vc(&sp[-2]), (int)a);
+        if (JS_IsException(val))
+            goto exception;
+        JS_FreeValue(ctx, sp[-3]);
+        JS_FreeValue(ctx, sp[-2]);
+        JS_FreeValue(ctx, sp[-1]);
+        sp -= 3;
+        *sp++ = val;
+        break;
+    }
+    case OP_call_constructor: {
+        int n = (int)a, i;
+        JSValue *call_argv = sp - n;
+        JSValue val = JS_CallConstructorInternal(ctx, call_argv[-2], call_argv[-1], n,
+                                                 vc(call_argv), 0);
+        if (JS_IsException(val))
+            goto exception;
+        for (i = -2; i < n; i++)
+            JS_FreeValue(ctx, call_argv[i]);
+        sp -= n + 2;
+        *sp++ = val;
+        break;
+    }
+    case OP_define_class:
+    case OP_define_class_computed:
+        if (js_op_define_class(ctx, sp, (JSAtom)a, (int)b, fp->u.func.var_refs, sf,
+                               opcode == OP_define_class_computed) < 0)
+            goto exception;
+        break;
+    case OP_special_object:
+        switch ((int)a) {
+        case OP_SPECIAL_OBJECT_ARGUMENTS:
+            *sp++ = js_build_arguments(ctx, argc, vc((JSValue *)argv));
+            break;
+        case OP_SPECIAL_OBJECT_THIS_FUNC:
+            *sp++ = js_dup(*func_obj);
+            break;
+        case OP_SPECIAL_OBJECT_NEW_TARGET:
+            /* The JIT runs only plain calls: there is no new.target. */
+            *sp++ = JS_UNDEFINED;
+            break;
+        case OP_SPECIAL_OBJECT_HOME_OBJECT:
+            *sp++ = fp->u.func.home_object ? js_dup(JS_MKPTR(JS_TAG_OBJECT, fp->u.func.home_object))
+                                           : JS_UNDEFINED;
+            break;
+        case OP_SPECIAL_OBJECT_VAR_OBJECT:
+            *sp++ = JS_NewObjectProto(ctx, JS_NULL);
+            break;
+        case OP_SPECIAL_OBJECT_IMPORT_META:
+            *sp++ = js_import_meta(ctx);
+            break;
+        case OP_SPECIAL_OBJECT_NULL_PROTO:
+            *sp++ = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
+            break;
+        default:
+            /* Mapped arguments alias the frame's own argument slots: the decoder refuses them. */
+            JS_ThrowInternalError(ctx, "unsupported JIT special object %d", (int)a);
+            goto exception;
+        }
+        if (JS_IsException(sp[-1]))
+            goto exception;
+        break;
+    case OP_rest: {
+        int first = (int)a, i = min_int(first, argc), n = argc - i;
+        *sp++ = js_create_array(ctx, n, n ? vc((JSValue *)&argv[i]) : NULL);
+        if (JS_IsException(sp[-1]))
+            goto exception;
+        break;
+    }
+    case OP_fclosure:
+    case OP_fclosure8:
+        *sp++ = js_closure(ctx, js_dup(fb->cpool[a]), fp->u.func.var_refs, sf);
+        if (JS_IsException(sp[-1]))
+            goto exception;
+        break;
+    default:
+        JS_ThrowInternalError(ctx, "unsupported JIT generic opcode %d", opcode);
+        goto exception;
+    }
+    goto done;
+exception:
+    failed = 1;
+done:
+    /* Everything above the final top was consumed, or never written. */
+    for (JSValue *v = sp; v <= top && v < slots_end; v++)
+        *v = JS_UNDEFINED;
+    return failed;
+}
+
 int QJS_JitThrow(JSContext *ctx, const JSValue *val)
 {
     JS_Throw(ctx, JS_DupValue(ctx, *val));

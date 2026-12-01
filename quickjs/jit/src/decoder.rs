@@ -69,6 +69,157 @@ impl Shuffle {
     }
 }
 
+/// Opcodes that run through `QJS_JitOp`: the operands each reads and its stack effect, as
+/// `quickjs-opcode.h` declares them. `None` when `op` is not one of them.
+fn decode_generic(
+    op: u32,
+    raw: u8,
+    buf: &[u8],
+    pc: usize,
+) -> Result<Option<(Op, usize)>, RejectReason> {
+    use sys::*;
+    let generic = |a: u32, b: u32, pop: u16, push: u16| Op::Generic {
+        opcode: raw,
+        a,
+        b,
+        pop,
+        push,
+        ends: false,
+    };
+    let none = |pop, push| Ok(Some((generic(0, 0, pop, push), 1)));
+    let atom = |pop, push| -> Result<Option<(Op, usize)>, RejectReason> {
+        Ok(Some((generic(read_u32(buf, pc + 1)?, 0, pop, push), 5)))
+    };
+    let atom_u8 = |pop, push| -> Result<Option<(Op, usize)>, RejectReason> {
+        Ok(Some((
+            generic(
+                read_u32(buf, pc + 1)?,
+                read_u8(buf, pc + 5)? as u32,
+                pop,
+                push,
+            ),
+            6,
+        )))
+    };
+    let u8_op = |pop, push| -> Result<Option<(Op, usize)>, RejectReason> {
+        Ok(Some((
+            generic(read_u8(buf, pc + 1)? as u32, 0, pop, push),
+            2,
+        )))
+    };
+    let u16_op = |pop, push| -> Result<Option<(Op, usize)>, RejectReason> {
+        Ok(Some((
+            generic(read_u16(buf, pc + 1)? as u32, 0, pop, push),
+            3,
+        )))
+    };
+    let is = |code: QJSJitOp| op == code as u32;
+    if is(QJSJitOp_QJS_OP_regexp) {
+        return none(2, 1);
+    }
+    if is(QJSJitOp_QJS_OP_delete)
+        || is(QJSJitOp_QJS_OP_instanceof)
+        || is(QJSJitOp_QJS_OP_private_in)
+        || is(QJSJitOp_QJS_OP_get_private_field)
+        || is(QJSJitOp_QJS_OP_set_proto)
+    {
+        return none(2, 1);
+    }
+    if is(QJSJitOp_QJS_OP_typeof_is_undefined)
+        || is(QJSJitOp_QJS_OP_typeof_is_function)
+        || is(QJSJitOp_QJS_OP_get_super)
+    {
+        return none(1, 1);
+    }
+    if is(QJSJitOp_QJS_OP_put_private_field) {
+        return none(3, 0);
+    }
+    if is(QJSJitOp_QJS_OP_define_private_field) || is(QJSJitOp_QJS_OP_get_super_value) {
+        return none(3, 1);
+    }
+    if is(QJSJitOp_QJS_OP_check_brand)
+        || is(QJSJitOp_QJS_OP_set_name_computed)
+        || is(QJSJitOp_QJS_OP_set_home_object)
+    {
+        return none(2, 2);
+    }
+    if is(QJSJitOp_QJS_OP_add_brand) {
+        return none(2, 0);
+    }
+    if is(QJSJitOp_QJS_OP_put_super_value) {
+        return none(4, 0);
+    }
+    if is(QJSJitOp_QJS_OP_private_symbol) || is(QJSJitOp_QJS_OP_delete_var) {
+        return atom(0, 1);
+    }
+    if is(QJSJitOp_QJS_OP_push_bigint_i32) {
+        return Ok(Some((generic(read_i32(buf, pc + 1)? as u32, 0, 0, 1), 5)));
+    }
+    if is(QJSJitOp_QJS_OP_set_name) {
+        return atom(1, 1);
+    }
+    if is(QJSJitOp_QJS_OP_put_var_init) {
+        return atom(1, 0);
+    }
+    if is(QJSJitOp_QJS_OP_copy_data_properties) {
+        return u8_op(3, 3);
+    }
+    if is(QJSJitOp_QJS_OP_define_method) {
+        return atom_u8(2, 1);
+    }
+    if is(QJSJitOp_QJS_OP_define_method_computed) {
+        // The flags byte is `b`, as define_method's is.
+        return Ok(Some((generic(0, read_u8(buf, pc + 1)? as u32, 3, 1), 2)));
+    }
+    if is(QJSJitOp_QJS_OP_throw_error) {
+        let op = Op::Generic {
+            opcode: raw,
+            a: read_u32(buf, pc + 1)?,
+            b: read_u8(buf, pc + 5)? as u32,
+            pop: 0,
+            push: 0,
+            ends: true,
+        };
+        return Ok(Some((op, 6)));
+    }
+    if is(QJSJitOp_QJS_OP_define_var) || is(QJSJitOp_QJS_OP_check_define_var) {
+        return atom_u8(0, 0);
+    }
+    if is(QJSJitOp_QJS_OP_define_func) {
+        return atom_u8(1, 0);
+    }
+    if is(QJSJitOp_QJS_OP_define_class) {
+        return atom_u8(2, 2);
+    }
+    if is(QJSJitOp_QJS_OP_define_class_computed) {
+        return atom_u8(3, 3);
+    }
+    if is(QJSJitOp_QJS_OP_apply) {
+        return u16_op(3, 1);
+    }
+    if is(QJSJitOp_QJS_OP_call_constructor) {
+        let argc = read_u16(buf, pc + 1)?;
+        return Ok(Some((generic(argc as u32, 0, argc + 2, 1), 3)));
+    }
+    if is(QJSJitOp_QJS_OP_special_object) {
+        // Mapped arguments alias the frame's argument slots, which compiled code keeps elsewhere.
+        if read_u8(buf, pc + 1)? == 1 {
+            return Err(RejectReason::UnsupportedOpcode(raw));
+        }
+        return u8_op(0, 1);
+    }
+    if is(QJSJitOp_QJS_OP_rest) {
+        return u16_op(0, 1);
+    }
+    if is(QJSJitOp_QJS_OP_fclosure) {
+        return atom(0, 1);
+    }
+    if is(QJSJitOp_QJS_OP_fclosure8) {
+        return u8_op(0, 1);
+    }
+    Ok(None)
+}
+
 /// Decoded QuickJS instruction normalized into a compact enum for Cranelift lowering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
@@ -89,6 +240,16 @@ pub enum Op {
     Swap,
     /// A fixed rearrangement of the top stack slots; see [`Shuffle`].
     Shuffle(Shuffle),
+    /// An opcode compiled through `QJS_JitOp`, which runs the interpreter's own case on the
+    /// frame's stack slots. `pop`/`push` are its stack effect; `ends` marks one that always throws.
+    Generic {
+        opcode: u8,
+        a: u32,
+        b: u32,
+        pop: u16,
+        push: u16,
+        ends: bool,
+    },
 
     // Locals & arguments
     GetLoc(u16),
@@ -285,6 +446,7 @@ impl Op {
             Op::Dup1 => (2, 3),
             Op::Nip => (2, 1),
             Op::Swap | Op::ToPropKey2 => (2, 2),
+            Op::Generic { pop, push, .. } => (pop as u32, push as u32),
             Op::Shuffle(s) => {
                 let (window, out) = s.spec();
                 (window as u32, out.len() as u32)
@@ -378,7 +540,9 @@ pub fn decode_bytecode(
     while pc < len {
         let raw = buf[pc];
         let op_enum = raw as u32;
+        let generic = decode_generic(op_enum, raw, buf, pc)?;
         let (op, size) = match op_enum {
+            _ if generic.is_some() => generic.unwrap(),
             x if x == sys::QJSJitOp_QJS_OP_nop as u32 => (Op::Nop, 1),
 
             // Push literals
@@ -714,7 +878,12 @@ pub fn decode_bytecode(
                     block_starts.insert(next_pc);
                 }
             }
-            Op::Return | Op::ReturnUndef | Op::Throw | Op::TailCall(_) | Op::TailCallMethod(_)
+            Op::Return
+            | Op::ReturnUndef
+            | Op::Throw
+            | Op::Generic { ends: true, .. }
+            | Op::TailCall(_)
+            | Op::TailCallMethod(_)
                 if next_pc < len =>
             {
                 block_starts.insert(next_pc);
@@ -774,7 +943,12 @@ pub fn decode_bytecode(
                     visit(insn.next_pc)?;
                 }
             }
-            Op::Return | Op::ReturnUndef | Op::Throw | Op::TailCall(_) | Op::TailCallMethod(_) => {}
+            Op::Return
+            | Op::ReturnUndef
+            | Op::Throw
+            | Op::Generic { ends: true, .. }
+            | Op::TailCall(_)
+            | Op::TailCallMethod(_) => {}
             _ => {
                 if insn.next_pc < len {
                     visit(insn.next_pc)?;

@@ -78,6 +78,7 @@ struct Helpers {
     array_from: FuncId,
     throw_value: FuncId,
     to_propkey2: FuncId,
+    generic_op: FuncId,
     get_var: FuncId,
     get_var_undef: FuncId,
     put_var: FuncId,
@@ -192,6 +193,7 @@ impl CraneliftBackend {
         builder.symbol("QJS_JitArrayFrom", sys::QJS_JitArrayFrom as *const u8);
         builder.symbol("QJS_JitThrow", sys::QJS_JitThrow as *const u8);
         builder.symbol("QJS_JitToPropKey2", sys::QJS_JitToPropKey2 as *const u8);
+        builder.symbol("QJS_JitOp", sys::QJS_JitOp as *const u8);
         builder.symbol("QJS_JitGetVar", sys::QJS_JitGetVar as *const u8);
         builder.symbol("QJS_JitGetVarUndef", sys::QJS_JitGetVarUndef as *const u8);
         builder.symbol("QJS_JitPutVar", sys::QJS_JitPutVar as *const u8);
@@ -348,6 +350,23 @@ impl CraneliftBackend {
                 &mut module,
                 "QJS_JitToPropKey2",
                 &[ptr_ty, ptr_ty, ptr_ty, ptr_ty],
+                Some(types::I32),
+            )?,
+            generic_op: decl(
+                &mut module,
+                "QJS_JitOp",
+                &[
+                    ptr_ty,
+                    types::I32,
+                    types::I32,
+                    types::I32,
+                    ptr_ty,
+                    ptr_ty,
+                    ptr_ty,
+                    ptr_ty,
+                    types::I32,
+                    ptr_ty,
+                ],
                 Some(types::I32),
             )?,
             get_var: decl(
@@ -525,6 +544,9 @@ impl CraneliftBackend {
         let f_to_propkey2 = self
             .module
             .declare_func_in_func(self.helpers.to_propkey2, &mut ctx.func);
+        let f_generic_op = self
+            .module
+            .declare_func_in_func(self.helpers.generic_op, &mut ctx.func);
         let f_get_var = self
             .module
             .declare_func_in_func(self.helpers.get_var, &mut ctx.func);
@@ -1106,6 +1128,34 @@ impl CraneliftBackend {
                         b.ins().call(f_throw, &[p_ctx, v_ptr]);
                         b.ins().jump(exc_block, &[]);
                         terminated = true;
+                    }
+                    Op::Generic {
+                        opcode,
+                        a,
+                        b: operand_b,
+                        ends,
+                        ..
+                    } => {
+                        // The interpreter's own case, on the frame's stack slots.
+                        let sp_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp));
+                        let end_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(stack_size));
+                        let op_v = b.ins().iconst(types::I32, opcode as i64);
+                        let a_v = b.ins().iconst(types::I32, a as i64);
+                        let b_v = b.ins().iconst(types::I32, operand_b as i64);
+                        let c = b.ins().call(
+                            f_generic_op,
+                            &[
+                                p_ctx, op_v, a_v, b_v, sp_ptr, end_ptr, p_func_obj, p_this_obj,
+                                p_argc, p_argv,
+                            ],
+                        );
+                        let err = b.inst_results(c)[0];
+                        if ends {
+                            b.ins().jump(exc_block, &[]);
+                            terminated = true;
+                        } else {
+                            emit_check_exc(&mut b, err, exc_block);
+                        }
                     }
                     Op::ToPropKey2 => {
                         let key_off = slot_off(sp - 1);
