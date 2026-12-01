@@ -19,7 +19,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-make
-        uses: taiki-e/install-action@v2.88.0
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-make
 
