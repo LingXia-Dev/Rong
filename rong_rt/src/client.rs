@@ -48,9 +48,80 @@ fn body_frame_timeout(
 }
 
 type HttpClient = Client<
-    hyper_rustls::HttpsConnector<ProxyConnector<HttpConnector<GuardedResolver>>>,
+    RetryConnect<hyper_rustls::HttpsConnector<ProxyConnector<HttpConnector<GuardedResolver>>>>,
     BoxBody<Bytes, Error>,
 >;
+
+/// Waits before each further connect attempt after a reset.
+const CONNECT_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(150), Duration::from_millis(400)];
+
+/// Connects again when the peer or a middlebox resets or aborts the connection while it is
+/// being opened (TCP or the TLS handshake). No request byte has been sent then, so this is
+/// safe for every method. A refusal, a timeout or a certificate error is final. The
+/// request's own timeout and abort still bound every attempt.
+#[derive(Clone, Debug)]
+struct RetryConnect<C> {
+    inner: C,
+}
+
+impl<C> Service<Uri> for RetryConnect<C>
+where
+    C: Service<Uri> + Clone + Send + 'static,
+    C::Response: Send + 'static,
+    C::Error: Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
+    C::Future: Send + 'static,
+{
+    type Response = C::Response;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let first = self.inner.call(uri.clone());
+        // Each retry readies its own clone: `call` may only follow its own `poll_ready`.
+        let mut inner = self.inner.clone();
+        async move {
+            let mut result: Result<C::Response, Self::Error> = first.await.map_err(Into::into);
+            for delay in CONNECT_RETRY_DELAYS {
+                match &result {
+                    Err(error) if is_connection_reset(&**error) => {}
+                    _ => break,
+                }
+                tokio::time::sleep(delay).await;
+                if let Err(error) = futures::future::poll_fn(|cx| inner.poll_ready(cx)).await {
+                    return Err(error.into());
+                }
+                result = inner.call(uri.clone()).await.map_err(Into::into);
+            }
+            result
+        }
+        .boxed()
+    }
+}
+
+/// Whether `error` or one of its causes is a reset or aborted connection.
+fn is_connection_reset(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            )
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
 
 #[derive(Clone, Debug)]
 struct GuardedResolver {
@@ -297,7 +368,7 @@ fn build_client(proxy: Option<ProxyConfig>, connect_timeout: Option<Duration>) -
         .enable_http1()
         .wrap_connector(proxy_connector);
 
-    Client::builder(hyper_util::rt::TokioExecutor::new()).build(https)
+    Client::builder(hyper_util::rt::TokioExecutor::new()).build(RetryConnect { inner: https })
 }
 
 #[cfg(any(feature = "tls-aws-lc", feature = "tls-ring", test))]
@@ -639,6 +710,98 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    /// Fails each connect with `failures` in turn, then connects.
+    #[derive(Clone)]
+    struct FlakyConnect {
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        failures: std::sync::Arc<Vec<std::io::ErrorKind>>,
+    }
+
+    impl Service<Uri> for FlakyConnect {
+        type Response = ();
+        type Error = std::io::Error;
+        type Future = BoxFuture<'static, Result<(), std::io::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _uri: Uri) -> Self::Future {
+            let attempt = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let failure = self.failures.get(attempt).copied();
+            async move {
+                match failure {
+                    Some(kind) => Err(std::io::Error::new(kind, "connect failed")),
+                    None => Ok(()),
+                }
+            }
+            .boxed()
+        }
+    }
+
+    async fn connect_through(failures: Vec<std::io::ErrorKind>) -> (bool, usize) {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut connector = RetryConnect {
+            inner: FlakyConnect {
+                attempts: attempts.clone(),
+                failures: std::sync::Arc::new(failures),
+            },
+        };
+        let connected = connector
+            .call("https://example.com".parse().unwrap())
+            .await
+            .is_ok();
+        (
+            connected,
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_reset_while_connecting_connects_again() {
+        use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+        assert_eq!(connect_through(vec![ConnectionReset]).await, (true, 2));
+        assert_eq!(
+            connect_through(vec![ConnectionReset, ConnectionAborted]).await,
+            (true, 3)
+        );
+        // Two retries, then the reset is the answer.
+        assert_eq!(connect_through(vec![ConnectionReset; 3]).await, (false, 3));
+    }
+
+    #[tokio::test]
+    async fn other_connect_failures_are_final() {
+        use std::io::ErrorKind::{ConnectionRefused, PermissionDenied, TimedOut};
+        for kind in [ConnectionRefused, TimedOut, PermissionDenied] {
+            assert_eq!(connect_through(vec![kind]).await, (false, 1), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_reset_is_found_among_the_causes() {
+        #[derive(Debug)]
+        struct Wrapper(std::io::Error);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("client error (Connect)")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let reset = Wrapper(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        assert!(is_connection_reset(&reset));
+        let refused = Wrapper(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert!(!is_connection_reset(&refused));
     }
 
     #[tokio::test]
