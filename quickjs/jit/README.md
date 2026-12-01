@@ -12,11 +12,12 @@ This crate is internal to `rong_quickjs`. Enable the `quickjs-jit` feature on
   `jit` feature is enabled. The vendored `quickjs-ng` submodule is untouched.
 - **Hot-function compilation**: Normal JS bytecode functions are profiled on
   entry and compiled with Cranelift once their call count reaches
-  `JitConfig::hot_threshold`.
-- **Interpreter fallback**: Functions using opcodes not yet lowered by the JIT
-  (such as generators, `async`/`await`, `try`/`catch`, `with`, `eval`, or child
-  closures capturing outer locals) or frames exceeding 512 slots are marked and
-  run directly in QuickJS's interpreter without recompilation attempts.
+  `JitConfig::hot_threshold` (1000 by default: a compile costs about as much as
+  thousands of interpreted runs of the same function).
+- **Interpreter fallback**: Generators, `async` functions, `with` scopes, direct
+  `eval` and `using` declarations stay in QuickJS's interpreter, as do frames
+  exceeding 512 slots; `tests/coverage.rs` lists every opcode and why. Such a
+  function is marked and never retried.
 - **Platform support**: Enabled on `x86_64` and `aarch64` (Windows, macOS,
   Linux, Android, HarmonyOS). On iOS and other targets, the crate compiles as a
   graceful no-op (`is_supported() == false`).
@@ -25,5 +26,5 @@ This crate is internal to `rong_quickjs`. Enable the `quickjs-jit` feature on
     released when the `JSRuntime` is dropped; avoid `hot_threshold = 1` on
     workloads that continuously evaluate and discard one-shot `new Function`
     closures.
-  - Stack traces preserve JIT call frames (including self-recursion) and report
-    the function's entry line number.
+  - Stack traces preserve JIT call frames and report the function's entry line
+    number.

@@ -6,7 +6,7 @@
 //! purely interpreted with zero JIT hook overhead.
 //!
 //! Compiled native code stays allocated on the owning runtime until that
-//! runtime is dropped; keep `hot_threshold > 1` (the default is `16`) if a
+//! runtime is dropped; keep `hot_threshold > 1` (the default is `1000`) if a
 //! workload dynamically creates and discards many short-lived functions.
 
 use crate::{QJSContext, qjs};

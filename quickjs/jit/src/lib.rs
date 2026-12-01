@@ -14,7 +14,11 @@ use std::ffi::c_void;
 pub struct JitConfig {
     /// Number of calls before a bytecode function is compiled to native code.
     ///
-    /// A threshold of `1` compiles on the first call; the default is `16`.
+    /// A threshold of `1` compiles on the first call; the default is `1000`. Compiling costs
+    /// on the order of 100k CPU instructions per bytecode instruction, while compiled code saves
+    /// a few instructions per bytecode instruction run, so a function pays for its compile
+    /// only after thousands of calls, or fewer if it loops. Lower thresholds make code that runs
+    /// only a few dozen times, such as a UI's first render, slower.
     pub hot_threshold: u32,
     /// Maximum bytecode length (in bytes) eligible for JIT compilation.
     ///
@@ -25,7 +29,7 @@ pub struct JitConfig {
 impl Default for JitConfig {
     fn default() -> Self {
         Self {
-            hot_threshold: 16,
+            hot_threshold: 1000,
             max_bytecode_bytes: 16 * 1024,
         }
     }
