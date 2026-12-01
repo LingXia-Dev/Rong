@@ -409,6 +409,7 @@ fn run(script: &str, enable_jit: bool) -> String {
                 hot_threshold: 1,
                 // The wide-form corpus needs jumps past the 16-bit forms.
                 max_bytecode_bytes: 1 << 20,
+                deferred: false,
             },
         )
         .expect("jit::init should succeed");

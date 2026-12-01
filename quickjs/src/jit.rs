@@ -45,6 +45,13 @@ pub fn set_enabled(ctx: &JSContext<QJSContext>, enabled: bool) -> bool {
     unsafe { rong_quickjs_jit::set_enabled_raw(raw, enabled) }
 }
 
+/// Compiles functions a deferred [`JitConfig`] queued, until `budget` has passed. Call it where
+/// the host has time, such as between UI frames; returns how many functions it took.
+pub fn compile_pending(ctx: &JSContext<QJSContext>, budget: std::time::Duration) -> usize {
+    let raw = raw_runtime(ctx);
+    unsafe { rong_quickjs_jit::compile_pending_raw(raw, ctx.as_ref().ctx, budget) }
+}
+
 /// Returns a snapshot of JIT compilation and execution statistics for the
 /// runtime owning `ctx`, if [`init`] was called.
 pub fn stats(ctx: &JSContext<QJSContext>) -> Option<JitStats> {
