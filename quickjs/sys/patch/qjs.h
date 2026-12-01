@@ -171,8 +171,8 @@ int QJS_JitInvoke(
 
 int QJS_JitPollInterrupts(JSContext *ctx);
 int QJS_JitCheckStack(JSContext *ctx, size_t frame_bytes);
-void QJS_JitDupValue(JSContext *ctx, const JSValue *v);
-void QJS_JitFreeValue(JSContext *ctx, const JSValue *v);
+void QJS_JitFreeLast(JSContext *ctx, const JSValue *v);
+int32_t QJS_JitRefCountOffset(void);
 int QJS_JitToBool(JSContext *ctx, const JSValue *v);
 int QJS_JitBoxThis(JSContext *ctx, const JSValue *this_obj, JSValue *out);
 void QJS_JitThrowUninitialized(JSContext *ctx, uint32_t idx);

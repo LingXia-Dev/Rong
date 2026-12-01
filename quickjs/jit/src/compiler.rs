@@ -62,7 +62,6 @@ struct Helpers {
     on_exception: FuncId,
     init_undefined: FuncId,
     free_slots: FuncId,
-    dup_value: FuncId,
     free_value: FuncId,
     to_bool: FuncId,
     box_this: FuncId,
@@ -172,8 +171,7 @@ impl CraneliftBackend {
             sys::QJS_JitInitUndefined as *const u8,
         );
         builder.symbol("QJS_JitFreeSlots", sys::QJS_JitFreeSlots as *const u8);
-        builder.symbol("QJS_JitDupValue", sys::QJS_JitDupValue as *const u8);
-        builder.symbol("QJS_JitFreeValue", sys::QJS_JitFreeValue as *const u8);
+        builder.symbol("QJS_JitFreeLast", sys::QJS_JitFreeLast as *const u8);
         builder.symbol("QJS_JitToBool", sys::QJS_JitToBool as *const u8);
         builder.symbol("QJS_JitBoxThis", sys::QJS_JitBoxThis as *const u8);
         builder.symbol("QJS_JitCall", sys::QJS_JitCall as *const u8);
@@ -269,8 +267,7 @@ impl CraneliftBackend {
                 &[ptr_ty, ptr_ty, types::I32],
                 None,
             )?,
-            dup_value: decl(&mut module, "QJS_JitDupValue", &[ptr_ty, ptr_ty], None)?,
-            free_value: decl(&mut module, "QJS_JitFreeValue", &[ptr_ty, ptr_ty], None)?,
+            free_value: decl(&mut module, "QJS_JitFreeLast", &[ptr_ty, ptr_ty], None)?,
             to_bool: decl(
                 &mut module,
                 "QJS_JitToBool",
@@ -521,9 +518,6 @@ impl CraneliftBackend {
         let f_free_slots = self
             .module
             .declare_func_in_func(self.helpers.free_slots, &mut ctx.func);
-        let f_dup = self
-            .module
-            .declare_func_in_func(self.helpers.dup_value, &mut ctx.func);
         let f_free = self
             .module
             .declare_func_in_func(self.helpers.free_value, &mut ctx.func);
@@ -735,7 +729,7 @@ impl CraneliftBackend {
                     .load(types::I64, MemFlagsData::trusted(), p_argv, src_off + 8);
                 sstore(&mut b, u, frame_slot, dst_off);
                 sstore(&mut b, tag, frame_slot, dst_off + 8);
-                emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, dst_off, tag);
+                emit_dup_if_ref(&mut b, frame_slot, dst_off, tag);
                 b.ins().jump(next_blk, &[]);
 
                 b.switch_to_block(no_arg_blk);
@@ -853,7 +847,7 @@ impl CraneliftBackend {
                         if info.is_strict_mode != 0 {
                             sstore(&mut b, u, frame_slot, dst);
                             sstore(&mut b, tag, frame_slot, dst + 8);
-                            emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, dst, tag);
+                            emit_dup_if_ref(&mut b, frame_slot, dst, tag);
                         } else {
                             let is_obj = b.ins().icmp_imm_s(IntCC::Equal, tag, TAG_OBJECT);
                             let obj_blk = b.create_block();
@@ -864,8 +858,7 @@ impl CraneliftBackend {
                             b.switch_to_block(obj_blk);
                             sstore(&mut b, u, frame_slot, dst);
                             sstore(&mut b, tag, frame_slot, dst + 8);
-                            let dst_addr = b.ins().stack_addr(ptr_ty, frame_slot, dst);
-                            b.ins().call(f_dup, &[p_ctx, dst_addr]);
+                            emit_rc_inc(&mut b, u);
                             b.ins().jump(done_blk, &[]);
 
                             b.switch_to_block(box_blk);
@@ -886,7 +879,7 @@ impl CraneliftBackend {
                         let dst = slot_off(sp);
                         sstore(&mut b, u, frame_slot, dst);
                         sstore(&mut b, tag, frame_slot, dst + 8);
-                        emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, dst, tag);
+                        emit_dup_if_ref(&mut b, frame_slot, dst, tag);
                     }
 
                     // Stack manipulation
@@ -906,7 +899,7 @@ impl CraneliftBackend {
                         let s0 = slot_off(sp - 1);
                         let dst = slot_off(sp);
                         let tag = copy_slot(&mut b, frame_slot, s0, dst);
-                        emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, dst, tag);
+                        emit_dup_if_ref(&mut b, frame_slot, dst, tag);
                     }
                     Op::Dup1 => {
                         // a b -> a a b
@@ -915,7 +908,7 @@ impl CraneliftBackend {
                         let s2 = slot_off(sp);
                         copy_slot(&mut b, frame_slot, s1, s2);
                         let tag = copy_slot(&mut b, frame_slot, s0, s1);
-                        emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, s1, tag);
+                        emit_dup_if_ref(&mut b, frame_slot, s1, tag);
                     }
                     Op::Shuffle(shuffle) => {
                         let (window, out) = shuffle.spec();
@@ -949,7 +942,7 @@ impl CraneliftBackend {
                             sstore(&mut b, u, frame_slot, dst);
                             sstore(&mut b, tag, frame_slot, dst + 8);
                             if std::mem::replace(&mut seen[src as usize], true) {
-                                emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, dst, tag);
+                                emit_dup_if_ref(&mut b, frame_slot, dst, tag);
                             }
                         }
                         for i in out.len()..window as usize {
@@ -975,7 +968,7 @@ impl CraneliftBackend {
                         let src = loc_off(idx);
                         let dst = slot_off(sp);
                         let tag = copy_slot(&mut b, frame_slot, src, dst);
-                        emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, dst, tag);
+                        emit_dup_if_ref(&mut b, frame_slot, dst, tag);
                     }
                     Op::GetLocCheck(idx) => {
                         let src = loc_off(idx);
@@ -991,15 +984,15 @@ impl CraneliftBackend {
                         b.ins().jump(exc_block, &[]);
                         b.switch_to_block(ok_blk);
                         let tag = copy_slot(&mut b, frame_slot, src, dst);
-                        emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, dst, tag);
+                        emit_dup_if_ref(&mut b, frame_slot, dst, tag);
                     }
                     Op::GetLoc0Loc1 => {
                         let d0 = slot_off(sp);
                         let t0 = copy_slot(&mut b, frame_slot, loc_off(0), d0);
-                        emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, d0, t0);
+                        emit_dup_if_ref(&mut b, frame_slot, d0, t0);
                         let d1 = slot_off(sp + 1);
                         let t1 = copy_slot(&mut b, frame_slot, loc_off(1), d1);
-                        emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, d1, t1);
+                        emit_dup_if_ref(&mut b, frame_slot, d1, t1);
                     }
                     Op::PutLoc(idx) => {
                         let src = slot_off(sp - 1);
@@ -1030,7 +1023,7 @@ impl CraneliftBackend {
                         let dst = loc_off(idx);
                         emit_free_slot(&mut b, f_free, ptr_ty, p_ctx, frame_slot, dst);
                         let tag = copy_slot(&mut b, frame_slot, src, dst);
-                        emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, dst, tag);
+                        emit_dup_if_ref(&mut b, frame_slot, dst, tag);
                     }
                     Op::SetLocUninitialized(idx) => {
                         let dst = loc_off(idx);
@@ -1041,7 +1034,7 @@ impl CraneliftBackend {
                         let src = arg_off(idx);
                         let dst = slot_off(sp);
                         let tag = copy_slot(&mut b, frame_slot, src, dst);
-                        emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, dst, tag);
+                        emit_dup_if_ref(&mut b, frame_slot, dst, tag);
                     }
                     Op::PutArg(idx) => {
                         let src = slot_off(sp - 1);
@@ -1055,7 +1048,7 @@ impl CraneliftBackend {
                         let dst = arg_off(idx);
                         emit_free_slot(&mut b, f_free, ptr_ty, p_ctx, frame_slot, dst);
                         let tag = copy_slot(&mut b, frame_slot, src, dst);
-                        emit_dup_if_ref(&mut b, f_dup, ptr_ty, p_ctx, frame_slot, dst, tag);
+                        emit_dup_if_ref(&mut b, frame_slot, dst, tag);
                     }
 
                     // Closure vars
@@ -2021,24 +2014,30 @@ fn copy_slot(b: &mut FunctionBuilder, slot: StackSlot, src_off: i32, dst_off: i3
     tag
 }
 
-fn emit_dup_if_ref(
-    b: &mut FunctionBuilder,
-    f_dup: cranelift_codegen::ir::FuncRef,
-    ptr_ty: types::Type,
-    p_ctx: Value,
-    slot: StackSlot,
-    off: i32,
-    tag: Value,
-) {
+fn emit_dup_if_ref(b: &mut FunctionBuilder, slot: StackSlot, off: i32, tag: Value) {
     let is_ref = b.ins().icmp_imm_s(IntCC::SignedLessThan, tag, 0);
     let dup_blk = b.create_block();
     let cont_blk = b.create_block();
     b.ins().brif(is_ref, dup_blk, &[], cont_blk, &[]);
     b.switch_to_block(dup_blk);
-    let addr = b.ins().stack_addr(ptr_ty, slot, off);
-    b.ins().call(f_dup, &[p_ctx, addr]);
+    let u = sload(b, slot, off);
+    emit_rc_inc(b, u);
     b.ins().jump(cont_blk, &[]);
     b.switch_to_block(cont_blk);
+}
+
+/// The reference count sits in the allocator header just before the value's pointer.
+fn rc_offset() -> i32 {
+    unsafe { sys::QJS_JitRefCountOffset() }
+}
+
+fn emit_rc_inc(b: &mut FunctionBuilder, ptr: Value) {
+    let rc = b
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), ptr, rc_offset());
+    let next = b.ins().iadd_imm_s(rc, 1);
+    b.ins()
+        .store(MemFlagsData::trusted(), next, ptr, rc_offset());
 }
 
 fn emit_free_slot(
@@ -2051,9 +2050,19 @@ fn emit_free_slot(
 ) {
     let tag = b.ins().stack_load(types::I64, types::I64, slot, off + 8);
     let is_ref = b.ins().icmp_imm_s(IntCC::SignedLessThan, tag, 0);
+    let dec_blk = b.create_block();
     let free_blk = b.create_block();
     let cont_blk = b.create_block();
-    b.ins().brif(is_ref, free_blk, &[], cont_blk, &[]);
+    b.ins().brif(is_ref, dec_blk, &[], cont_blk, &[]);
+    b.switch_to_block(dec_blk);
+    let u = sload(b, slot, off);
+    let rc = b
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), u, rc_offset());
+    let next = b.ins().iadd_imm_s(rc, -1);
+    b.ins().store(MemFlagsData::trusted(), next, u, rc_offset());
+    let last = b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, next, 0);
+    b.ins().brif(last, free_blk, &[], cont_blk, &[]);
     b.switch_to_block(free_blk);
     let addr = b.ins().stack_addr(ptr_ty, slot, off);
     b.ins().call(f_free, &[p_ctx, addr]);

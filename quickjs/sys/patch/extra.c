@@ -301,15 +301,17 @@ int QJS_JitCheckStack(JSContext *ctx, size_t frame_bytes)
     return 0;
 }
 
-void QJS_JitDupValue(JSContext *ctx, const JSValue *v)
+/* Frees a value whose reference count compiled code has already dropped to zero. */
+void QJS_JitFreeLast(JSContext *ctx, const JSValue *v)
 {
-    (void)ctx;
-    JS_DupValue(ctx, *v);
+    js_free_value_rt(ctx->rt, *v);
 }
 
-void QJS_JitFreeValue(JSContext *ctx, const JSValue *v)
+/* Where a reference-counted value's count lives, relative to its pointer. */
+int32_t QJS_JitRefCountOffset(void)
 {
-    JS_FreeValue(ctx, *v);
+    return (int32_t)offsetof(JSMallocBlockHeader, ref_count) -
+           (int32_t)offsetof(JSMallocBlockHeader, user_data);
 }
 
 int QJS_JitToBool(JSContext *ctx, const JSValue *v)
