@@ -123,6 +123,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Runtime
 
+- `rong_rt` HTTP: a connection reset or aborted while it is being opened (TCP
+  or the TLS handshake) is tried again, twice, after 150 ms and 400 ms. No
+  request byte has been sent then, so every method retries. A refusal, a
+  timeout or a certificate error still fails at once, and the request's
+  timeout and abort bound every attempt.
 - Added cross-engine heap and allocator memory statistics via `MemoryUsage` and
   `JSRuntime::memory_usage(&self) -> Option<MemoryUsage>`, plus worker-pool
   sampling on `Worker::memory_usage`, `Rong::memory_usage`,
