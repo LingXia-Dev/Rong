@@ -102,17 +102,7 @@ mod engine {
                 ));
             }
             let stack_limit_ptr = unsafe { sys::QJS_JitStackLimitPtr(rt) } as usize;
-            let direct_calls_ptr = unsafe { sys::QJS_JitDirectCallsPtr(rt) } as usize;
-            let jit_enabled_ptr = unsafe { sys::QJS_JitEnabledPtr(rt) } as usize;
-            let stack_frame_size = unsafe { sys::QJS_JitStackFrameSize() };
-            let current_stack_frame_ptr = unsafe { sys::QJS_JitCurrentStackFramePtr(rt) } as usize;
-            let backend = CraneliftBackend::new(
-                stack_limit_ptr,
-                direct_calls_ptr,
-                jit_enabled_ptr,
-                stack_frame_size,
-                current_stack_frame_ptr,
-            )?;
+            let backend = CraneliftBackend::new(stack_limit_ptr)?;
             Ok(Self {
                 config,
                 backend,

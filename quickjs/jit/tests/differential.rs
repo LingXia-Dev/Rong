@@ -968,3 +968,26 @@ fn differential_cached_property_reads_follow_shape_changes() {
     "#;
     assert_jit_matches_interpreter("cached_property_reads", script);
 }
+
+#[test]
+fn differential_strict_equality_conversions_and_argument_writes() {
+    let script = r#"
+        var o = {}, p = {}, s = Symbol("s");
+        var values = [o, p, s, Symbol("s"), null, undefined, true, false, 0, -0, 1, 1.5, NaN,
+                      "a", "a" + "", "ab".slice(0, 1), "", 1n, 2n ** 70n, 2n ** 70n, [o]];
+        function eq(a, b) { return [a === b, a !== b]; }
+        function keys(o, k) { o[k] = 1; return Object.keys(o).join(); }
+        function objs(v) { var r = 0; with0: for (var k in v) r++; return r; }
+        function* gen(a) { yield a; }
+        function rewrites(a, b) { a = a + 1; b = "x"; return [a, b, arguments.length]; }
+        function passes(x, y) { var r = rewrites(x, y); return [r, x, y]; }
+        var out = [];
+        for (var i = 0; i < values.length; i++)
+            for (var j = 0; j < values.length; j++) out.push(eq(values[i], values[j]));
+        var ks = [1, "k", s, 1.5, null, undefined, true, { toString() { return "obj"; } }];
+        for (var i = 0; i < ks.length; i++) out.push(keys({}, ks[i]));
+        out.push(objs("str"), objs([1, 2]), objs(5), [...gen(3)], passes(1, 2), passes({}, []));
+        JSON.stringify(out, (k, v) => typeof v === "bigint" ? v.toString() : typeof v === "symbol" ? v.toString() : v);
+    "#;
+    assert_jit_matches_interpreter("strict_equality", script);
+}

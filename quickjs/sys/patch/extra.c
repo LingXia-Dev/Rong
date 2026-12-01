@@ -95,16 +95,6 @@ uint64_t QJS_JitGetDirectCalls(JSRuntime *rt)
     return rt->jit_direct_calls;
 }
 
-uint64_t *QJS_JitDirectCallsPtr(JSRuntime *rt)
-{
-    return &rt->jit_direct_calls;
-}
-
-const uint8_t *QJS_JitEnabledPtr(JSRuntime *rt)
-{
-    return &rt->jit_enabled;
-}
-
 const uintptr_t *QJS_JitStackLimitPtr(JSRuntime *rt)
 {
     return &rt->stack_limit;
@@ -165,21 +155,6 @@ typedef struct QJSJitFrame {
     JSValue new_target;
 } QJSJitFrame;
 
-uint32_t QJS_JitStackFrameSize(void)
-{
-    return (uint32_t)sizeof(QJSJitFrame);
-}
-
-uint32_t QJS_JitFrameNewTargetOffset(void)
-{
-    return (uint32_t)offsetof(QJSJitFrame, new_target);
-}
-
-uint32_t QJS_JitFrameIsConstructorOffset(void)
-{
-    return (uint32_t)offsetof(JSStackFrame, is_constructor);
-}
-
 int QJS_JitCheckValueLayout(void)
 {
 #ifdef JS_NAN_BOXING
@@ -192,11 +167,6 @@ int QJS_JitCheckValueLayout(void)
            sizeof(QJSJitFrame) >= 8 &&
            (sizeof(QJSJitFrame) % 8) == 0;
 #endif
-}
-
-void **QJS_JitCurrentStackFramePtr(JSRuntime *rt)
-{
-    return (void **)&rt->current_stack_frame;
 }
 
 void QJS_JitOnException(JSContext *ctx)
@@ -314,9 +284,14 @@ int32_t QJS_JitRefCountOffset(void)
            (int32_t)offsetof(JSMallocBlockHeader, user_data);
 }
 
-int QJS_JitToBool(JSContext *ctx, const JSValue *v)
+/* Truthiness of a frame slot's value, which it releases (the slot is left undefined). */
+int QJS_JitToBool(JSContext *ctx, JSValue *v)
 {
-    return JS_ToBool(ctx, *v);
+    JSValue val = *v;
+    *v = JS_UNDEFINED;
+    int r = JS_ToBool(ctx, val);
+    JS_FreeValue(ctx, val);
+    return r;
 }
 
 int QJS_JitBoxThis(JSContext *ctx, const JSValue *this_obj, JSValue *out)
@@ -350,7 +325,7 @@ void QJS_JitThrowUninitialized(JSContext *ctx, uint32_t idx)
     }
 }
 
-int QJS_JitCall(
+static int jit_call(
     JSContext *ctx,
     const JSValue *func_obj,
     const JSValue *this_obj,
@@ -389,24 +364,94 @@ int QJS_JitCall(
         JS_UNDEFINED,
         argc,
         (JSValue *)argv,
-        JS_CALL_FLAG_COPY_ARGV
+        /* argv is the caller's frame slots, which it frees after the call: the callee may use
+           them as its arguments in place, as with the interpreter's own calls. */
+        0
     );
     *ret_out = res;
     return JS_IsException(res) ? 1 : 0;
 }
 
+/* A call from compiled code; afterwards it frees `free_count` frame slots from `free_base`
+   (callee, this, arguments), which keeps that out of every call site's code. */
+int QJS_JitCall(
+    JSContext *ctx,
+    const JSValue *func_obj,
+    const JSValue *this_obj,
+    int argc,
+    const JSValue *argv,
+    JSValue *ret_out,
+    JSValue *free_base,
+    int free_count
+)
+{
+    int rc = jit_call(ctx, func_obj, this_obj, argc, argv, ret_out);
+    for (int i = 0; i < free_count; i++) {
+        JSValue v = free_base[i];
+        free_base[i] = JS_UNDEFINED;
+        JS_FreeValue(ctx, v);
+    }
+    return rc;
+}
+
+/*
+ * A binary operator on two frame slots. The operands move out of their slots, as the
+ * interpreter's helpers consume them, and the result goes to `dst` (one of the two slots, or a
+ * local for add_loc). On failure the slots are left undefined and the operands released.
+ */
+/* Releases two frame slots whose values compiled code is done with. */
+void QJS_JitFreePair(JSContext *ctx, JSValue *a, JSValue *b)
+{
+    JSValue va = *a, vb = *b;
+    *a = JS_UNDEFINED;
+    *b = JS_UNDEFINED;
+    JS_FreeValue(ctx, va);
+    JS_FreeValue(ctx, vb);
+}
+
 int QJS_JitBinarySlow(
     JSContext *ctx,
     int opcode,
-    const JSValue *a,
-    const JSValue *b,
-    JSValue *out
+    JSValue *a,
+    JSValue *b,
+    JSValue *dst
 )
 {
     JSValue sp[2];
+    JSValue *out = dst;
     int ret;
-    sp[0] = JS_DupValue(ctx, *a);
-    sp[1] = JS_DupValue(ctx, *b);
+    /* The interpreter's own number paths, so results match it to the tag (div makes an int
+       when it can, the others a float). */
+    if (opcode == OP_add || opcode == OP_sub || opcode == OP_mul || opcode == OP_div) {
+        int ta = JS_VALUE_GET_TAG(*a), tb = JS_VALUE_GET_TAG(*b);
+        if ((ta == JS_TAG_INT || ta == JS_TAG_FLOAT64) &&
+            (tb == JS_TAG_INT || tb == JS_TAG_FLOAT64)) {
+            double d1 = ta == JS_TAG_INT ? JS_VALUE_GET_INT(*a) : JS_VALUE_GET_FLOAT64(*a);
+            double d2 = tb == JS_TAG_INT ? JS_VALUE_GET_INT(*b) : JS_VALUE_GET_FLOAT64(*b);
+            JSValue r;
+            if (ta == JS_TAG_INT && tb == JS_TAG_INT && opcode != OP_div) {
+                int64_t v1 = JS_VALUE_GET_INT(*a), v2 = JS_VALUE_GET_INT(*b);
+                int64_t i = opcode == OP_add ? v1 + v2 : opcode == OP_sub ? v1 - v2 : v1 * v2;
+                if ((int)i != i)
+                    r = js_float64((double)i);
+                else if (opcode == OP_mul && i == 0 && (v1 | v2) < 0)
+                    r = js_float64(-0.0);
+                else
+                    r = js_int32((int32_t)i);
+            } else if (opcode == OP_div) {
+                r = js_number(d1 / d2);
+            } else {
+                r = js_float64(opcode == OP_add ? d1 + d2 : opcode == OP_sub ? d1 - d2 : d1 * d2);
+            }
+            *b = JS_UNDEFINED;
+            *dst = r;
+            return 0;
+        }
+    }
+    sp[0] = *a;
+    sp[1] = *b;
+    *a = JS_UNDEFINED;
+    *b = JS_UNDEFINED;
     switch ((OPCodeEnum)opcode) {
     case OP_add:
         ret = js_add_slow(ctx, sp + 2);
@@ -569,7 +614,7 @@ int QJS_JitArrayFrom(JSContext *ctx, int argc, const JSValue *argv, JSValue *out
     return JS_IsException(*out) ? 1 : 0;
 }
 
-int QJS_JitDefineField(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val)
+static int jit_define_field(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val)
 {
     return JS_DefinePropertyValue(ctx, *obj, (JSAtom)atom, js_dup(*val),
                                   JS_PROP_C_W_E | JS_PROP_THROW) < 0;
@@ -1151,7 +1196,7 @@ int QJS_JitPutVar(JSContext *ctx, uint32_t atom, const JSValue *val)
     return ret < 0 ? 1 : 0;
 }
 
-int QJS_JitGetField(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *out)
+static int jit_get_field(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *out)
 {
     /* The interpreter's OP_get_field fast path: an own or inherited plain data property is read
        straight from the shape, without JS_GetProperty's generic lookup. */
@@ -1274,8 +1319,8 @@ static inline bool jit_shape_lookup_ok(JSObject *p)
  * then checked like an own one. Shapes do not record the class, so the receiver is checked to be
  * one whose shape answers the lookup.
  */
-int QJS_JitGetFieldCached(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *out,
-                          QJSJitPropCache *cache)
+static int jit_get_field_cached(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *out,
+                                QJSJitPropCache *cache)
 {
     JSValue val;
     if (likely(JS_VALUE_GET_TAG(*obj) == JS_TAG_OBJECT)) {
@@ -1324,7 +1369,7 @@ generic:
     return JS_IsException(val) ? 1 : 0;
 }
 
-int QJS_JitPutField(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val)
+static int jit_put_field(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val)
 {
     int ret = JS_SetPropertyInternal(
         ctx,
@@ -1336,7 +1381,7 @@ int QJS_JitPutField(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSV
     return ret < 0 ? 1 : 0;
 }
 
-int QJS_JitGetArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, JSValue *out)
+static int jit_get_array_el(JSContext *ctx, const JSValue *obj, const JSValue *idx, JSValue *out)
 {
     JSValue val;
     if (likely(JS_VALUE_GET_TAG(*obj) == JS_TAG_OBJECT &&
@@ -1359,7 +1404,7 @@ int QJS_JitGetArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, JS
     return JS_IsException(val) ? 1 : 0;
 }
 
-int QJS_JitPutArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, const JSValue *val)
+static int jit_put_array_el(JSContext *ctx, const JSValue *obj, const JSValue *idx, const JSValue *val)
 {
     int ret;
     if (likely(JS_VALUE_GET_TAG(*obj) == JS_TAG_OBJECT &&
@@ -1412,6 +1457,82 @@ uint32_t QJS_JitFuncVarRefsOffset(void)
 uint32_t QJS_JitVarRefValueOffset(void)
 {
     return (uint32_t)offsetof(JSVarRef, pvalue);
+}
+
+
+/*
+ * The property helpers compiled code calls. They consume what the instruction pops: a read's
+ * result replaces the object in its slot when `out` is that slot (get_field, get_array_el) and
+ * the key slot is released; writes release the object, key and value slots. On failure the
+ * slots are left for the frame's cleanup.
+ */
+int QJS_JitGetField(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *out)
+{
+    JSValue o = *obj, v;
+    if (jit_get_field(ctx, &o, atom, &v))
+        return 1;
+    if (out == obj)
+        JS_FreeValue(ctx, o);
+    *out = v;
+    return 0;
+}
+
+int QJS_JitGetFieldCached(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *out,
+                          QJSJitPropCache *cache)
+{
+    JSValue o = *obj, v;
+    if (jit_get_field_cached(ctx, &o, atom, &v, cache))
+        return 1;
+    if (out == obj)
+        JS_FreeValue(ctx, o);
+    *out = v;
+    return 0;
+}
+
+int QJS_JitGetArrayEl(JSContext *ctx, JSValue *obj, JSValue *idx, JSValue *out)
+{
+    JSValue o = *obj, k = *idx, v;
+    if (jit_get_array_el(ctx, &o, &k, &v))
+        return 1;
+    *idx = JS_UNDEFINED;
+    JS_FreeValue(ctx, k);
+    if (out == obj)
+        JS_FreeValue(ctx, o);
+    *out = v;
+    return 0;
+}
+
+int QJS_JitPutField(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *val)
+{
+    int r = jit_put_field(ctx, obj, atom, val);
+    JSValue o = *obj, v = *val;
+    *obj = JS_UNDEFINED;
+    *val = JS_UNDEFINED;
+    JS_FreeValue(ctx, v);
+    JS_FreeValue(ctx, o);
+    return r;
+}
+
+int QJS_JitPutArrayEl(JSContext *ctx, JSValue *obj, JSValue *idx, JSValue *val)
+{
+    int r = jit_put_array_el(ctx, obj, idx, val);
+    JSValue o = *obj, k = *idx, v = *val;
+    *obj = JS_UNDEFINED;
+    *idx = JS_UNDEFINED;
+    *val = JS_UNDEFINED;
+    JS_FreeValue(ctx, v);
+    JS_FreeValue(ctx, k);
+    JS_FreeValue(ctx, o);
+    return r;
+}
+
+int QJS_JitDefineField(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *val)
+{
+    int r = jit_define_field(ctx, obj, atom, val);
+    JSValue v = *val;
+    *val = JS_UNDEFINED;
+    JS_FreeValue(ctx, v);
+    return r;
 }
 
 #endif /* CONFIG_RONG_JIT */
