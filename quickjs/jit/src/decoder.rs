@@ -213,6 +213,9 @@ fn decode_generic(
     {
         return u16_op(1, 0);
     }
+    if is(QJSJitOp_QJS_OP_import) {
+        return none(2, 1);
+    }
     if is(QJSJitOp_QJS_OP_check_ctor) {
         return none(0, 0);
     }

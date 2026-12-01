@@ -1019,6 +1019,16 @@ int QJS_JitOp(
     case OP_close_loc:
         close_lexical_var(ctx, fb, sf, (int)a);
         break;
+    case OP_import: {
+        JSValue val = js_dynamic_import(ctx, sp[-2], sp[-1]);
+        if (JS_IsException(val))
+            goto exception;
+        JS_FreeValue(ctx, sp[-2]);
+        JS_FreeValue(ctx, sp[-1]);
+        sp--;
+        sp[-1] = val;
+        break;
+    }
     case OP_fclosure:
     case OP_fclosure8:
         *sp++ = js_closure(ctx, js_dup(fb->cpool[a]), fp->u.func.var_refs, sf);

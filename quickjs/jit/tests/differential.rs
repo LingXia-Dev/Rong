@@ -897,3 +897,16 @@ fn differential_constructors() {
         assert!(stats.compiled_functions >= 12, "{stats:?}");
     }
 }
+
+#[test]
+fn differential_dynamic_import() {
+    let script = r#"
+        function load(s) { var p = import(s); return [typeof p, p instanceof Promise]; }
+        function withOptions(s) { return typeof import(s, { with: { type: "json" } }); }
+        function badOptions(s) { try { return typeof import(s, 1); } catch (e) { return e.name; } }
+        var out = [];
+        for (var i = 0; i < 4; i++) out.push(load("./m" + i + ".js"), withOptions("x"), badOptions("y"));
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("dynamic_import", script);
+}
