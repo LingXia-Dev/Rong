@@ -144,7 +144,7 @@ fn apply_jit_hooks(src: &mut String) {
     inject_once(
         src,
         "    b = p->u.func.function_bytecode;\n\n    if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {",
-        "    b = p->u.func.function_bytecode;\n\n#ifdef CONFIG_RONG_JIT\n    if (unlikely(rt->jit_call != NULL) && b->func_kind == JS_FUNC_NORMAL && !(flags & JS_CALL_FLAG_CONSTRUCTOR)) {\n        JSValue jit_ret;\n        if (rt->jit_call(caller_ctx, rt->jit_opaque, b, &func_obj, &this_obj, argc, argv, flags, &jit_ret)) {\n            return jit_ret;\n        }\n    }\n#endif\n\n    if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {",
+        "    b = p->u.func.function_bytecode;\n\n#ifdef CONFIG_RONG_JIT\n    if (unlikely(rt->jit_call != NULL) && b->func_kind == JS_FUNC_NORMAL) {\n        JSValue jit_ret;\n        if (rt->jit_call(caller_ctx, rt->jit_opaque, b, &func_obj, &this_obj, &new_target, argc, argv, flags, &jit_ret)) {\n            return jit_ret;\n        }\n    }\n#endif\n\n    if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {",
         "JS_CallInternal jit hook",
     );
 

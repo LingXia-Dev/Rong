@@ -859,3 +859,41 @@ fn differential_captured_locals_and_closures() {
         assert!(stats.compiled_functions >= 10, "{stats:?}");
     }
 }
+
+#[test]
+fn differential_constructors() {
+    let script = r#"
+        function Point(x, y) { this.x = x; this.y = y; }
+        Point.prototype.sum = function () { return this.x + this.y; };
+        function Factory(v) { if (!new.target) return new Factory(v); this.v = v; this.t = typeof new.target; }
+        function ReturnsObject(v) { this.ignored = true; return { v }; }
+        function ReturnsPrimitive(v) { this.v = v; return 7; }
+        class Base { constructor(v) { this.v = v; this.kind = new.target.name; } get twice() { return this.v * 2; } }
+        class Derived extends Base { constructor(v) { super(v + 1); this.d = this.v * 10; } }
+        class Implicit extends Base {}
+        class Spread extends Base { constructor(...args) { super(...args); } }
+        class ReturnsOther extends Base { constructor(v) { super(v); return { other: v }; } }
+        class BadReturn extends Base { constructor(v) { super(v); return 1; } }
+        class NoSuper extends Base { constructor() { } }
+        class TwiceSuper extends Base { constructor(v) { super(v); super(v); } }
+        function plainCallOfClass() { try { Base(1); } catch (e) { return e.message; } }
+        function tryNew(C, v) { try { return JSON.stringify(new C(v)); } catch (e) { return e.constructor.name + ": " + e.message; } }
+        var out = [];
+        for (var i = 0; i < 5; i++) {
+            var p = new Point(i, i + 1);
+            out.push(p.sum(), JSON.stringify(Factory(i)), JSON.stringify(new Factory(i)));
+            out.push(JSON.stringify(new ReturnsObject(i)), JSON.stringify(new ReturnsPrimitive(i)));
+            var d = new Derived(i);
+            out.push(JSON.stringify(d), d.twice, d instanceof Base, JSON.stringify(new Implicit(i)), JSON.stringify(new Spread(i)));
+            out.push(tryNew(ReturnsOther, i), tryNew(BadReturn, i), tryNew(NoSuper, i), tryNew(TwiceSuper, i), plainCallOfClass());
+            out.push(Reflect.construct(Base, [i], Derived).kind);
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("constructors", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 12, "{stats:?}");
+    }
+}

@@ -90,6 +90,7 @@ typedef int (*QJSJitCallHook)(
     void *bytecode,
     const JSValue *func_obj,
     const JSValue *this_obj,
+    const JSValue *new_target,
     int argc,
     const JSValue *argv,
     int flags,
@@ -149,6 +150,8 @@ void QJS_JitSetBytecodeEntry(void *bc, QJSJitNativeFn fn);
 uint32_t QJS_JitIncCallCount(void *bc);
 uint32_t QJS_JitValueSize(void);
 uint32_t QJS_JitStackFrameSize(void);
+uint32_t QJS_JitFrameNewTargetOffset(void);
+uint32_t QJS_JitFrameIsConstructorOffset(void);
 int QJS_JitCheckValueLayout(void);
 void **QJS_JitCurrentStackFramePtr(JSRuntime *rt);
 void QJS_JitOnException(JSContext *ctx);
@@ -160,6 +163,7 @@ int QJS_JitInvoke(
     const void *bc,
     const JSValue *func_obj,
     const JSValue *this_obj,
+    const JSValue *new_target,
     int argc,
     const JSValue *argv,
     JSValue *ret_out

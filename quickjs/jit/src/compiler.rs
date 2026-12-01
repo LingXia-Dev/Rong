@@ -2815,6 +2815,18 @@ fn emit_direct_or_generic_call(
             .load(types::I64, MemFlagsData::trusted(), parent_sf, off);
         b.ins().stack_store(types::I64, word, self_sf_slot, off);
     }
+    // A plain call: no new.target, whatever the caller was invoked with.
+    let new_target_off = unsafe { sys::QJS_JitFrameNewTargetOffset() } as i32;
+    let undef_tag = b.ins().iconst(types::I64, TAG_UNDEFINED);
+    let zero = b.ins().iconst(types::I64, 0);
+    b.ins()
+        .stack_store(ptr_ty, zero, self_sf_slot, new_target_off);
+    b.ins()
+        .stack_store(ptr_ty, undef_tag, self_sf_slot, new_target_off + 8);
+    let is_ctor_off = unsafe { sys::QJS_JitFrameIsConstructorOffset() } as i32;
+    let not_ctor = b.ins().iconst(types::I8, 0);
+    b.ins()
+        .stack_store(ptr_ty, not_ctor, self_sf_slot, is_ctor_off);
     let child_sf = b.ins().stack_addr(ptr_ty, self_sf_slot, 0);
     b.ins()
         .store(MemFlagsData::trusted(), child_sf, sf_slot_addr, 0);

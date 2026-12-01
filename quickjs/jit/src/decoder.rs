@@ -213,6 +213,15 @@ fn decode_generic(
     {
         return u16_op(1, 0);
     }
+    if is(QJSJitOp_QJS_OP_check_ctor) {
+        return none(0, 0);
+    }
+    if is(QJSJitOp_QJS_OP_check_ctor_return) {
+        return none(1, 2);
+    }
+    if is(QJSJitOp_QJS_OP_init_ctor) {
+        return none(0, 1);
+    }
     if is(QJSJitOp_QJS_OP_close_loc) {
         return u16_op(0, 0);
     }

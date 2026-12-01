@@ -156,9 +156,28 @@ uint32_t QJS_JitValueSize(void)
     return (uint32_t)sizeof(JSValue);
 }
 
+/*
+ * The frame compiled code runs under: the interpreter's frame, plus the new.target the
+ * interpreter keeps in a local. Undefined for a plain call.
+ */
+typedef struct QJSJitFrame {
+    JSStackFrame sf;
+    JSValue new_target;
+} QJSJitFrame;
+
 uint32_t QJS_JitStackFrameSize(void)
 {
-    return (uint32_t)sizeof(JSStackFrame);
+    return (uint32_t)sizeof(QJSJitFrame);
+}
+
+uint32_t QJS_JitFrameNewTargetOffset(void)
+{
+    return (uint32_t)offsetof(QJSJitFrame, new_target);
+}
+
+uint32_t QJS_JitFrameIsConstructorOffset(void)
+{
+    return (uint32_t)offsetof(JSStackFrame, is_constructor);
 }
 
 int QJS_JitCheckValueLayout(void)
@@ -170,8 +189,8 @@ int QJS_JitCheckValueLayout(void)
            offsetof(JSValue, u) == 0 &&
            offsetof(JSValue, tag) == 8 &&
            offsetof(JSStackFrame, prev_frame) == 0 &&
-           sizeof(JSStackFrame) >= 8 &&
-           (sizeof(JSStackFrame) % 8) == 0;
+           sizeof(QJSJitFrame) >= 8 &&
+           (sizeof(QJSJitFrame) % 8) == 0;
 #endif
 }
 
@@ -208,35 +227,38 @@ static inline int jit_invoke_impl(
     const JSFunctionBytecode *b,
     const JSValue *func_obj,
     const JSValue *this_obj,
+    const JSValue *new_target,
     int argc,
     const JSValue *argv,
     JSValue *ret_out
 )
 {
     JSRuntime *rt = ctx->rt;
-    JSStackFrame sf;
+    QJSJitFrame frame;
+    JSStackFrame *sf = &frame.sf;
     int rc;
 
-    sf.prev_frame = rt->current_stack_frame;
-    sf.cur_func = *func_obj;
-    sf.arg_buf = NULL;
-    sf.var_buf = NULL;
-    sf.var_refs = NULL;
-    sf.cur_pc = b->byte_code_buf + 1;
-    sf.var_ref_count = 0;
-    sf.arg_count = 0;
-    sf.is_strict_mode = b->is_strict_mode;
-    sf.is_constructor = false;
-    sf.cur_sp = NULL;
-    sf.cur_gc_obj = NULL;
-    rt->current_stack_frame = &sf;
+    sf->prev_frame = rt->current_stack_frame;
+    sf->cur_func = *func_obj;
+    sf->arg_buf = NULL;
+    sf->var_buf = NULL;
+    sf->var_refs = NULL;
+    sf->cur_pc = b->byte_code_buf + 1;
+    sf->var_ref_count = 0;
+    sf->arg_count = 0;
+    sf->is_strict_mode = b->is_strict_mode;
+    sf->is_constructor = !JS_IsUndefined(*new_target);
+    sf->cur_sp = NULL;
+    sf->cur_gc_obj = NULL;
+    frame.new_target = *new_target;
+    rt->current_stack_frame = sf;
 
     rc = fn(ctx, func_obj, this_obj, argc, argv, ret_out);
 
     if (unlikely(rc == 0 && JS_IsException(*ret_out))) {
         QJS_JitOnException(ctx);
     }
-    rt->current_stack_frame = sf.prev_frame;
+    rt->current_stack_frame = sf->prev_frame;
     return rc;
 }
 
@@ -246,6 +268,7 @@ int QJS_JitInvoke(
     const void *bc,
     const JSValue *func_obj,
     const JSValue *this_obj,
+    const JSValue *new_target,
     int argc,
     const JSValue *argv,
     JSValue *ret_out
@@ -257,6 +280,7 @@ int QJS_JitInvoke(
         (const JSFunctionBytecode *)bc,
         func_obj,
         this_obj,
+        new_target,
         argc,
         argv,
         ret_out
@@ -346,7 +370,9 @@ int QJS_JitCall(
                     return 1;
                 }
                 JSContext *exec_ctx = b->realm ? b->realm : ctx;
-                int rc = jit_invoke_impl(exec_ctx, fn, b, func_obj, this_obj, argc, argv, ret_out);
+                JSValue undef = JS_UNDEFINED;
+                int rc = jit_invoke_impl(exec_ctx, fn, b, func_obj, this_obj, &undef, argc, argv,
+                                         ret_out);
                 if (likely(rc == 0)) {
                     return JS_IsException(*ret_out) ? 1 : 0;
                 }
@@ -595,6 +621,8 @@ int QJS_JitOp(
     JSObject *fp = JS_VALUE_GET_OBJ(*func_obj);
     JSFunctionBytecode *fb = fp->u.func.function_bytecode;
     JSStackFrame *sf = ctx->rt->current_stack_frame;
+    /* Compiled code always runs under a QJSJitFrame. */
+    JSValue new_target = ((QJSJitFrame *)sf)->new_target;
     int ret, failed = 0;
     (void)this_obj;
 
@@ -865,8 +893,7 @@ int QJS_JitOp(
             *sp++ = js_dup(*func_obj);
             break;
         case OP_SPECIAL_OBJECT_NEW_TARGET:
-            /* The JIT runs only plain calls: there is no new.target. */
-            *sp++ = JS_UNDEFINED;
+            *sp++ = js_dup(new_target);
             break;
         case OP_SPECIAL_OBJECT_HOME_OBJECT:
             *sp++ = fp->u.func.home_object ? js_dup(JS_MKPTR(JS_TAG_OBJECT, fp->u.func.home_object))
@@ -953,6 +980,40 @@ int QJS_JitOp(
         set_value(ctx, var_ref->pvalue, sp[-1]);
         sp[-1] = JS_UNDEFINED;
         sp--;
+        break;
+    }
+    case OP_check_ctor_return:
+        /* true if 'this' is what the constructor returns */
+        if (!JS_IsObject(sp[-1])) {
+            if (!JS_IsUndefined(sp[-1])) {
+                JS_ThrowTypeError(ctx, "derived class constructor must return an object or undefined");
+                goto exception;
+            }
+            *sp++ = JS_TRUE;
+        } else {
+            *sp++ = JS_FALSE;
+        }
+        break;
+    case OP_check_ctor:
+        if (JS_IsUndefined(new_target)) {
+            JS_ThrowTypeError(ctx, "class constructors must be invoked with 'new'");
+            goto exception;
+        }
+        break;
+    case OP_init_ctor: {
+        JSValue super, val;
+        if (JS_IsUndefined(new_target)) {
+            JS_ThrowTypeError(ctx, "class constructors must be invoked with 'new'");
+            goto exception;
+        }
+        super = JS_GetPrototype(ctx, *func_obj);
+        if (JS_IsException(super))
+            goto exception;
+        val = JS_CallConstructor2(ctx, super, new_target, argc, vc((JSValue *)argv));
+        JS_FreeValue(ctx, super);
+        if (JS_IsException(val))
+            goto exception;
+        *sp++ = val;
         break;
     }
     case OP_close_loc:

@@ -52,6 +52,7 @@ mod tests {
             bc: *mut std::ffi::c_void,
             _func_obj: *const JSValue,
             _this_obj: *const JSValue,
+            _new_target: *const JSValue,
             _argc: std::ffi::c_int,
             _argv: *const JSValue,
             _flags: std::ffi::c_int,
