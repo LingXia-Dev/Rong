@@ -244,7 +244,8 @@ int QJS_JitGetArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, JS
 int QJS_JitPutArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, const JSValue *val);
 uint32_t QJS_JitAtomLength(void);
 int QJS_JitGetClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, JSValue *out);
-int QJS_JitPutClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, const JSValue *val);
+uint32_t QJS_JitFuncVarRefsOffset(void);
+uint32_t QJS_JitVarRefValueOffset(void);
 
 #endif /* CONFIG_RONG_JIT */
 

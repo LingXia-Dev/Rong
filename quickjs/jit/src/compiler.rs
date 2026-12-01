@@ -92,7 +92,6 @@ struct Helpers {
     get_array_el: FuncId,
     put_array_el: FuncId,
     get_closure_var: FuncId,
-    put_closure_var: FuncId,
     throw_uninitialized: FuncId,
 }
 
@@ -215,10 +214,6 @@ impl CraneliftBackend {
         builder.symbol(
             "QJS_JitGetClosureVar",
             sys::QJS_JitGetClosureVar as *const u8,
-        );
-        builder.symbol(
-            "QJS_JitPutClosureVar",
-            sys::QJS_JitPutClosureVar as *const u8,
         );
         builder.symbol(
             "QJS_JitThrowUninitialized",
@@ -451,12 +446,6 @@ impl CraneliftBackend {
                 &[ptr_ty, ptr_ty, types::I32, ptr_ty],
                 Some(types::I32),
             )?,
-            put_closure_var: decl(
-                &mut module,
-                "QJS_JitPutClosureVar",
-                &[ptr_ty, ptr_ty, types::I32, ptr_ty],
-                Some(types::I32),
-            )?,
             throw_uninitialized: decl(
                 &mut module,
                 "QJS_JitThrowUninitialized",
@@ -614,9 +603,6 @@ impl CraneliftBackend {
         let f_get_closure = self
             .module
             .declare_func_in_func(self.helpers.get_closure_var, &mut ctx.func);
-        let f_put_closure = self
-            .module
-            .declare_func_in_func(self.helpers.put_closure_var, &mut ctx.func);
         let f_throw_tdz = self
             .module
             .declare_func_in_func(self.helpers.throw_uninitialized, &mut ctx.func);
@@ -1059,35 +1045,45 @@ impl CraneliftBackend {
 
                     // Closure vars
                     Op::GetVarRef(idx) => {
+                        // Read through the closure's JSVarRef as the interpreter does; only an
+                        // uninitialized binding calls out, to throw.
                         let dst = slot_off(sp);
+                        let pv = emit_var_ref_value_ptr(&mut b, ptr_ty, p_func_obj, idx);
+                        let u = b.ins().load(types::I64, MemFlagsData::trusted(), pv, 0);
+                        let tag = b.ins().load(types::I64, MemFlagsData::trusted(), pv, 8);
+                        let is_uninit = b.ins().icmp_imm_s(IntCC::Equal, tag, TAG_UNINITIALIZED);
+                        let tdz_blk = b.create_block();
+                        let ok_blk = b.create_block();
+                        b.ins().brif(is_uninit, tdz_blk, &[], ok_blk, &[]);
+                        b.switch_to_block(tdz_blk);
                         let dst_ptr = b.ins().stack_addr(ptr_ty, frame_slot, dst);
                         let idx_val = b.ins().iconst(types::I32, idx as i64);
-                        let c = b
-                            .ins()
+                        b.ins()
                             .call(f_get_closure, &[p_ctx, p_func_obj, idx_val, dst_ptr]);
-                        let err = b.inst_results(c)[0];
-                        emit_check_exc(&mut b, err, exc_block);
+                        b.ins().jump(exc_block, &[]);
+                        b.switch_to_block(ok_blk);
+                        sstore(&mut b, u, frame_slot, dst);
+                        sstore(&mut b, tag, frame_slot, dst + 8);
+                        emit_dup_if_ref(&mut b, frame_slot, dst, tag);
                     }
-                    Op::PutVarRef(idx) => {
+                    Op::PutVarRef(idx) | Op::SetVarRef(idx) => {
+                        // The new value goes in; the old one is freed after, as set_value does.
                         let src = slot_off(sp - 1);
-                        let src_ptr = b.ins().stack_addr(ptr_ty, frame_slot, src);
-                        let idx_val = b.ins().iconst(types::I32, idx as i64);
-                        let c = b
-                            .ins()
-                            .call(f_put_closure, &[p_ctx, p_func_obj, idx_val, src_ptr]);
-                        let err = b.inst_results(c)[0];
-                        emit_free_and_undef(&mut b, f_free, ptr_ty, p_ctx, frame_slot, src);
-                        emit_check_exc(&mut b, err, exc_block);
-                    }
-                    Op::SetVarRef(idx) => {
-                        let src = slot_off(sp - 1);
-                        let src_ptr = b.ins().stack_addr(ptr_ty, frame_slot, src);
-                        let idx_val = b.ins().iconst(types::I32, idx as i64);
-                        let c = b
-                            .ins()
-                            .call(f_put_closure, &[p_ctx, p_func_obj, idx_val, src_ptr]);
-                        let err = b.inst_results(c)[0];
-                        emit_check_exc(&mut b, err, exc_block);
+                        let pv = emit_var_ref_value_ptr(&mut b, ptr_ty, p_func_obj, idx);
+                        let old_u = b.ins().load(types::I64, MemFlagsData::trusted(), pv, 0);
+                        let old_tag = b.ins().load(types::I64, MemFlagsData::trusted(), pv, 8);
+                        let u = sload(&mut b, frame_slot, src);
+                        let tag = sload(&mut b, frame_slot, src + 8);
+                        b.ins().store(MemFlagsData::trusted(), u, pv, 0);
+                        b.ins().store(MemFlagsData::trusted(), tag, pv, 8);
+                        if matches!(insn.op, Op::PutVarRef(_)) {
+                            store_slot_const(&mut b, frame_slot, src, 0, TAG_UNDEFINED);
+                        } else {
+                            emit_dup_if_ref(&mut b, frame_slot, src, tag);
+                        }
+                        sstore(&mut b, old_u, frame_slot, scratch0_off);
+                        sstore(&mut b, old_tag, frame_slot, scratch0_off + 8);
+                        emit_free_slot(&mut b, f_free, ptr_ty, p_ctx, frame_slot, scratch0_off);
                     }
 
                     Op::PushAtomValue(atom) => {
@@ -2147,6 +2143,22 @@ fn emit_get_field(
             .call(f_cached, &[args[0], args[1], args[2], args[3], cache])
     };
     b.inst_results(c)[0]
+}
+
+/// The address of closure variable `idx`'s value: `func_obj->u.func.var_refs[idx]->pvalue`.
+fn emit_var_ref_value_ptr(
+    b: &mut FunctionBuilder,
+    ptr_ty: types::Type,
+    p_func_obj: Value,
+    idx: u16,
+) -> Value {
+    let flags = MemFlagsData::trusted();
+    let obj = b.ins().load(ptr_ty, flags, p_func_obj, 0);
+    let refs_off = unsafe { sys::QJS_JitFuncVarRefsOffset() } as i32;
+    let refs = b.ins().load(ptr_ty, flags, obj, refs_off);
+    let var_ref = b.ins().load(ptr_ty, flags, refs, (idx as i32) * 8);
+    let pvalue_off = unsafe { sys::QJS_JitVarRefValueOffset() } as i32;
+    b.ins().load(ptr_ty, flags, var_ref, pvalue_off)
 }
 
 fn emit_check_exc(b: &mut FunctionBuilder, err_i32: Value, exc_block: Block) {

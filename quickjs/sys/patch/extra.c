@@ -1403,12 +1403,15 @@ int QJS_JitGetClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, 
     return 0;
 }
 
-int QJS_JitPutClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, const JSValue *val)
+/* Where a closure variable's value pointer is: function object -> var_refs -> JSVarRef. */
+uint32_t QJS_JitFuncVarRefsOffset(void)
 {
-    JSObject *p = JS_VALUE_GET_OBJ(*func_obj);
-    JSValue *slot = p->u.func.var_refs[idx]->pvalue;
-    set_value(ctx, slot, JS_DupValue(ctx, *val));
-    return 0;
+    return (uint32_t)offsetof(JSObject, u.func.var_refs);
+}
+
+uint32_t QJS_JitVarRefValueOffset(void)
+{
+    return (uint32_t)offsetof(JSVarRef, pvalue);
 }
 
 #endif /* CONFIG_RONG_JIT */
