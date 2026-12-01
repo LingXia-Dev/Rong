@@ -90,6 +90,7 @@ typedef int (*QJSJitCallHook)(
     void *bytecode,
     const JSValue *func_obj,
     const JSValue *this_obj,
+    const JSValue *new_target,
     int argc,
     const JSValue *argv,
     int flags,
@@ -138,8 +139,6 @@ void QJS_SetJitHooks(
 void *QJS_GetJitOpaque(JSRuntime *rt);
 void QJS_SetJitEnabled(JSRuntime *rt, int enabled);
 uint64_t QJS_JitGetDirectCalls(JSRuntime *rt);
-uint64_t *QJS_JitDirectCallsPtr(JSRuntime *rt);
-const uint8_t *QJS_JitEnabledPtr(JSRuntime *rt);
 const uintptr_t *QJS_JitStackLimitPtr(JSRuntime *rt);
 
 void QJS_JitGetBytecodeInfo(const void *bc, QJSJitBytecodeInfo *out);
@@ -148,9 +147,7 @@ void QJS_JitSetBytecodeData(void *bc, void *data);
 void QJS_JitSetBytecodeEntry(void *bc, QJSJitNativeFn fn);
 uint32_t QJS_JitIncCallCount(void *bc);
 uint32_t QJS_JitValueSize(void);
-uint32_t QJS_JitStackFrameSize(void);
 int QJS_JitCheckValueLayout(void);
-void **QJS_JitCurrentStackFramePtr(JSRuntime *rt);
 void QJS_JitOnException(JSContext *ctx);
 void QJS_JitInitUndefined(JSValue *slots, uint32_t count);
 void QJS_JitFreeSlots(JSContext *ctx, const JSValue *slots, uint32_t count);
@@ -160,6 +157,7 @@ int QJS_JitInvoke(
     const void *bc,
     const JSValue *func_obj,
     const JSValue *this_obj,
+    const JSValue *new_target,
     int argc,
     const JSValue *argv,
     JSValue *ret_out
@@ -167,9 +165,25 @@ int QJS_JitInvoke(
 
 int QJS_JitPollInterrupts(JSContext *ctx);
 int QJS_JitCheckStack(JSContext *ctx, size_t frame_bytes);
-void QJS_JitDupValue(JSContext *ctx, const JSValue *v);
-void QJS_JitFreeValue(JSContext *ctx, const JSValue *v);
-int QJS_JitToBool(JSContext *ctx, const JSValue *v);
+void QJS_JitFreeLast(JSContext *ctx, const JSValue *v);
+int32_t QJS_JitRefCountOffset(void);
+
+/*
+ * A property read site's cache: the slot the property was found in, on the receiver itself or,
+ * with the receiver's shared shape held, on its prototype.
+ */
+typedef struct QJSJitPropCache {
+    void *shape;
+    uint32_t idx;
+    uint16_t fills;
+    uint8_t kind;
+} QJSJitPropCache;
+QJSJitPropCache *QJS_JitAllocCaches(JSContext *ctx, void *bc, uint32_t count);
+void QJS_JitFreeCaches(JSRuntime *rt, void *bc);
+void QJS_JitMarkCaches(JSRuntime *rt, void *bc, JS_MarkFunc *mark_func);
+int QJS_JitGetFieldCached(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *out,
+                          QJSJitPropCache *cache);
+int QJS_JitToBool(JSContext *ctx, JSValue *v);
 int QJS_JitBoxThis(JSContext *ctx, const JSValue *this_obj, JSValue *out);
 void QJS_JitThrowUninitialized(JSContext *ctx, uint32_t idx);
 int QJS_JitCall(
@@ -178,15 +192,12 @@ int QJS_JitCall(
     const JSValue *this_obj,
     int argc,
     const JSValue *argv,
-    JSValue *ret_out
+    JSValue *ret_out,
+    JSValue *free_base,
+    int free_count
 );
-int QJS_JitBinarySlow(
-    JSContext *ctx,
-    int opcode,
-    const JSValue *a,
-    const JSValue *b,
-    JSValue *out
-);
+void QJS_JitFreePair(JSContext *ctx, JSValue *a, JSValue *b);
+int QJS_JitBinarySlow(JSContext *ctx, int opcode, JSValue *a, JSValue *b, JSValue *dst);
 int QJS_JitUnarySlow(
     JSContext *ctx,
     int opcode,
@@ -200,16 +211,32 @@ int QJS_JitPostIncSlow(
     JSValue *old_out,
     JSValue *new_out
 );
+int QJS_JitPushAtomValue(JSContext *ctx, uint32_t atom, JSValue *out);
+int QJS_JitPushEmptyString(JSContext *ctx, JSValue *out);
+int QJS_JitNewObject(JSContext *ctx, JSValue *out);
+int QJS_JitArrayFrom(JSContext *ctx, int argc, const JSValue *argv, JSValue *out);
+int QJS_JitThrow(JSContext *ctx, const JSValue *val);
+int QJS_JitUnwind(JSContext *ctx, JSValue *stack_base, JSValue *stack_end);
+int QJS_JitInvalidRet(JSContext *ctx);
+void QJS_JitBindFrame(JSContext *ctx, JSValue *arg_buf, JSValue *var_buf, void **var_refs,
+                      uint32_t var_ref_count, uint32_t arg_count);
+void QJS_JitCloseFrame(JSContext *ctx);
+int QJS_JitOp(JSContext *ctx, int opcode, uint32_t a, uint32_t b, JSValue *sp, JSValue *slots_end, const JSValue *func_obj, const JSValue *this_obj, int argc, const JSValue *argv);
+int QJS_JitToPropKey2(JSContext *ctx, const JSValue *obj, const JSValue *key, JSValue *out);
+int QJS_JitDefineField(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *val);
+int QJS_JitDefineArrayEl(JSContext *ctx, const JSValue *arr, const JSValue *idx, const JSValue *val);
+int QJS_JitAppend(JSContext *ctx, JSValue *sp);
 int QJS_JitGetVar(JSContext *ctx, uint32_t atom, JSValue *out);
 int QJS_JitGetVarUndef(JSContext *ctx, uint32_t atom, JSValue *out);
 int QJS_JitPutVar(JSContext *ctx, uint32_t atom, const JSValue *val);
-int QJS_JitGetField(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *out);
-int QJS_JitPutField(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val);
-int QJS_JitGetArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, JSValue *out);
-int QJS_JitPutArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, const JSValue *val);
-int QJS_JitGetLength(JSContext *ctx, const JSValue *obj, JSValue *out);
+int QJS_JitGetField(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *out);
+int QJS_JitPutField(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *val);
+int QJS_JitGetArrayEl(JSContext *ctx, JSValue *obj, JSValue *idx, JSValue *out);
+int QJS_JitPutArrayEl(JSContext *ctx, JSValue *obj, JSValue *idx, JSValue *val);
+uint32_t QJS_JitAtomLength(void);
+uint32_t QJS_JitFuncVarRefsOffset(void);
+uint32_t QJS_JitVarRefValueOffset(void);
 int QJS_JitGetClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, JSValue *out);
-int QJS_JitPutClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, const JSValue *val);
 
 #endif /* CONFIG_RONG_JIT */
 

@@ -95,16 +95,6 @@ uint64_t QJS_JitGetDirectCalls(JSRuntime *rt)
     return rt->jit_direct_calls;
 }
 
-uint64_t *QJS_JitDirectCallsPtr(JSRuntime *rt)
-{
-    return &rt->jit_direct_calls;
-}
-
-const uint8_t *QJS_JitEnabledPtr(JSRuntime *rt)
-{
-    return &rt->jit_enabled;
-}
-
 const uintptr_t *QJS_JitStackLimitPtr(JSRuntime *rt)
 {
     return &rt->stack_limit;
@@ -156,10 +146,14 @@ uint32_t QJS_JitValueSize(void)
     return (uint32_t)sizeof(JSValue);
 }
 
-uint32_t QJS_JitStackFrameSize(void)
-{
-    return (uint32_t)sizeof(JSStackFrame);
-}
+/*
+ * The frame compiled code runs under: the interpreter's frame, plus the new.target the
+ * interpreter keeps in a local. Undefined for a plain call.
+ */
+typedef struct QJSJitFrame {
+    JSStackFrame sf;
+    JSValue new_target;
+} QJSJitFrame;
 
 int QJS_JitCheckValueLayout(void)
 {
@@ -170,14 +164,9 @@ int QJS_JitCheckValueLayout(void)
            offsetof(JSValue, u) == 0 &&
            offsetof(JSValue, tag) == 8 &&
            offsetof(JSStackFrame, prev_frame) == 0 &&
-           sizeof(JSStackFrame) >= 8 &&
-           (sizeof(JSStackFrame) % 8) == 0;
+           sizeof(QJSJitFrame) >= 8 &&
+           (sizeof(QJSJitFrame) % 8) == 0;
 #endif
-}
-
-void **QJS_JitCurrentStackFramePtr(JSRuntime *rt)
-{
-    return (void **)&rt->current_stack_frame;
 }
 
 void QJS_JitOnException(JSContext *ctx)
@@ -208,35 +197,38 @@ static inline int jit_invoke_impl(
     const JSFunctionBytecode *b,
     const JSValue *func_obj,
     const JSValue *this_obj,
+    const JSValue *new_target,
     int argc,
     const JSValue *argv,
     JSValue *ret_out
 )
 {
     JSRuntime *rt = ctx->rt;
-    JSStackFrame sf;
+    QJSJitFrame frame;
+    JSStackFrame *sf = &frame.sf;
     int rc;
 
-    sf.prev_frame = rt->current_stack_frame;
-    sf.cur_func = *func_obj;
-    sf.arg_buf = NULL;
-    sf.var_buf = NULL;
-    sf.var_refs = NULL;
-    sf.cur_pc = b->byte_code_buf + 1;
-    sf.var_ref_count = 0;
-    sf.arg_count = 0;
-    sf.is_strict_mode = b->is_strict_mode;
-    sf.is_constructor = false;
-    sf.cur_sp = NULL;
-    sf.cur_gc_obj = NULL;
-    rt->current_stack_frame = &sf;
+    sf->prev_frame = rt->current_stack_frame;
+    sf->cur_func = *func_obj;
+    sf->arg_buf = NULL;
+    sf->var_buf = NULL;
+    sf->var_refs = NULL;
+    sf->cur_pc = b->byte_code_buf + 1;
+    sf->var_ref_count = 0;
+    sf->arg_count = 0;
+    sf->is_strict_mode = b->is_strict_mode;
+    sf->is_constructor = !JS_IsUndefined(*new_target);
+    sf->cur_sp = NULL;
+    sf->cur_gc_obj = NULL;
+    frame.new_target = *new_target;
+    rt->current_stack_frame = sf;
 
     rc = fn(ctx, func_obj, this_obj, argc, argv, ret_out);
 
     if (unlikely(rc == 0 && JS_IsException(*ret_out))) {
         QJS_JitOnException(ctx);
     }
-    rt->current_stack_frame = sf.prev_frame;
+    rt->current_stack_frame = sf->prev_frame;
     return rc;
 }
 
@@ -246,6 +238,7 @@ int QJS_JitInvoke(
     const void *bc,
     const JSValue *func_obj,
     const JSValue *this_obj,
+    const JSValue *new_target,
     int argc,
     const JSValue *argv,
     JSValue *ret_out
@@ -257,6 +250,7 @@ int QJS_JitInvoke(
         (const JSFunctionBytecode *)bc,
         func_obj,
         this_obj,
+        new_target,
         argc,
         argv,
         ret_out
@@ -277,20 +271,27 @@ int QJS_JitCheckStack(JSContext *ctx, size_t frame_bytes)
     return 0;
 }
 
-void QJS_JitDupValue(JSContext *ctx, const JSValue *v)
+/* Frees a value whose reference count compiled code has already dropped to zero. */
+void QJS_JitFreeLast(JSContext *ctx, const JSValue *v)
 {
-    (void)ctx;
-    JS_DupValue(ctx, *v);
+    js_free_value_rt(ctx->rt, *v);
 }
 
-void QJS_JitFreeValue(JSContext *ctx, const JSValue *v)
+/* Where a reference-counted value's count lives, relative to its pointer. */
+int32_t QJS_JitRefCountOffset(void)
 {
-    JS_FreeValue(ctx, *v);
+    return (int32_t)offsetof(JSMallocBlockHeader, ref_count) -
+           (int32_t)offsetof(JSMallocBlockHeader, user_data);
 }
 
-int QJS_JitToBool(JSContext *ctx, const JSValue *v)
+/* Truthiness of a frame slot's value, which it releases (the slot is left undefined). */
+int QJS_JitToBool(JSContext *ctx, JSValue *v)
 {
-    return JS_ToBool(ctx, *v);
+    JSValue val = *v;
+    *v = JS_UNDEFINED;
+    int r = JS_ToBool(ctx, val);
+    JS_FreeValue(ctx, val);
+    return r;
 }
 
 int QJS_JitBoxThis(JSContext *ctx, const JSValue *this_obj, JSValue *out)
@@ -324,7 +325,7 @@ void QJS_JitThrowUninitialized(JSContext *ctx, uint32_t idx)
     }
 }
 
-int QJS_JitCall(
+static int jit_call(
     JSContext *ctx,
     const JSValue *func_obj,
     const JSValue *this_obj,
@@ -346,7 +347,9 @@ int QJS_JitCall(
                     return 1;
                 }
                 JSContext *exec_ctx = b->realm ? b->realm : ctx;
-                int rc = jit_invoke_impl(exec_ctx, fn, b, func_obj, this_obj, argc, argv, ret_out);
+                JSValue undef = JS_UNDEFINED;
+                int rc = jit_invoke_impl(exec_ctx, fn, b, func_obj, this_obj, &undef, argc, argv,
+                                         ret_out);
                 if (likely(rc == 0)) {
                     return JS_IsException(*ret_out) ? 1 : 0;
                 }
@@ -361,24 +364,94 @@ int QJS_JitCall(
         JS_UNDEFINED,
         argc,
         (JSValue *)argv,
-        JS_CALL_FLAG_COPY_ARGV
+        /* argv is the caller's frame slots, which it frees after the call: the callee may use
+           them as its arguments in place, as with the interpreter's own calls. */
+        0
     );
     *ret_out = res;
     return JS_IsException(res) ? 1 : 0;
 }
 
+/* A call from compiled code; afterwards it frees `free_count` frame slots from `free_base`
+   (callee, this, arguments), which keeps that out of every call site's code. */
+int QJS_JitCall(
+    JSContext *ctx,
+    const JSValue *func_obj,
+    const JSValue *this_obj,
+    int argc,
+    const JSValue *argv,
+    JSValue *ret_out,
+    JSValue *free_base,
+    int free_count
+)
+{
+    int rc = jit_call(ctx, func_obj, this_obj, argc, argv, ret_out);
+    for (int i = 0; i < free_count; i++) {
+        JSValue v = free_base[i];
+        free_base[i] = JS_UNDEFINED;
+        JS_FreeValue(ctx, v);
+    }
+    return rc;
+}
+
+/*
+ * A binary operator on two frame slots. The operands move out of their slots, as the
+ * interpreter's helpers consume them, and the result goes to `dst` (one of the two slots, or a
+ * local for add_loc). On failure the slots are left undefined and the operands released.
+ */
+/* Releases two frame slots whose values compiled code is done with. */
+void QJS_JitFreePair(JSContext *ctx, JSValue *a, JSValue *b)
+{
+    JSValue va = *a, vb = *b;
+    *a = JS_UNDEFINED;
+    *b = JS_UNDEFINED;
+    JS_FreeValue(ctx, va);
+    JS_FreeValue(ctx, vb);
+}
+
 int QJS_JitBinarySlow(
     JSContext *ctx,
     int opcode,
-    const JSValue *a,
-    const JSValue *b,
-    JSValue *out
+    JSValue *a,
+    JSValue *b,
+    JSValue *dst
 )
 {
     JSValue sp[2];
+    JSValue *out = dst;
     int ret;
-    sp[0] = JS_DupValue(ctx, *a);
-    sp[1] = JS_DupValue(ctx, *b);
+    /* The interpreter's own number paths, so results match it to the tag (div makes an int
+       when it can, the others a float). */
+    if (opcode == OP_add || opcode == OP_sub || opcode == OP_mul || opcode == OP_div) {
+        int ta = JS_VALUE_GET_TAG(*a), tb = JS_VALUE_GET_TAG(*b);
+        if ((ta == JS_TAG_INT || ta == JS_TAG_FLOAT64) &&
+            (tb == JS_TAG_INT || tb == JS_TAG_FLOAT64)) {
+            double d1 = ta == JS_TAG_INT ? JS_VALUE_GET_INT(*a) : JS_VALUE_GET_FLOAT64(*a);
+            double d2 = tb == JS_TAG_INT ? JS_VALUE_GET_INT(*b) : JS_VALUE_GET_FLOAT64(*b);
+            JSValue r;
+            if (ta == JS_TAG_INT && tb == JS_TAG_INT && opcode != OP_div) {
+                int64_t v1 = JS_VALUE_GET_INT(*a), v2 = JS_VALUE_GET_INT(*b);
+                int64_t i = opcode == OP_add ? v1 + v2 : opcode == OP_sub ? v1 - v2 : v1 * v2;
+                if ((int)i != i)
+                    r = js_float64((double)i);
+                else if (opcode == OP_mul && i == 0 && (v1 | v2) < 0)
+                    r = js_float64(-0.0);
+                else
+                    r = js_int32((int32_t)i);
+            } else if (opcode == OP_div) {
+                r = js_number(d1 / d2);
+            } else {
+                r = js_float64(opcode == OP_add ? d1 + d2 : opcode == OP_sub ? d1 - d2 : d1 * d2);
+            }
+            *b = JS_UNDEFINED;
+            *dst = r;
+            return 0;
+        }
+    }
+    sp[0] = *a;
+    sp[1] = *b;
+    *a = JS_UNDEFINED;
+    *b = JS_UNDEFINED;
     switch ((OPCodeEnum)opcode) {
     case OP_add:
         ret = js_add_slow(ctx, sp + 2);
@@ -418,6 +491,14 @@ int QJS_JitBinarySlow(
     case OP_strict_neq:
         ret = js_strict_eq_slow(ctx, sp + 2, true);
         break;
+    case OP_in:
+        /* Unlike the arithmetic helpers it leaves its operands to the caller on failure. */
+        ret = js_operator_in(ctx, sp + 2);
+        if (ret) {
+            JS_FreeValue(ctx, sp[0]);
+            JS_FreeValue(ctx, sp[1]);
+        }
+        break;
     default:
         JS_FreeValue(ctx, sp[0]);
         JS_FreeValue(ctx, sp[1]);
@@ -453,6 +534,29 @@ int QJS_JitUnarySlow(
     case OP_not:
         ret = js_not_slow(ctx, sp + 1);
         break;
+    case OP_to_object:
+        ret = 0;
+        if (JS_VALUE_GET_TAG(sp[0]) != JS_TAG_OBJECT) {
+            JSValue obj = JS_ToObject(ctx, sp[0]);
+            JS_FreeValue(ctx, sp[0]);
+            sp[0] = obj;
+            ret = JS_IsException(obj) ? -1 : 0;
+        }
+        break;
+    case OP_to_propkey: {
+        JSValue key = JS_ToPropertyKey(ctx, sp[0]);
+        JS_FreeValue(ctx, sp[0]);
+        sp[0] = key;
+        ret = JS_IsException(key) ? -1 : 0;
+        break;
+    }
+    case OP_typeof: {
+        JSAtom atom = js_operator_typeof(ctx, sp[0]);
+        JS_FreeValue(ctx, sp[0]);
+        sp[0] = JS_AtomToString(ctx, atom);
+        ret = JS_IsException(sp[0]) ? -1 : 0;
+        break;
+    }
     default:
         JS_FreeValue(ctx, sp[0]);
         JS_ThrowInternalError(ctx, "unsupported JIT unary slow opcode %d", opcode);
@@ -491,6 +595,587 @@ int QJS_JitPostIncSlow(
     return 0;
 }
 
+int QJS_JitPushAtomValue(JSContext *ctx, uint32_t atom, JSValue *out)
+{
+    *out = JS_AtomToValue(ctx, (JSAtom)atom);
+    return JS_IsException(*out) ? 1 : 0;
+}
+
+int QJS_JitNewObject(JSContext *ctx, JSValue *out)
+{
+    *out = JS_NewObject(ctx);
+    return JS_IsException(*out) ? 1 : 0;
+}
+
+/* Takes `argv` whatever happens, as JS_NewArrayFrom does: the caller clears those slots. */
+int QJS_JitArrayFrom(JSContext *ctx, int argc, const JSValue *argv, JSValue *out)
+{
+    *out = JS_NewArrayFrom(ctx, argc, argv);
+    return JS_IsException(*out) ? 1 : 0;
+}
+
+static int jit_define_field(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val)
+{
+    return JS_DefinePropertyValue(ctx, *obj, (JSAtom)atom, js_dup(*val),
+                                  JS_PROP_C_W_E | JS_PROP_THROW) < 0;
+}
+
+int QJS_JitDefineArrayEl(JSContext *ctx, const JSValue *arr, const JSValue *idx, const JSValue *val)
+{
+    return JS_DefinePropertyValueValue(ctx, *arr, js_dup(*idx), js_dup(*val),
+                                       JS_PROP_C_W_E | JS_PROP_THROW) < 0;
+}
+
+/* `sp` is the array's slot: array, position and the spread value follow it, as on the
+   interpreter's stack. Only the position changes, and only on success. */
+int QJS_JitAppend(JSContext *ctx, JSValue *sp)
+{
+    return js_append_enumerate(ctx, sp + 3) ? 1 : 0;
+}
+
+/* obj key -> obj key': the object is tested first, then the key converted. */
+int QJS_JitToPropKey2(JSContext *ctx, const JSValue *obj, const JSValue *key, JSValue *out)
+{
+    if (unlikely(JS_IsUndefined(*obj) || JS_IsNull(*obj))) {
+        JS_ThrowTypeError(ctx, "value has no property");
+        return 1;
+    }
+    *out = JS_ToPropertyKey(ctx, *key);
+    return JS_IsException(*out) ? 1 : 0;
+}
+
+/*
+ * Opcodes compiled through one helper: `sp` points one past the top of the JIT's stack slots,
+ * laid out as the interpreter's stack, and each case is the interpreter's own. Values the
+ * interpreter consumes by moving `sp` down are left as JS_UNDEFINED, as the JIT keeps every slot
+ * above its stack top, so its cleanup frees exactly what the interpreter's unwinding would.
+ * Returns 1 with a pending exception.
+ */
+int QJS_JitOp(
+    JSContext *ctx,
+    int opcode,
+    uint32_t a,
+    uint32_t b,
+    JSValue *sp,
+    JSValue *slots_end,
+    const JSValue *func_obj,
+    const JSValue *this_obj,
+    int argc,
+    const JSValue *argv
+)
+{
+    JSValue *top = sp;
+    JSObject *fp = JS_VALUE_GET_OBJ(*func_obj);
+    JSFunctionBytecode *fb = fp->u.func.function_bytecode;
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    /* Compiled code always runs under a QJSJitFrame. */
+    JSValue new_target = ((QJSJitFrame *)sf)->new_target;
+    int ret, failed = 0;
+    (void)this_obj;
+
+    switch ((OPCodeEnum)opcode) {
+    case OP_private_symbol:
+        *sp = JS_NewSymbolFromAtom(ctx, (JSAtom)a, JS_ATOM_TYPE_PRIVATE);
+        sp++;
+        if (JS_IsException(sp[-1]))
+            goto exception;
+        break;
+    case OP_regexp:
+        sp[-2] = js_regexp_constructor_internal(ctx, JS_UNDEFINED, sp[-2], sp[-1]);
+        sp--;
+        if (JS_IsException(sp[-1]))
+            goto exception;
+        break;
+    case OP_push_bigint_i32:
+        *sp++ = __JS_NewShortBigInt(ctx, (int)a);
+        break;
+    case OP_delete:
+        if (js_operator_delete(ctx, sp))
+            goto exception;
+        sp--;
+        break;
+    case OP_delete_var:
+        ret = JS_DeleteGlobalVar(ctx, (JSAtom)a);
+        if (ret < 0)
+            goto exception;
+        *sp++ = js_bool(ret);
+        break;
+    case OP_instanceof:
+        if (js_operator_instanceof(ctx, sp))
+            goto exception;
+        sp--;
+        break;
+    case OP_private_in:
+        if (js_operator_private_in(ctx, sp))
+            goto exception;
+        sp--;
+        break;
+    case OP_typeof_is_undefined:
+    case OP_typeof_is_function: {
+        JSAtom want = opcode == OP_typeof_is_undefined ? JS_ATOM_undefined : JS_ATOM_function;
+        bool is = js_operator_typeof(ctx, sp[-1]) == want;
+        JS_FreeValue(ctx, sp[-1]);
+        sp[-1] = js_bool(is);
+        break;
+    }
+    case OP_get_private_field: {
+        JSValue val = JS_GetPrivateField(ctx, sp[-2], sp[-1]);
+        JS_FreeValue(ctx, sp[-1]);
+        JS_FreeValue(ctx, sp[-2]);
+        sp[-2] = val;
+        sp--;
+        if (JS_IsException(val))
+            goto exception;
+        break;
+    }
+    case OP_put_private_field:
+        ret = JS_SetPrivateField(ctx, sp[-3], sp[-1], sp[-2]);
+        JS_FreeValue(ctx, sp[-3]);
+        JS_FreeValue(ctx, sp[-1]);
+        sp -= 3;
+        if (ret < 0)
+            goto exception;
+        break;
+    case OP_define_private_field:
+        ret = JS_DefinePrivateField(ctx, sp[-3], sp[-2], sp[-1]);
+        JS_FreeValue(ctx, sp[-2]);
+        sp -= 2;
+        if (ret < 0)
+            goto exception;
+        break;
+    case OP_check_brand:
+        ret = JS_CheckBrand(ctx, sp[-2], sp[-1]);
+        if (ret < 0)
+            goto exception;
+        if (!ret) {
+            JS_ThrowTypeError(ctx, "invalid brand on object");
+            goto exception;
+        }
+        break;
+    case OP_add_brand:
+        if (JS_AddBrand(ctx, sp[-2], sp[-1]) < 0)
+            goto exception;
+        JS_FreeValue(ctx, sp[-2]);
+        JS_FreeValue(ctx, sp[-1]);
+        sp -= 2;
+        break;
+    case OP_set_name:
+        if (JS_DefineObjectName(ctx, sp[-1], (JSAtom)a, JS_PROP_CONFIGURABLE) < 0)
+            goto exception;
+        break;
+    case OP_set_name_computed:
+        if (JS_DefineObjectNameComputed(ctx, sp[-1], sp[-2], JS_PROP_CONFIGURABLE) < 0)
+            goto exception;
+        break;
+    case OP_set_proto: {
+        JSValue proto = sp[-1];
+        if (JS_IsObject(proto) || JS_IsNull(proto)) {
+            if (JS_SetPrototypeInternal(ctx, sp[-2], proto, true) < 0)
+                goto exception;
+        }
+        JS_FreeValue(ctx, proto);
+        sp--;
+        break;
+    }
+    case OP_set_home_object:
+        js_method_set_home_object(ctx, sp[-1], sp[-2]);
+        break;
+    case OP_copy_data_properties: {
+        int mask = (int)a;
+        if (JS_CopyDataProperties(ctx, sp[-1 - (mask & 3)], sp[-1 - ((mask >> 2) & 7)],
+                                  sp[-1 - ((mask >> 5) & 7)], 0))
+            goto exception;
+        break;
+    }
+    case OP_define_method:
+    case OP_define_method_computed: {
+        JSValue getter = JS_UNDEFINED, setter = JS_UNDEFINED, value = JS_UNDEFINED, obj;
+        JSAtom atom;
+        int flags, op_flags = (int)b;
+        bool is_computed = opcode == OP_define_method_computed;
+        if (is_computed) {
+            atom = JS_ValueToAtom(ctx, sp[-2]);
+            if (atom == JS_ATOM_NULL)
+                goto exception;
+        } else {
+            atom = (JSAtom)a;
+        }
+        obj = sp[-2 - is_computed];
+        flags = JS_PROP_HAS_CONFIGURABLE | JS_PROP_CONFIGURABLE | JS_PROP_HAS_ENUMERABLE | JS_PROP_THROW;
+        if (op_flags & 4)
+            flags |= JS_PROP_ENUMERABLE;
+        op_flags &= 3;
+        if (op_flags == 0) {
+            value = sp[-1];
+            flags |= JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE | JS_PROP_WRITABLE;
+        } else if (op_flags == 1) {
+            getter = sp[-1];
+            flags |= JS_PROP_HAS_GET;
+        } else {
+            setter = sp[-1];
+            flags |= JS_PROP_HAS_SET;
+        }
+        ret = js_method_set_properties(ctx, sp[-1], atom, flags, obj);
+        if (ret >= 0)
+            ret = JS_DefineProperty(ctx, obj, atom, value, getter, setter, flags);
+        JS_FreeValue(ctx, sp[-1]);
+        if (is_computed) {
+            JS_FreeAtom(ctx, atom);
+            JS_FreeValue(ctx, sp[-2]);
+        }
+        sp -= 1 + is_computed;
+        if (ret < 0)
+            goto exception;
+        break;
+    }
+    case OP_get_super: {
+        JSValue proto = JS_GetPrototype(ctx, sp[-1]);
+        if (JS_IsException(proto))
+            goto exception;
+        JS_FreeValue(ctx, sp[-1]);
+        sp[-1] = proto;
+        break;
+    }
+    case OP_get_super_value: {
+        JSValue val;
+        JSAtom atom = JS_ValueToAtom(ctx, sp[-1]);
+        if (atom == JS_ATOM_NULL)
+            goto exception;
+        val = JS_GetPropertyInternal(ctx, sp[-2], atom, sp[-3], false);
+        JS_FreeAtom(ctx, atom);
+        if (JS_IsException(val))
+            goto exception;
+        JS_FreeValue(ctx, sp[-1]);
+        JS_FreeValue(ctx, sp[-2]);
+        JS_FreeValue(ctx, sp[-3]);
+        sp[-3] = val;
+        sp -= 2;
+        break;
+    }
+    case OP_put_super_value: {
+        JSAtom atom;
+        if (JS_VALUE_GET_TAG(sp[-3]) != JS_TAG_OBJECT) {
+            JS_ThrowTypeErrorNotAnObject(ctx);
+            goto exception;
+        }
+        atom = JS_ValueToAtom(ctx, sp[-2]);
+        if (atom == JS_ATOM_NULL)
+            goto exception;
+        ret = JS_SetPropertyInternal2(ctx, sp[-3], atom, sp[-1], sp[-4], JS_PROP_THROW_STRICT);
+        JS_FreeAtom(ctx, atom);
+        JS_FreeValue(ctx, sp[-4]);
+        JS_FreeValue(ctx, sp[-3]);
+        JS_FreeValue(ctx, sp[-2]);
+        sp -= 4;
+        if (ret < 0)
+            goto exception;
+        break;
+    }
+    case OP_throw_error:
+        switch ((int)b) {
+        case 0: JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, (JSAtom)a); break;
+        case 1: JS_ThrowSyntaxErrorVarRedeclaration(ctx, (JSAtom)a); break;
+        case 2: JS_ThrowReferenceErrorUninitialized(ctx, (JSAtom)a); break;
+        case 3: JS_ThrowReferenceError(ctx, "unsupported reference to 'super'"); break;
+        case 4: JS_ThrowTypeError(ctx, "iterator does not have a throw method"); break;
+        default: JS_ThrowInternalError(ctx, "invalid throw var type %d", (int)b); break;
+        }
+        goto exception;
+    case OP_define_var:
+        if (JS_DefineGlobalVar(ctx, (JSAtom)a, (int)b))
+            goto exception;
+        break;
+    case OP_check_define_var:
+        if (JS_CheckDefineGlobalVar(ctx, (JSAtom)a, (int)b))
+            goto exception;
+        break;
+    case OP_define_func:
+        if (JS_DefineGlobalFunction(ctx, (JSAtom)a, sp[-1], (int)b))
+            goto exception;
+        JS_FreeValue(ctx, sp[-1]);
+        sp--;
+        break;
+    case OP_put_var_init:
+        ret = JS_SetGlobalVar(ctx, (JSAtom)a, sp[-1], OP_put_var_init - OP_put_var);
+        sp--;
+        if (ret < 0)
+            goto exception;
+        break;
+    case OP_apply: {
+        JSValue val = js_function_apply(ctx, sp[-3], 2, vc(&sp[-2]), (int)a);
+        if (JS_IsException(val))
+            goto exception;
+        JS_FreeValue(ctx, sp[-3]);
+        JS_FreeValue(ctx, sp[-2]);
+        JS_FreeValue(ctx, sp[-1]);
+        sp -= 3;
+        *sp++ = val;
+        break;
+    }
+    case OP_call_constructor: {
+        int n = (int)a, i;
+        JSValue *call_argv = sp - n;
+        JSValue val = JS_CallConstructorInternal(ctx, call_argv[-2], call_argv[-1], n,
+                                                 vc(call_argv), 0);
+        if (JS_IsException(val))
+            goto exception;
+        for (i = -2; i < n; i++)
+            JS_FreeValue(ctx, call_argv[i]);
+        sp -= n + 2;
+        *sp++ = val;
+        break;
+    }
+    case OP_define_class:
+    case OP_define_class_computed:
+        if (js_op_define_class(ctx, sp, (JSAtom)a, (int)b, fp->u.func.var_refs, sf,
+                               opcode == OP_define_class_computed) < 0)
+            goto exception;
+        break;
+    case OP_special_object:
+        switch ((int)a) {
+        case OP_SPECIAL_OBJECT_ARGUMENTS:
+            *sp++ = js_build_arguments(ctx, argc, vc((JSValue *)argv));
+            break;
+        case OP_SPECIAL_OBJECT_THIS_FUNC:
+            *sp++ = js_dup(*func_obj);
+            break;
+        case OP_SPECIAL_OBJECT_NEW_TARGET:
+            *sp++ = js_dup(new_target);
+            break;
+        case OP_SPECIAL_OBJECT_HOME_OBJECT:
+            *sp++ = fp->u.func.home_object ? js_dup(JS_MKPTR(JS_TAG_OBJECT, fp->u.func.home_object))
+                                           : JS_UNDEFINED;
+            break;
+        case OP_SPECIAL_OBJECT_VAR_OBJECT:
+            *sp++ = JS_NewObjectProto(ctx, JS_NULL);
+            break;
+        case OP_SPECIAL_OBJECT_IMPORT_META:
+            *sp++ = js_import_meta(ctx);
+            break;
+        case OP_SPECIAL_OBJECT_NULL_PROTO:
+            *sp++ = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
+            break;
+        case OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS:
+            /* Aliases the argument slots QJS_JitBindFrame gave the frame. */
+            *sp++ = js_build_mapped_arguments(ctx, argc, vc((JSValue *)argv), sf,
+                                              min_int(argc, fb->arg_count));
+            break;
+        default:
+            JS_ThrowInternalError(ctx, "unsupported JIT special object %d", (int)a);
+            goto exception;
+        }
+        if (JS_IsException(sp[-1]))
+            goto exception;
+        break;
+    case OP_rest: {
+        int first = (int)a, i = min_int(first, argc), n = argc - i;
+        *sp++ = js_create_array(ctx, n, n ? vc((JSValue *)&argv[i]) : NULL);
+        if (JS_IsException(sp[-1]))
+            goto exception;
+        break;
+    }
+    case OP_for_in_start:
+        if (js_for_in_start(ctx, sp))
+            goto exception;
+        break;
+    case OP_for_in_next:
+        if (js_for_in_next(ctx, sp))
+            goto exception;
+        sp += 2;
+        break;
+    case OP_for_of_start:
+        if (js_for_of_start(ctx, sp, false))
+            goto exception;
+        sp += 1;
+        /* Catch offset 0: an exception unwinding through the loop closes its iterator. */
+        *sp++ = JS_NewCatchOffset(ctx, 0);
+        break;
+    case OP_for_of_next:
+        if (js_for_of_next(ctx, sp, -3 - (int)a))
+            goto exception;
+        sp += 2;
+        break;
+    case OP_iterator_close:
+        /* iter_obj next catch_offset -> */
+        sp--; /* drop the catch offset */
+        JS_FreeValue(ctx, sp[-1]); /* drop the next method */
+        sp--;
+        if (!JS_IsUndefined(sp[-1])) {
+            if (JS_IteratorClose(ctx, sp[-1], false))
+                goto exception;
+            JS_FreeValue(ctx, sp[-1]);
+        }
+        sp--;
+        break;
+    case OP_put_loc_check_init:
+        if (unlikely(!JS_IsUninitialized(sf->var_buf[a]))) {
+            JS_ThrowReferenceError(ctx, "'this' can be initialized only once");
+            goto exception;
+        }
+        set_value(ctx, &sf->var_buf[a], sp[-1]);
+        sp[-1] = JS_UNDEFINED;
+        sp--;
+        break;
+    case OP_put_var_ref_check:
+    case OP_put_var_ref_check_init: {
+        JSVarRef *var_ref = fp->u.func.var_refs[a];
+        bool uninit = JS_IsUninitialized(*var_ref->pvalue);
+        if (unlikely(opcode == OP_put_var_ref_check ? uninit : !uninit)) {
+            JS_ThrowReferenceErrorUninitialized2(ctx, fb, (int)a, true);
+            goto exception;
+        }
+        set_value(ctx, var_ref->pvalue, sp[-1]);
+        sp[-1] = JS_UNDEFINED;
+        sp--;
+        break;
+    }
+    case OP_check_ctor_return:
+        /* true if 'this' is what the constructor returns */
+        if (!JS_IsObject(sp[-1])) {
+            if (!JS_IsUndefined(sp[-1])) {
+                JS_ThrowTypeError(ctx, "derived class constructor must return an object or undefined");
+                goto exception;
+            }
+            *sp++ = JS_TRUE;
+        } else {
+            *sp++ = JS_FALSE;
+        }
+        break;
+    case OP_check_ctor:
+        if (JS_IsUndefined(new_target)) {
+            JS_ThrowTypeError(ctx, "class constructors must be invoked with 'new'");
+            goto exception;
+        }
+        break;
+    case OP_init_ctor: {
+        JSValue super, val;
+        if (JS_IsUndefined(new_target)) {
+            JS_ThrowTypeError(ctx, "class constructors must be invoked with 'new'");
+            goto exception;
+        }
+        super = JS_GetPrototype(ctx, *func_obj);
+        if (JS_IsException(super))
+            goto exception;
+        val = JS_CallConstructor2(ctx, super, new_target, argc, vc((JSValue *)argv));
+        JS_FreeValue(ctx, super);
+        if (JS_IsException(val))
+            goto exception;
+        *sp++ = val;
+        break;
+    }
+    case OP_close_loc:
+        close_lexical_var(ctx, fb, sf, (int)a);
+        break;
+    case OP_import: {
+        JSValue val = js_dynamic_import(ctx, sp[-2], sp[-1]);
+        if (JS_IsException(val))
+            goto exception;
+        JS_FreeValue(ctx, sp[-2]);
+        JS_FreeValue(ctx, sp[-1]);
+        sp--;
+        sp[-1] = val;
+        break;
+    }
+    case OP_fclosure:
+    case OP_fclosure8:
+        *sp++ = js_closure(ctx, js_dup(fb->cpool[a]), fp->u.func.var_refs, sf);
+        if (JS_IsException(sp[-1]))
+            goto exception;
+        break;
+    default:
+        JS_ThrowInternalError(ctx, "unsupported JIT generic opcode %d", opcode);
+        goto exception;
+    }
+    goto done;
+exception:
+    failed = 1;
+done:
+    /* Everything above the final top was consumed, or never written. */
+    for (JSValue *v = sp; v <= top && v < slots_end; v++)
+        *v = JS_UNDEFINED;
+    return failed;
+}
+
+/*
+ * The interpreter's exception unwinding over the JIT's stack slots, `stack_base` to `stack_end`
+ * (the slots above the stack top hold JS_UNDEFINED). Returns the bytecode position of the
+ * handler a catch offset names, with the exception in that offset's slot; 0 when none catches,
+ * with every slot freed. Iterators of loops being unwound are closed on the way.
+ */
+int QJS_JitUnwind(JSContext *ctx, JSValue *stack_base, JSValue *stack_end)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValue *sp = stack_end;
+
+    QJS_JitOnException(ctx);
+    if (!JS_IsUncatchableError(rt->current_exception)) {
+        while (sp > stack_base) {
+            JSValue val = *--sp;
+            *sp = JS_UNDEFINED;
+            JS_FreeValue(ctx, val);
+            if (JS_VALUE_GET_TAG(val) == JS_TAG_CATCH_OFFSET) {
+                int pos = JS_VALUE_GET_INT(val);
+                if (pos == 0) {
+                    /* enumerator: close it with a throw */
+                    JS_FreeValue(ctx, sp[-1]); /* drop the next method */
+                    sp[-1] = JS_UNDEFINED;
+                    sp--;
+                    JS_IteratorClose(ctx, sp[-1], true);
+                } else {
+                    *sp = rt->current_exception;
+                    rt->current_exception = JS_UNINITIALIZED;
+                    JS_FreeValueRT(rt, ctx->error_back_trace);
+                    ctx->error_back_trace = JS_UNDEFINED;
+                    return pos;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/*
+ * Points the running frame at compiled code's argument, local and var-ref slots, as
+ * JS_CallInternal does for its own, so closures, mapped arguments and the frame-reading
+ * opcodes see the locals in place. The var-ref slots start empty.
+ */
+void QJS_JitBindFrame(JSContext *ctx, JSValue *arg_buf, JSValue *var_buf, void **var_refs,
+                      uint32_t var_ref_count, uint32_t arg_count)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    sf->arg_buf = arg_buf;
+    sf->var_buf = var_buf;
+    sf->var_refs = (JSVarRef **)var_refs;
+    sf->var_ref_count = (uint16_t)var_ref_count;
+    sf->arg_count = (uint16_t)arg_count;
+    for (uint32_t i = 0; i < var_ref_count; i++)
+        var_refs[i] = NULL;
+}
+
+/* Detaches the closures still pointing into the frame, before its slots are freed. */
+void QJS_JitCloseFrame(JSContext *ctx)
+{
+    close_var_refs(ctx->rt, ctx->rt->current_stack_frame);
+}
+
+int QJS_JitInvalidRet(JSContext *ctx)
+{
+    JS_ThrowInternalError(ctx, "invalid ret value");
+    return 1;
+}
+
+int QJS_JitThrow(JSContext *ctx, const JSValue *val)
+{
+    JS_Throw(ctx, JS_DupValue(ctx, *val));
+    return 1;
+}
+
+int QJS_JitPushEmptyString(JSContext *ctx, JSValue *out)
+{
+    *out = js_empty_string(ctx->rt);
+    return 0;
+}
+
 int QJS_JitGetVar(JSContext *ctx, uint32_t atom, JSValue *out)
 {
     JSValue val = JS_GetGlobalVar(ctx, (JSAtom)atom, true);
@@ -511,14 +1196,180 @@ int QJS_JitPutVar(JSContext *ctx, uint32_t atom, const JSValue *val)
     return ret < 0 ? 1 : 0;
 }
 
-int QJS_JitGetField(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *out)
+static int jit_get_field(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *out)
 {
-    JSValue val = JS_GetProperty(ctx, *obj, (JSAtom)atom);
+    /* The interpreter's OP_get_field fast path: an own or inherited plain data property is read
+       straight from the shape, without JS_GetProperty's generic lookup. */
+    if (likely(JS_VALUE_GET_TAG(*obj) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(*obj);
+        JSProperty *pr;
+        JSShapeProperty *prs;
+        for (;;) {
+            prs = find_own_property(&pr, p, (JSAtom)atom);
+            if (prs) {
+                if (unlikely(prs->flags & JS_PROP_TMASK))
+                    break;
+                *out = js_dup(pr->u.value);
+                return 0;
+            }
+            if (unlikely(p->is_exotic))
+                break;
+            p = p->shape->proto;
+            if (!p) {
+                *out = JS_UNDEFINED;
+                return 0;
+            }
+        }
+    }
+    JSValue val = JS_GetPropertyInternal(ctx, *obj, (JSAtom)atom, *obj, false);
     *out = val;
     return JS_IsException(val) ? 1 : 0;
 }
 
-int QJS_JitPutField(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val)
+typedef struct QJSJitCaches {
+    uint32_t count;
+    QJSJitPropCache entries[];
+} QJSJitCaches;
+
+/* Zeroed caches for a function's read sites, owned by its bytecode. */
+QJSJitPropCache *QJS_JitAllocCaches(JSContext *ctx, void *bc, uint32_t count)
+{
+    JSFunctionBytecode *b = bc;
+    QJSJitCaches *c;
+    if (b->jit_caches)
+        return NULL;
+    c = js_mallocz_rt(ctx->rt, sizeof(*c) + count * sizeof(QJSJitPropCache));
+    if (!c)
+        return NULL;
+    c->count = count;
+    b->jit_caches = c;
+    return c->entries;
+}
+
+void QJS_JitFreeCaches(JSRuntime *rt, void *bc)
+{
+    JSFunctionBytecode *b = bc;
+    QJSJitCaches *c = b->jit_caches;
+    if (!c)
+        return;
+    for (uint32_t i = 0; i < c->count; i++) {
+        if (c->entries[i].shape)
+            js_free_shape(rt, c->entries[i].shape);
+    }
+    js_free_rt(rt, c);
+    b->jit_caches = NULL;
+}
+
+void QJS_JitMarkCaches(JSRuntime *rt, void *bc, JS_MarkFunc *mark_func)
+{
+    JSFunctionBytecode *b = bc;
+    QJSJitCaches *c = b->jit_caches;
+    if (!c)
+        return;
+    for (uint32_t i = 0; i < c->count; i++) {
+        if (c->entries[i].shape)
+            mark_func(rt, &((JSShape *)c->entries[i].shape)->header);
+    }
+}
+
+/* A site whose receivers keep moving the property stops refilling: it reads as the interpreter
+   does. */
+#define JIT_CACHE_MAX_FILLS 16
+
+enum { JIT_CACHE_EMPTY, JIT_CACHE_OWN, JIT_CACHE_PROTO };
+
+static void jit_cache_set(JSRuntime *rt, QJSJitPropCache *cache, int kind, JSShape *sh,
+                          uint32_t idx)
+{
+    if (cache->fills >= JIT_CACHE_MAX_FILLS)
+        return;
+    cache->fills++;
+    if (cache->shape)
+        js_free_shape(rt, cache->shape);
+    cache->shape = sh ? js_dup_shape(sh) : NULL;
+    cache->kind = kind;
+    cache->idx = idx;
+}
+
+/* Whether slot `idx` of `o` holds data property `atom`. Atoms are unique within a shape and a
+   deleted entry's atom is cleared, so this alone identifies the property. */
+static inline bool jit_slot_is(JSObject *o, uint32_t idx, JSAtom atom)
+{
+    JSShape *sh = o->shape;
+    JSShapeProperty *prs;
+    if (unlikely(idx >= (uint32_t)sh->prop_count))
+        return false;
+    prs = &get_shape_prop(sh)[idx];
+    return prs->atom == atom && !(prs->flags & JS_PROP_TMASK);
+}
+
+/* Whether an object's shape alone answers a lookup of a non-index atom: true for ordinary
+   objects and for fast arrays, whose exotic part is their index elements only. */
+static inline bool jit_shape_lookup_ok(JSObject *p)
+{
+    return !p->is_exotic || p->fast_array;
+}
+
+/*
+ * get_field with a per-site cache of where the property was. On the receiver: its slot, checked
+ * against the receiver's own shape, so it holds for any receiver that keeps the property in that
+ * slot. On the prototype: also the receiver's shape, which must be a hashed one, held. A hashed
+ * shape is shared and never changed in place while anyone else holds it (js_shape_prepare_update
+ * clones it), so it still lacks the property and still names the same prototype, whose slot is
+ * then checked like an own one. Shapes do not record the class, so the receiver is checked to be
+ * one whose shape answers the lookup.
+ */
+static int jit_get_field_cached(JSContext *ctx, const JSValue *obj, uint32_t atom, JSValue *out,
+                                QJSJitPropCache *cache)
+{
+    JSValue val;
+    if (likely(JS_VALUE_GET_TAG(*obj) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(*obj);
+        JSShape *sh = p->shape;
+        JSProperty *pr;
+        JSShapeProperty *prs;
+        JSObject *o;
+        if (likely(cache->kind == JIT_CACHE_OWN)) {
+            if (likely(jit_slot_is(p, cache->idx, (JSAtom)atom))) {
+                *out = js_dup(p->prop[cache->idx].u.value);
+                return 0;
+            }
+        } else if (cache->kind == JIT_CACHE_PROTO && sh == cache->shape &&
+                   jit_shape_lookup_ok(p) && jit_slot_is(sh->proto, cache->idx, (JSAtom)atom)) {
+            *out = js_dup(sh->proto->prop[cache->idx].u.value);
+            return 0;
+        }
+        if (unlikely(__JS_AtomIsTaggedInt((JSAtom)atom)))
+            goto generic;
+        /* JS_GetPropertyInternal's walk for a plain data property, filling the cache. */
+        for (o = p;;) {
+            prs = find_own_property(&pr, o, (JSAtom)atom);
+            if (prs) {
+                if (unlikely(prs->flags & JS_PROP_TMASK))
+                    goto generic;
+                if (o == p)
+                    jit_cache_set(ctx->rt, cache, JIT_CACHE_OWN, NULL, (uint32_t)(pr - p->prop));
+                else if (o == sh->proto && sh->is_hashed)
+                    jit_cache_set(ctx->rt, cache, JIT_CACHE_PROTO, sh, (uint32_t)(pr - o->prop));
+                *out = js_dup(pr->u.value);
+                return 0;
+            }
+            if (unlikely(!jit_shape_lookup_ok(o)))
+                goto generic;
+            o = o->shape->proto;
+            if (!o) {
+                *out = JS_UNDEFINED;
+                return 0;
+            }
+        }
+    }
+generic:
+    val = JS_GetPropertyInternal(ctx, *obj, (JSAtom)atom, *obj, false);
+    *out = val;
+    return JS_IsException(val) ? 1 : 0;
+}
+
+static int jit_put_field(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val)
 {
     int ret = JS_SetPropertyInternal(
         ctx,
@@ -530,7 +1381,7 @@ int QJS_JitPutField(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSV
     return ret < 0 ? 1 : 0;
 }
 
-int QJS_JitGetArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, JSValue *out)
+static int jit_get_array_el(JSContext *ctx, const JSValue *obj, const JSValue *idx, JSValue *out)
 {
     JSValue val;
     if (likely(JS_VALUE_GET_TAG(*obj) == JS_TAG_OBJECT &&
@@ -553,7 +1404,7 @@ int QJS_JitGetArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, JS
     return JS_IsException(val) ? 1 : 0;
 }
 
-int QJS_JitPutArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, const JSValue *val)
+static int jit_put_array_el(JSContext *ctx, const JSValue *obj, const JSValue *idx, const JSValue *val)
 {
     int ret;
     if (likely(JS_VALUE_GET_TAG(*obj) == JS_TAG_OBJECT &&
@@ -575,11 +1426,9 @@ int QJS_JitPutArrayEl(JSContext *ctx, const JSValue *obj, const JSValue *idx, co
     return ret < 0 ? 1 : 0;
 }
 
-int QJS_JitGetLength(JSContext *ctx, const JSValue *obj, JSValue *out)
+uint32_t QJS_JitAtomLength(void)
 {
-    JSValue val = JS_GetProperty(ctx, *obj, JS_ATOM_length);
-    *out = val;
-    return JS_IsException(val) ? 1 : 0;
+    return JS_ATOM_length;
 }
 
 int QJS_JitGetClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, JSValue *out)
@@ -599,12 +1448,91 @@ int QJS_JitGetClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, 
     return 0;
 }
 
-int QJS_JitPutClosureVar(JSContext *ctx, const JSValue *func_obj, uint32_t idx, const JSValue *val)
+/* Where a closure variable's value pointer is: function object -> var_refs -> JSVarRef. */
+uint32_t QJS_JitFuncVarRefsOffset(void)
 {
-    JSObject *p = JS_VALUE_GET_OBJ(*func_obj);
-    JSValue *slot = p->u.func.var_refs[idx]->pvalue;
-    set_value(ctx, slot, JS_DupValue(ctx, *val));
+    return (uint32_t)offsetof(JSObject, u.func.var_refs);
+}
+
+uint32_t QJS_JitVarRefValueOffset(void)
+{
+    return (uint32_t)offsetof(JSVarRef, pvalue);
+}
+
+
+/*
+ * The property helpers compiled code calls. They consume what the instruction pops: a read's
+ * result replaces the object in its slot when `out` is that slot (get_field, get_array_el) and
+ * the key slot is released; writes release the object, key and value slots. On failure the
+ * slots are left for the frame's cleanup.
+ */
+int QJS_JitGetField(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *out)
+{
+    JSValue o = *obj, v;
+    if (jit_get_field(ctx, &o, atom, &v))
+        return 1;
+    if (out == obj)
+        JS_FreeValue(ctx, o);
+    *out = v;
     return 0;
+}
+
+int QJS_JitGetFieldCached(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *out,
+                          QJSJitPropCache *cache)
+{
+    JSValue o = *obj, v;
+    if (jit_get_field_cached(ctx, &o, atom, &v, cache))
+        return 1;
+    if (out == obj)
+        JS_FreeValue(ctx, o);
+    *out = v;
+    return 0;
+}
+
+int QJS_JitGetArrayEl(JSContext *ctx, JSValue *obj, JSValue *idx, JSValue *out)
+{
+    JSValue o = *obj, k = *idx, v;
+    if (jit_get_array_el(ctx, &o, &k, &v))
+        return 1;
+    *idx = JS_UNDEFINED;
+    JS_FreeValue(ctx, k);
+    if (out == obj)
+        JS_FreeValue(ctx, o);
+    *out = v;
+    return 0;
+}
+
+int QJS_JitPutField(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *val)
+{
+    int r = jit_put_field(ctx, obj, atom, val);
+    JSValue o = *obj, v = *val;
+    *obj = JS_UNDEFINED;
+    *val = JS_UNDEFINED;
+    JS_FreeValue(ctx, v);
+    JS_FreeValue(ctx, o);
+    return r;
+}
+
+int QJS_JitPutArrayEl(JSContext *ctx, JSValue *obj, JSValue *idx, JSValue *val)
+{
+    int r = jit_put_array_el(ctx, obj, idx, val);
+    JSValue o = *obj, k = *idx, v = *val;
+    *obj = JS_UNDEFINED;
+    *idx = JS_UNDEFINED;
+    *val = JS_UNDEFINED;
+    JS_FreeValue(ctx, v);
+    JS_FreeValue(ctx, k);
+    JS_FreeValue(ctx, o);
+    return r;
+}
+
+int QJS_JitDefineField(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *val)
+{
+    int r = jit_define_field(ctx, obj, atom, val);
+    JSValue v = *val;
+    *val = JS_UNDEFINED;
+    JS_FreeValue(ctx, v);
+    return r;
 }
 
 #endif /* CONFIG_RONG_JIT */

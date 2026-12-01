@@ -288,11 +288,12 @@ fn unsupported_opcodes_fall_back_to_interpreter() {
                     return -1;
                 }
             }
-            function makeAdder(a) {
-                return function(b) { return a + b; };
-            }
-            const add5 = makeAdder(5);
-            withTryCatch(10) === 20 && withTryCatch(-1) === -1 && add5(7) === 12;
+            function* counter(n) { for (let i = 0; i < n; i++) yield i; }
+            async function later(v) { return v; }
+            later(1);
+            const scoped = new Function("o", "with (o) { return x + 1; }");
+            withTryCatch(10) === 20 && withTryCatch(-1) === -1 && [...counter(3)].join() === "0,1,2"
+                && scoped({ x: 2 }) === 3;
             "#,
         ))
         .unwrap();
@@ -300,9 +301,11 @@ fn unsupported_opcodes_fall_back_to_interpreter() {
 
     if jit::is_supported() {
         let stats = jit::stats(&ctx).unwrap();
-        // `withTryCatch` (OP_catch) and `makeAdder` (OP_fclosure / var_ref_count > 0)
-        // are rejected and executed by the QuickJS interpreter.
-        assert!(stats.rejected_functions >= 2, "stats={stats:?}");
+        // `withTryCatch` compiles. `scoped` reads through a `with` scope and is rejected; the
+        // generator and the async function suspend, so they never reach the JIT at all. All of
+        // them still run, on the QuickJS interpreter.
+        assert!(stats.compiled_functions >= 1, "stats={stats:?}");
+        assert!(stats.rejected_functions >= 1, "stats={stats:?}");
     }
 }
 

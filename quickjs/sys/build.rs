@@ -136,7 +136,7 @@ fn apply_jit_hooks(src: &mut String) {
     inject_once(
         src,
         "    char *source;\n} JSFunctionBytecode;",
-        "    char *source;\n#ifdef CONFIG_RONG_JIT\n    void *jit_data;\n    QJSJitNativeFn jit_entry;\n    uint32_t jit_call_count;\n#endif\n} JSFunctionBytecode;",
+        "    char *source;\n#ifdef CONFIG_RONG_JIT\n    void *jit_data;\n    QJSJitNativeFn jit_entry;\n    uint32_t jit_call_count;\n    void *jit_caches;\n#endif\n} JSFunctionBytecode;",
         "JSFunctionBytecode jit fields",
     );
 
@@ -144,15 +144,24 @@ fn apply_jit_hooks(src: &mut String) {
     inject_once(
         src,
         "    b = p->u.func.function_bytecode;\n\n    if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {",
-        "    b = p->u.func.function_bytecode;\n\n#ifdef CONFIG_RONG_JIT\n    if (unlikely(rt->jit_call != NULL) && b->func_kind == JS_FUNC_NORMAL && !(flags & JS_CALL_FLAG_CONSTRUCTOR)) {\n        JSValue jit_ret;\n        if (rt->jit_call(caller_ctx, rt->jit_opaque, b, &func_obj, &this_obj, argc, argv, flags, &jit_ret)) {\n            return jit_ret;\n        }\n    }\n#endif\n\n    if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {",
+        "    b = p->u.func.function_bytecode;\n\n#ifdef CONFIG_RONG_JIT\n    if (unlikely(rt->jit_call != NULL) && b->func_kind == JS_FUNC_NORMAL) {\n        JSValue jit_ret;\n        if (rt->jit_call(caller_ctx, rt->jit_opaque, b, &func_obj, &this_obj, &new_target, argc, argv, flags, &jit_ret)) {\n            return jit_ret;\n        }\n    }\n#endif\n\n    if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {",
         "JS_CallInternal jit hook",
+    );
+
+    // 4b. The shapes a compiled function's caches hold are children of its bytecode: a shape
+    // holds its prototype, which can lead back to the function.
+    inject_once(
+        src,
+        "            if (b->realm)\n                mark_func(rt, &b->realm->header);\n        }\n        break;\n    case JS_GC_OBJ_TYPE_VAR_REF:",
+        "            if (b->realm)\n                mark_func(rt, &b->realm->header);\n#ifdef CONFIG_RONG_JIT\n            QJS_JitMarkCaches(rt, b, mark_func);\n#endif\n        }\n        break;\n    case JS_GC_OBJ_TYPE_VAR_REF:",
+        "mark_children jit caches",
     );
 
     // 5. Notify JIT when a JSFunctionBytecode is freed.
     inject_once(
         src,
         "static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)\n{\n    int i;",
-        "static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)\n{\n    int i;\n#ifdef CONFIG_RONG_JIT\n    b->jit_entry = NULL;\n    if (b->jit_data != NULL && rt->jit_free_bytecode != NULL) {\n        rt->jit_free_bytecode(rt->jit_opaque, b, b->jit_data);\n        b->jit_data = NULL;\n    }\n#endif",
+        "static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)\n{\n    int i;\n#ifdef CONFIG_RONG_JIT\n    b->jit_entry = NULL;\n    QJS_JitFreeCaches(rt, b);\n    if (b->jit_data != NULL && rt->jit_free_bytecode != NULL) {\n        rt->jit_free_bytecode(rt->jit_opaque, b, b->jit_data);\n        b->jit_data = NULL;\n    }\n#endif",
         "free_function_bytecode jit hook",
     );
 

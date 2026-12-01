@@ -296,7 +296,8 @@ fn max_bytecode_bytes_and_reinit_config() {
         ))
         .unwrap();
     assert_eq!(v2, 42);
-    assert_eq!(jit::stats(&ctx).unwrap().compiled_functions, 1);
+    // f2, and the script that defines it: global definitions compile too.
+    assert_eq!(jit::stats(&ctx).unwrap().compiled_functions, 2);
 }
 
 #[test]
@@ -598,4 +599,395 @@ fn differential_stack_trace_and_tdz_messages() {
         [errStack, probeOk, tdzMsgs.join(","), recProbeCount, recThrowCount].join("||");
         "#,
     );
+}
+
+#[test]
+fn differential_string_literals_and_typeof_compile() {
+    let script = r#"
+        function label(kind) { return kind === 1 ? "one" : kind === 2 ? "" : "many"; }
+        function kindOf(v) { return typeof v; }
+        function described(v) { return typeof v === "string" ? "s:" + v : "other"; }
+        var out = "";
+        var values = [1, "x", undefined, null, {}, [], function () {}, 2n, Symbol.iterator, true, 1.5];
+        for (var i = 0; i < values.length; i++) {
+            out += label(i % 3) + "|" + kindOf(values[i]) + "|" + described(values[i]) + ";";
+        }
+        out;
+    "#;
+    assert_jit_matches_interpreter("string_literals_and_typeof", script);
+    if jit::is_supported() {
+        // Each function above is made of string literals, `typeof` and comparisons only: all compile.
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 3, "{stats:?}");
+    }
+}
+
+#[test]
+fn differential_literals_in_throw_and_computed_keys_compile() {
+    let script = r#"
+        function has(key, obj) { return key in obj; }
+        function pair(a, b) { return [a, b, [a], {}]; }
+        function keyed(obj, key, value) { obj[key] = value; return obj; }
+        function check(v) { if (v < 0) throw "negative " + v; return v * 2; }
+        function emptyArray() { return []; }
+        var out = [];
+        var o = { a: 1 };
+        var sym = Symbol("s");
+        var bad = { toString: function () { throw new Error("no key"); } };
+        for (var i = 0; i < 4; i++) {
+            out.push(has("a", o), has("b", o), has(0, [7]));
+            try { has("a", 1); } catch (e) { out.push(e.name); }
+            var p = pair(o, i);
+            out.push(p.length, p[0] === o, p[2][0] === o, typeof p[3], emptyArray().length);
+            keyed(o, "k" + i, i);
+            keyed(o, sym, i);
+            keyed(o, 1.5, i);
+            try { keyed(o, bad, i); } catch (e) { out.push(e.message); }
+            try { out.push(check(i)); out.push(check(-i - 1)); } catch (e) { out.push(e); }
+        }
+        out.push(Object.keys(o).join(","), o[sym]);
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("literals_in_throw_keys", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        // has, pair, keyed, check and emptyArray use only the new opcodes and ones already supported.
+        assert!(stats.compiled_functions >= 5, "{stats:?}");
+    }
+}
+
+#[test]
+fn differential_object_fields_array_spread_and_holes_compile() {
+    let script = r#"
+        function point(x, y) { return { x: x, y: y, label: "p" + x, nested: { y: y } }; }
+        function spread(a, b) { return [0, ...a, 1, ...b]; }
+        function holes(v) { return [v, , v, ...[v]]; }
+        function spreadBad(v) { return [...v]; }
+        var out = [];
+        var set = new Set([3, 4]);
+        for (var i = 0; i < 4; i++) {
+            var p = point(i, i * 2);
+            out.push(JSON.stringify(p), Object.keys(p).join(","));
+            out.push(JSON.stringify(spread([i, i + 1], set)), JSON.stringify(spread("ab", [])));
+            var h = holes(i);
+            out.push(h.length, 1 in h, h[3]);
+            try { spreadBad(i); } catch (e) { out.push(e.name); }
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("object_fields_array_spread", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        // point, spread, holes and spreadBad all compile now.
+        assert!(stats.compiled_functions >= 4, "{stats:?}");
+    }
+}
+
+#[test]
+fn differential_stack_shuffles_from_compound_and_member_assignment() {
+    // Compound and kept-value assignments to properties and elements, and postfix updates on
+    // them, are where QuickJS emits dup2, insert2/3, perm3/4 and the rot family.
+    let script = r#"
+        function bumpEl(a, i, v) { a[i] += v; return a[i]; }
+        function keepField(o, v) { return (o.x = v); }
+        function keepEl(a, i, v) { return (a[i] = v); }
+        function postField(o) { var old = o.n++; return old * 10 + o.n; }
+        function postEl(a, i) { var old = a[i]++; return old * 10 + a[i]; }
+        function chain(o, a, i) { o.x = a[i] = o.y = i; return o.x + a[i] + o.y; }
+        function destructure(o, a, src) { ({ p: o.a, q: a[0] } = src); return o.a + a[0]; }
+        var out = [];
+        for (var i = 0; i < 5; i++) {
+            var o = { x: 0, n: i, y: 1 }, a = [i, i + 1, { v: i }];
+            out.push(bumpEl(a, 1, 3), keepField(o, i * 2), keepEl(a, 0, "s" + i));
+            out.push(postField(o), postEl(a, 1), chain(o, a, i));
+            out.push(destructure(o, a, { p: i, q: i * 3 }));
+            out.push(JSON.stringify(o), JSON.stringify(a));
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("stack_shuffles", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 7, "{stats:?}");
+    }
+}
+
+#[test]
+fn differential_try_catch_finally_compile_and_unwind() {
+    let script = r#"
+        var log = [];
+        function plain(v) { try { if (v) throw "t" + v; return "ok"; } catch (e) { return "caught " + e; } }
+        function nested(v) {
+            try {
+                try { if (v > 1) throw new RangeError("inner " + v); return "none"; }
+                catch (e) { if (v > 2) throw e; return "inner caught " + e.message; }
+            } catch (e) { return "outer caught " + e.name; }
+        }
+        function bindingless(v) { try { null.x; } catch { return "no binding " + v; } }
+        function fin(v) {
+            try { if (v === 1) throw "x"; log.push("try " + v); }
+            catch (e) { log.push("catch " + v); }
+            finally { log.push("finally " + v); }
+            return v;
+        }
+        function override(v) { try { return "try"; } finally { if (v) return "finally"; } }
+        function loopFinally(n) {
+            var r = [];
+            for (var i = 0; i < n; i++) {
+                try { if (i === 1) continue; if (i === 3) break; r.push(i); }
+                finally { r.push("f" + i); }
+            }
+            return r;
+        }
+        function helperThrows(v) {
+            var o = { get bad() { throw new TypeError("getter " + v); } };
+            try { return o.bad; } catch (e) { return e.message; }
+        }
+        function callNonFunction(v) { try { v(); } catch (e) { return e.name; } }
+        function escapes(v) { try { throw "escape " + v; } finally { log.push("cleanup " + v); } }
+        var out = [];
+        for (var i = 0; i < 5; i++) {
+            out.push(plain(i % 2), nested(i), bindingless(i), fin(i % 3), override(i % 2));
+            out.push(loopFinally(i + 2), helperThrows(i), callNonFunction(i));
+            try { escapes(i); } catch (e) { out.push(e); }
+        }
+        out.push(log);
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("try_catch_finally", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 10, "{stats:?}");
+    }
+}
+
+#[test]
+fn differential_for_in_for_of_and_iterator_close() {
+    let script = r#"
+        var closed = [];
+        function iterable(n, tag) {
+            return {
+                [Symbol.iterator]() {
+                    var i = 0;
+                    return { next: () => ({ value: i, done: i++ >= n }), return: () => { closed.push(tag); return {}; } };
+                },
+            };
+        }
+        function keys(o) { var r = []; for (var k in o) r.push(k); return r; }
+        function values(a) { var r = 0; for (var v of a) r += v; return r; }
+        function early(it) { for (var v of it) { if (v === 2) return "early " + v; } return "full"; }
+        function breaks(it) { var r = []; for (var v of it) { if (v === 1) break; r.push(v); } return r; }
+        function throws(it) { for (var v of it) { if (v === 1) throw "thrown " + v; } return "none"; }
+        function caughtInside(it) { var r = []; for (var v of it) { try { if (v === 1) throw v; r.push(v); } catch (e) { r.push("c" + e); } } return r; }
+        function destructure(pairs) { var r = []; for (var [a, b] of pairs) r.push(a + b); var [x, , ...rest] = [1, 2, 3, 4]; r.push(x, rest); return r; }
+        function spreadIt(it) { return [...it]; }
+        var out = [];
+        for (var i = 0; i < 4; i++) {
+            out.push(keys({ a: 1, b: 2, [i]: 3 }), values([1, 2, i]), values(new Set([i, i + 1])), values("ab"));
+            out.push(early(iterable(4, "e" + i)), breaks(iterable(3, "b" + i)), caughtInside(iterable(3, "c" + i)));
+            try { throws(iterable(3, "t" + i)); } catch (e) { out.push(e); }
+            out.push(destructure([[1, 2], [i, i]]), spreadIt(iterable(2, "s" + i)));
+        }
+        out.push(closed);
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("for_in_for_of", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 8, "{stats:?}");
+    }
+}
+
+#[test]
+fn differential_captured_locals_and_closures() {
+    let script = r#"
+        function counter(start) {
+            var n = start;
+            return { inc() { return ++n; }, get() { return n; }, set(v) { n = v; } };
+        }
+        function capturedArg(a) { var f = () => a * 2; a += 1; return f(); }
+        function perIteration(n) {
+            var fs = [];
+            for (let i = 0; i < n; i++) fs.push(() => i);
+            return fs.map(f => f());
+        }
+        function sharedAfterReturn(v) {
+            let x = v;
+            const read = () => x;
+            x = x + 10;
+            return read;
+        }
+        function mapped(a, b) { arguments[0] = "m"; b = "b2"; return [a, arguments[1], arguments.length]; }
+        function mappedShort(a, b) { arguments[1] = "late"; return [a, b, arguments.length]; }
+        function throwsWithClosure(v) {
+            let kept = v;
+            const f = () => kept;
+            if (v % 2) throw f;
+            return f();
+        }
+        function tdz(v) {
+            const g = () => later;
+            try { g(); } catch (e) { return e.name + ":" + v; }
+            let later = v;
+            return later;
+        }
+        function recurse(n) { let k = n; const f = () => k; return n === 0 ? [f()] : recurse(n - 1).concat(f()); }
+        function deriv(v) {
+            class A { constructor() { this.v = v; } }
+            class B extends A { constructor() { super(); this.w = this.v + 1; } }
+            return new B().w;
+        }
+        var out = [];
+        for (var i = 0; i < 5; i++) {
+            var c = counter(i); c.inc(); c.set(c.get() * 3); c.inc();
+            out.push(c.get(), capturedArg(i), perIteration(i), sharedAfterReturn(i)());
+            out.push(mapped(i, i + 1), mappedShort(i), tdz(i), recurse(i), deriv(i));
+            try { out.push(throwsWithClosure(i)); } catch (f) { out.push("thrown " + f()); }
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("captured_locals", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 10, "{stats:?}");
+    }
+}
+
+#[test]
+fn differential_constructors() {
+    let script = r#"
+        function Point(x, y) { this.x = x; this.y = y; }
+        Point.prototype.sum = function () { return this.x + this.y; };
+        function Factory(v) { if (!new.target) return new Factory(v); this.v = v; this.t = typeof new.target; }
+        function ReturnsObject(v) { this.ignored = true; return { v }; }
+        function ReturnsPrimitive(v) { this.v = v; return 7; }
+        class Base { constructor(v) { this.v = v; this.kind = new.target.name; } get twice() { return this.v * 2; } }
+        class Derived extends Base { constructor(v) { super(v + 1); this.d = this.v * 10; } }
+        class Implicit extends Base {}
+        class Spread extends Base { constructor(...args) { super(...args); } }
+        class ReturnsOther extends Base { constructor(v) { super(v); return { other: v }; } }
+        class BadReturn extends Base { constructor(v) { super(v); return 1; } }
+        class NoSuper extends Base { constructor() { } }
+        class TwiceSuper extends Base { constructor(v) { super(v); super(v); } }
+        function plainCallOfClass() { try { Base(1); } catch (e) { return e.message; } }
+        function tryNew(C, v) { try { return JSON.stringify(new C(v)); } catch (e) { return e.constructor.name + ": " + e.message; } }
+        var out = [];
+        for (var i = 0; i < 5; i++) {
+            var p = new Point(i, i + 1);
+            out.push(p.sum(), JSON.stringify(Factory(i)), JSON.stringify(new Factory(i)));
+            out.push(JSON.stringify(new ReturnsObject(i)), JSON.stringify(new ReturnsPrimitive(i)));
+            var d = new Derived(i);
+            out.push(JSON.stringify(d), d.twice, d instanceof Base, JSON.stringify(new Implicit(i)), JSON.stringify(new Spread(i)));
+            out.push(tryNew(ReturnsOther, i), tryNew(BadReturn, i), tryNew(NoSuper, i), tryNew(TwiceSuper, i), plainCallOfClass());
+            out.push(Reflect.construct(Base, [i], Derived).kind);
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("constructors", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 12, "{stats:?}");
+    }
+}
+
+#[test]
+fn differential_dynamic_import() {
+    let script = r#"
+        function load(s) { var p = import(s); return [typeof p, p instanceof Promise]; }
+        function withOptions(s) { return typeof import(s, { with: { type: "json" } }); }
+        function badOptions(s) { try { return typeof import(s, 1); } catch (e) { return e.name; } }
+        var out = [];
+        for (var i = 0; i < 4; i++) out.push(load("./m" + i + ".js"), withOptions("x"), badOptions("y"));
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("dynamic_import", script);
+}
+
+#[test]
+fn differential_cached_property_reads_follow_shape_changes() {
+    let script = r#"
+        function read(o) { return o.x; }
+        function readTwo(o) { var a = o.x; return [a, o.y]; }
+        function Ctor(v) { this.x = v; this.y = v + 1; }
+        Ctor.prototype.z = "proto";
+        function readZ(o) { return o.z; }
+        var out = [];
+        for (var i = 0; i < 6; i++) {
+            var a = { x: i, y: 1 }, b = { y: 2, x: i };
+            out.push(read(a), read(b), readTwo(a), readTwo(new Ctor(i)), readZ(new Ctor(i)));
+            var c = { x: 1, y: 2 };
+            read(c);
+            delete c.x;
+            out.push(read(c));
+            c.x = "back";
+            out.push(read(c));
+            var d = { x: 1, y: 2 };
+            Object.defineProperty(d, "x", { get() { return "getter " + i; } });
+            out.push(read(d), read({ x: 1, y: 2 }));
+            var e = { x: 1, y: 2 };
+            read(e);
+            e.w = 3;
+            e.x = "changed";
+            out.push(read(e), read([1, 2]), read("str"), read(Object.create({ x: "inherited" })));
+            var f = new Ctor(i);
+            f.z = "own";
+            out.push(readZ(f), readZ(new Ctor(i)));
+        }
+        // Cycles through cached shapes are still collected: a function caching its own
+        // object's shape, whose prototype holds the function.
+        for (var k = 0; k < 50; k++) {
+            var proto = {};
+            proto.get = new Function("o", "return o.v;");
+            var obj = Object.create(proto);
+            obj.v = k;
+            for (var j = 0; j < 3; j++) proto.get(obj);
+        }
+        out.push(read({ x: Symbol.iterator }) === Symbol.iterator);
+        // Reads cached on a prototype see the prototype change, and an own property shadow it.
+        function len(a) { return a.push; }
+        function method(o) { return o.m; }
+        class K { m() { return 1; } }
+        for (var r = 0; r < 4; r++) {
+            var k = new K();
+            out.push(typeof len([r]), typeof method(k), method(Object.create(null)));
+            if (r === 1) K.prototype.m = function () { return 2; };
+            if (r === 2) k.m = "own";
+            out.push(method(k) === "own" ? "own" : method(k)(), typeof len("str"), method(new String("s")));
+            if (r === 3) delete K.prototype.m;
+            out.push(typeof method(new K()));
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("cached_property_reads", script);
+}
+
+#[test]
+fn differential_strict_equality_conversions_and_argument_writes() {
+    let script = r#"
+        var o = {}, p = {}, s = Symbol("s");
+        var values = [o, p, s, Symbol("s"), null, undefined, true, false, 0, -0, 1, 1.5, NaN,
+                      "a", "a" + "", "ab".slice(0, 1), "", 1n, 2n ** 70n, 2n ** 70n, [o]];
+        function eq(a, b) { return [a === b, a !== b]; }
+        function keys(o, k) { o[k] = 1; return Object.keys(o).join(); }
+        function objs(v) { var r = 0; with0: for (var k in v) r++; return r; }
+        function* gen(a) { yield a; }
+        function rewrites(a, b) { a = a + 1; b = "x"; return [a, b, arguments.length]; }
+        function passes(x, y) { var r = rewrites(x, y); return [r, x, y]; }
+        var out = [];
+        for (var i = 0; i < values.length; i++)
+            for (var j = 0; j < values.length; j++) out.push(eq(values[i], values[j]));
+        var ks = [1, "k", s, 1.5, null, undefined, true, { toString() { return "obj"; } }];
+        for (var i = 0; i < ks.length; i++) out.push(keys({}, ks[i]));
+        out.push(objs("str"), objs([1, 2]), objs(5), [...gen(3)], passes(1, 2), passes({}, []));
+        JSON.stringify(out, (k, v) => typeof v === "bigint" ? v.toString() : typeof v === "symbol" ? v.toString() : v);
+    "#;
+    assert_jit_matches_interpreter("strict_equality", script);
 }

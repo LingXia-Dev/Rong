@@ -15,7 +15,6 @@ pub const MAX_FRAME_SLOTS: u32 = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     NotNormalFunction,
-    HasCapturedLocals,
     BytecodeTooLarge,
     FrameTooLarge,
     EmptyBytecode,
@@ -25,6 +24,232 @@ pub enum RejectReason {
     StackMismatch,
     StackOverflow,
     UnsupportedOpcode(u8),
+}
+
+/// QuickJS's stack shuffles: each rearranges the top `window` slots into `out`, where `out[i]`
+/// names the source slot (0 the deepest of the window). A source used twice takes a reference
+/// per extra copy; one not used is freed. Mirrors the interpreter's cases exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shuffle {
+    Nip1,
+    Dup2,
+    Dup3,
+    Insert2,
+    Insert3,
+    Insert4,
+    Perm3,
+    Perm4,
+    Perm5,
+    Swap2,
+    Rot3l,
+    Rot3r,
+    Rot4l,
+    Rot5l,
+}
+
+impl Shuffle {
+    pub fn spec(self) -> (u8, &'static [u8]) {
+        match self {
+            Shuffle::Nip1 => (3, &[1, 2]),
+            Shuffle::Dup2 => (2, &[0, 1, 0, 1]),
+            Shuffle::Dup3 => (3, &[0, 1, 2, 0, 1, 2]),
+            Shuffle::Insert2 => (2, &[1, 0, 1]),
+            Shuffle::Insert3 => (3, &[2, 0, 1, 2]),
+            Shuffle::Insert4 => (4, &[3, 0, 1, 2, 3]),
+            Shuffle::Perm3 => (3, &[1, 0, 2]),
+            Shuffle::Perm4 => (4, &[2, 0, 1, 3]),
+            Shuffle::Perm5 => (5, &[3, 0, 1, 2, 4]),
+            Shuffle::Swap2 => (4, &[2, 3, 0, 1]),
+            Shuffle::Rot3l => (3, &[1, 2, 0]),
+            Shuffle::Rot3r => (3, &[2, 0, 1]),
+            Shuffle::Rot4l => (4, &[1, 2, 3, 0]),
+            Shuffle::Rot5l => (5, &[1, 2, 3, 4, 0]),
+        }
+    }
+}
+
+fn is_for_of_start(op: Op) -> bool {
+    matches!(op, Op::Generic { opcode, .. } if opcode as u32 == sys::QJSJitOp_QJS_OP_for_of_start as u32)
+}
+
+/// Opcodes that run through `QJS_JitOp`: the operands each reads and its stack effect, as
+/// `quickjs-opcode.h` declares them. `None` when `op` is not one of them.
+fn decode_generic(
+    op: u32,
+    raw: u8,
+    buf: &[u8],
+    pc: usize,
+) -> Result<Option<(Op, usize)>, RejectReason> {
+    use sys::*;
+    let generic = |a: u32, b: u32, pop: u16, push: u16| Op::Generic {
+        opcode: raw,
+        a,
+        b,
+        pop,
+        push,
+        ends: false,
+    };
+    let none = |pop, push| Ok(Some((generic(0, 0, pop, push), 1)));
+    let atom = |pop, push| -> Result<Option<(Op, usize)>, RejectReason> {
+        Ok(Some((generic(read_u32(buf, pc + 1)?, 0, pop, push), 5)))
+    };
+    let atom_u8 = |pop, push| -> Result<Option<(Op, usize)>, RejectReason> {
+        Ok(Some((
+            generic(
+                read_u32(buf, pc + 1)?,
+                read_u8(buf, pc + 5)? as u32,
+                pop,
+                push,
+            ),
+            6,
+        )))
+    };
+    let u8_op = |pop, push| -> Result<Option<(Op, usize)>, RejectReason> {
+        Ok(Some((
+            generic(read_u8(buf, pc + 1)? as u32, 0, pop, push),
+            2,
+        )))
+    };
+    let u16_op = |pop, push| -> Result<Option<(Op, usize)>, RejectReason> {
+        Ok(Some((
+            generic(read_u16(buf, pc + 1)? as u32, 0, pop, push),
+            3,
+        )))
+    };
+    let is = |code: QJSJitOp| op == code as u32;
+    if is(QJSJitOp_QJS_OP_regexp) {
+        return none(2, 1);
+    }
+    if is(QJSJitOp_QJS_OP_delete)
+        || is(QJSJitOp_QJS_OP_instanceof)
+        || is(QJSJitOp_QJS_OP_private_in)
+        || is(QJSJitOp_QJS_OP_get_private_field)
+        || is(QJSJitOp_QJS_OP_set_proto)
+    {
+        return none(2, 1);
+    }
+    if is(QJSJitOp_QJS_OP_typeof_is_undefined)
+        || is(QJSJitOp_QJS_OP_typeof_is_function)
+        || is(QJSJitOp_QJS_OP_get_super)
+    {
+        return none(1, 1);
+    }
+    if is(QJSJitOp_QJS_OP_put_private_field) {
+        return none(3, 0);
+    }
+    if is(QJSJitOp_QJS_OP_define_private_field) || is(QJSJitOp_QJS_OP_get_super_value) {
+        return none(3, 1);
+    }
+    if is(QJSJitOp_QJS_OP_check_brand)
+        || is(QJSJitOp_QJS_OP_set_name_computed)
+        || is(QJSJitOp_QJS_OP_set_home_object)
+    {
+        return none(2, 2);
+    }
+    if is(QJSJitOp_QJS_OP_add_brand) {
+        return none(2, 0);
+    }
+    if is(QJSJitOp_QJS_OP_put_super_value) {
+        return none(4, 0);
+    }
+    if is(QJSJitOp_QJS_OP_private_symbol) || is(QJSJitOp_QJS_OP_delete_var) {
+        return atom(0, 1);
+    }
+    if is(QJSJitOp_QJS_OP_push_bigint_i32) {
+        return Ok(Some((generic(read_i32(buf, pc + 1)? as u32, 0, 0, 1), 5)));
+    }
+    if is(QJSJitOp_QJS_OP_set_name) {
+        return atom(1, 1);
+    }
+    if is(QJSJitOp_QJS_OP_put_var_init) {
+        return atom(1, 0);
+    }
+    if is(QJSJitOp_QJS_OP_copy_data_properties) {
+        return u8_op(3, 3);
+    }
+    if is(QJSJitOp_QJS_OP_define_method) {
+        return atom_u8(2, 1);
+    }
+    if is(QJSJitOp_QJS_OP_define_method_computed) {
+        // The flags byte is `b`, as define_method's is.
+        return Ok(Some((generic(0, read_u8(buf, pc + 1)? as u32, 3, 1), 2)));
+    }
+    if is(QJSJitOp_QJS_OP_throw_error) {
+        let op = Op::Generic {
+            opcode: raw,
+            a: read_u32(buf, pc + 1)?,
+            b: read_u8(buf, pc + 5)? as u32,
+            pop: 0,
+            push: 0,
+            ends: true,
+        };
+        return Ok(Some((op, 6)));
+    }
+    if is(QJSJitOp_QJS_OP_define_var) || is(QJSJitOp_QJS_OP_check_define_var) {
+        return atom_u8(0, 0);
+    }
+    if is(QJSJitOp_QJS_OP_define_func) {
+        return atom_u8(1, 0);
+    }
+    if is(QJSJitOp_QJS_OP_define_class) {
+        return atom_u8(2, 2);
+    }
+    if is(QJSJitOp_QJS_OP_define_class_computed) {
+        return atom_u8(3, 3);
+    }
+    if is(QJSJitOp_QJS_OP_apply) {
+        return u16_op(3, 1);
+    }
+    if is(QJSJitOp_QJS_OP_call_constructor) {
+        let argc = read_u16(buf, pc + 1)?;
+        return Ok(Some((generic(argc as u32, 0, argc + 2, 1), 3)));
+    }
+    if is(QJSJitOp_QJS_OP_special_object) {
+        return u8_op(0, 1);
+    }
+    if is(QJSJitOp_QJS_OP_put_loc_check_init)
+        || is(QJSJitOp_QJS_OP_put_var_ref_check)
+        || is(QJSJitOp_QJS_OP_put_var_ref_check_init)
+    {
+        return u16_op(1, 0);
+    }
+    if is(QJSJitOp_QJS_OP_import) {
+        return none(2, 1);
+    }
+    if is(QJSJitOp_QJS_OP_check_ctor) {
+        return none(0, 0);
+    }
+    if is(QJSJitOp_QJS_OP_check_ctor_return) {
+        return none(1, 2);
+    }
+    if is(QJSJitOp_QJS_OP_init_ctor) {
+        return none(0, 1);
+    }
+    if is(QJSJitOp_QJS_OP_close_loc) {
+        return u16_op(0, 0);
+    }
+    if is(QJSJitOp_QJS_OP_rest) {
+        return u16_op(0, 1);
+    }
+    if is(QJSJitOp_QJS_OP_fclosure) {
+        return atom(0, 1);
+    }
+    if is(QJSJitOp_QJS_OP_for_in_start) {
+        return none(1, 1);
+    }
+    if is(QJSJitOp_QJS_OP_for_in_next) || is(QJSJitOp_QJS_OP_for_of_start) {
+        return none(1, 3);
+    }
+    if is(QJSJitOp_QJS_OP_for_of_next) {
+        return u8_op(3, 5);
+    }
+    if is(QJSJitOp_QJS_OP_iterator_close) {
+        return none(3, 0);
+    }
+    if is(QJSJitOp_QJS_OP_fclosure8) {
+        return u8_op(0, 1);
+    }
+    Ok(None)
 }
 
 /// Decoded QuickJS instruction normalized into a compact enum for Cranelift lowering.
@@ -45,6 +270,27 @@ pub enum Op {
     Dup,
     Dup1,
     Swap,
+    /// A fixed rearrangement of the top stack slots; see [`Shuffle`].
+    Shuffle(Shuffle),
+    /// `try`: pushes a catch offset naming the handler at this bytecode position.
+    Catch(usize),
+    /// `finally`: pushes the return position and enters the finally block at the target.
+    Gosub(usize),
+    /// Leaves a finally block for the position its gosub pushed.
+    Ret,
+    /// Drops everything above the nearest catch offset, which the top value then replaces;
+    /// the operand is that catch offset's slot, fixed by the stack analysis.
+    NipCatch(u16),
+    /// An opcode compiled through `QJS_JitOp`, which runs the interpreter's own case on the
+    /// frame's stack slots. `pop`/`push` are its stack effect; `ends` marks one that always throws.
+    Generic {
+        opcode: u8,
+        a: u32,
+        b: u32,
+        pop: u16,
+        push: u16,
+        ends: bool,
+    },
 
     // Locals & arguments
     GetLoc(u16),
@@ -64,6 +310,19 @@ pub enum Op {
     SetVarRef(u16),
 
     // Global variables
+    PushAtomValue(u32),
+    NewObject,
+    DefineField(u32),
+    DefineArrayEl,
+    Append,
+    ArrayFrom(u16),
+    In,
+    ToPropKey,
+    ToPropKey2,
+    ToObject,
+    Throw,
+    PushEmptyString,
+    Typeof,
     GetVar(u32),
     GetVarUndef(u32),
     PutVar(u32),
@@ -143,6 +402,16 @@ pub struct DecodedInsn {
 pub struct DecodedFunction {
     pub insns: Vec<DecodedInsn>,
     pub block_starts: BTreeSet<usize>,
+    /// Handler positions of the function's `catch` instructions, where an exception may land.
+    pub catch_targets: BTreeSet<usize>,
+    /// Positions after each gosub, where a `ret` may continue.
+    pub gosub_returns: BTreeSet<usize>,
+    /// Whether catch offsets can be on the stack, so an exception unwinds through them.
+    pub unwinds: bool,
+    /// Locals captured by closures: the frame must describe the compiled slots.
+    pub var_ref_count: u16,
+    /// Whether the running frame must point at the compiled slots (`QJS_JitBindFrame`).
+    pub binds_frame: bool,
     pub arg_count: u16,
     pub var_count: u16,
     pub stack_size: u16,
@@ -208,7 +477,10 @@ impl Op {
             | Op::GetArg(_)
             | Op::GetVarRef(_)
             | Op::GetVar(_)
-            | Op::GetVarUndef(_) => (0, 1),
+            | Op::GetVarUndef(_)
+            | Op::PushAtomValue(_)
+            | Op::NewObject
+            | Op::PushEmptyString => (0, 1),
             Op::GetLoc0Loc1 => (0, 2),
             Op::Drop
             | Op::PutLoc(_)
@@ -224,7 +496,15 @@ impl Op {
             Op::Dup | Op::PostInc | Op::PostDec => (1, 2),
             Op::Dup1 => (2, 3),
             Op::Nip => (2, 1),
-            Op::Swap => (2, 2),
+            Op::Swap | Op::ToPropKey2 => (2, 2),
+            Op::Catch(_) | Op::Gosub(_) => (0, 1),
+            Op::Ret => (1, 0),
+            Op::NipCatch(_) => (1, 1),
+            Op::Generic { pop, push, .. } => (pop as u32, push as u32),
+            Op::Shuffle(s) => {
+                let (window, out) = s.spec();
+                (window as u32, out.len() as u32)
+            }
             Op::SetLoc(_)
             | Op::SetArg(_)
             | Op::SetVarRef(_)
@@ -235,6 +515,9 @@ impl Op {
             | Op::Inc
             | Op::Dec
             | Op::Not
+            | Op::Typeof
+            | Op::ToPropKey
+            | Op::ToObject
             | Op::LNot
             | Op::IsUndefined
             | Op::IsNull
@@ -265,6 +548,11 @@ impl Op {
             | Op::StrictEq
             | Op::StrictNeq => (2, 1),
             Op::Call(argc) => (1 + argc as u32, 1),
+            Op::ArrayFrom(n) => (n as u32, 1),
+            Op::DefineField(_) => (2, 1),
+            Op::DefineArrayEl | Op::Append => (3, 2),
+            Op::In => (2, 1),
+            Op::Throw => (1, 0),
             Op::TailCall(argc) => (1 + argc as u32, 0),
             Op::CallMethod(argc) => (2 + argc as u32, 1),
             Op::TailCallMethod(argc) => (2 + argc as u32, 0),
@@ -279,9 +567,6 @@ pub fn decode_bytecode(
 ) -> Result<DecodedFunction, RejectReason> {
     if info.func_kind != 0 {
         return Err(RejectReason::NotNormalFunction);
-    }
-    if info.var_ref_count != 0 {
-        return Err(RejectReason::HasCapturedLocals);
     }
     let len = info.len as usize;
     if len == 0 || info.buf.is_null() {
@@ -306,7 +591,9 @@ pub fn decode_bytecode(
     while pc < len {
         let raw = buf[pc];
         let op_enum = raw as u32;
+        let generic = decode_generic(op_enum, raw, buf, pc)?;
         let (op, size) = match op_enum {
+            _ if generic.is_some() => generic.unwrap(),
             x if x == sys::QJSJitOp_QJS_OP_nop as u32 => (Op::Nop, 1),
 
             // Push literals
@@ -346,6 +633,20 @@ pub fn decode_bytecode(
             x if x == sys::QJSJitOp_QJS_OP_dup as u32 => (Op::Dup, 1),
             x if x == sys::QJSJitOp_QJS_OP_dup1 as u32 => (Op::Dup1, 1),
             x if x == sys::QJSJitOp_QJS_OP_swap as u32 => (Op::Swap, 1),
+            x if x == sys::QJSJitOp_QJS_OP_nip1 as u32 => (Op::Shuffle(Shuffle::Nip1), 1),
+            x if x == sys::QJSJitOp_QJS_OP_dup2 as u32 => (Op::Shuffle(Shuffle::Dup2), 1),
+            x if x == sys::QJSJitOp_QJS_OP_dup3 as u32 => (Op::Shuffle(Shuffle::Dup3), 1),
+            x if x == sys::QJSJitOp_QJS_OP_insert2 as u32 => (Op::Shuffle(Shuffle::Insert2), 1),
+            x if x == sys::QJSJitOp_QJS_OP_insert3 as u32 => (Op::Shuffle(Shuffle::Insert3), 1),
+            x if x == sys::QJSJitOp_QJS_OP_insert4 as u32 => (Op::Shuffle(Shuffle::Insert4), 1),
+            x if x == sys::QJSJitOp_QJS_OP_perm3 as u32 => (Op::Shuffle(Shuffle::Perm3), 1),
+            x if x == sys::QJSJitOp_QJS_OP_perm4 as u32 => (Op::Shuffle(Shuffle::Perm4), 1),
+            x if x == sys::QJSJitOp_QJS_OP_perm5 as u32 => (Op::Shuffle(Shuffle::Perm5), 1),
+            x if x == sys::QJSJitOp_QJS_OP_swap2 as u32 => (Op::Shuffle(Shuffle::Swap2), 1),
+            x if x == sys::QJSJitOp_QJS_OP_rot3l as u32 => (Op::Shuffle(Shuffle::Rot3l), 1),
+            x if x == sys::QJSJitOp_QJS_OP_rot3r as u32 => (Op::Shuffle(Shuffle::Rot3r), 1),
+            x if x == sys::QJSJitOp_QJS_OP_rot4l as u32 => (Op::Shuffle(Shuffle::Rot4l), 1),
+            x if x == sys::QJSJitOp_QJS_OP_rot5l as u32 => (Op::Shuffle(Shuffle::Rot5l), 1),
 
             // Locals
             x if x == sys::QJSJitOp_QJS_OP_get_loc as u32 => {
@@ -388,8 +689,6 @@ pub fn decode_bytecode(
             x if x == sys::QJSJitOp_QJS_OP_put_loc_check as u32 => {
                 (Op::PutLocCheck(read_u16(buf, pc + 1)?), 3)
             }
-            // Safe no-op because `decode_bytecode` requires `var_ref_count == 0`.
-            x if x == sys::QJSJitOp_QJS_OP_close_loc as u32 => (Op::Nop, 3),
 
             // Arguments
             x if x == sys::QJSJitOp_QJS_OP_get_arg as u32 => {
@@ -484,6 +783,25 @@ pub fn decode_bytecode(
             x if x == sys::QJSJitOp_QJS_OP_post_inc as u32 => (Op::PostInc, 1),
             x if x == sys::QJSJitOp_QJS_OP_post_dec as u32 => (Op::PostDec, 1),
             x if x == sys::QJSJitOp_QJS_OP_not as u32 => (Op::Not, 1),
+            x if x == sys::QJSJitOp_QJS_OP_typeof as u32 => (Op::Typeof, 1),
+            x if x == sys::QJSJitOp_QJS_OP_object as u32 => (Op::NewObject, 1),
+            x if x == sys::QJSJitOp_QJS_OP_define_field as u32 => {
+                (Op::DefineField(read_u32(buf, pc + 1)?), 5)
+            }
+            x if x == sys::QJSJitOp_QJS_OP_define_array_el as u32 => (Op::DefineArrayEl, 1),
+            x if x == sys::QJSJitOp_QJS_OP_append as u32 => (Op::Append, 1),
+            x if x == sys::QJSJitOp_QJS_OP_array_from as u32 => {
+                (Op::ArrayFrom(read_u16(buf, pc + 1)?), 3)
+            }
+            x if x == sys::QJSJitOp_QJS_OP_in as u32 => (Op::In, 1),
+            x if x == sys::QJSJitOp_QJS_OP_to_propkey as u32 => (Op::ToPropKey, 1),
+            x if x == sys::QJSJitOp_QJS_OP_to_propkey2 as u32 => (Op::ToPropKey2, 1),
+            x if x == sys::QJSJitOp_QJS_OP_to_object as u32 => (Op::ToObject, 1),
+            x if x == sys::QJSJitOp_QJS_OP_throw as u32 => (Op::Throw, 1),
+            x if x == sys::QJSJitOp_QJS_OP_push_atom_value as u32 => {
+                (Op::PushAtomValue(read_u32(buf, pc + 1)?), 5)
+            }
+            x if x == sys::QJSJitOp_QJS_OP_push_empty_string as u32 => (Op::PushEmptyString, 1),
             x if x == sys::QJSJitOp_QJS_OP_lnot as u32 => (Op::LNot, 1),
             x if x == sys::QJSJitOp_QJS_OP_is_undefined as u32 => (Op::IsUndefined, 1),
             x if x == sys::QJSJitOp_QJS_OP_is_null as u32 => (Op::IsNull, 1),
@@ -514,6 +832,16 @@ pub fn decode_bytecode(
             x if x == sys::QJSJitOp_QJS_OP_strict_neq as u32 => (Op::StrictNeq, 1),
 
             // Control flow
+            x if x == sys::QJSJitOp_QJS_OP_catch as u32 => (
+                Op::Catch(branch_target(pc, read_i32(buf, pc + 1)? as isize, len)?),
+                5,
+            ),
+            x if x == sys::QJSJitOp_QJS_OP_gosub as u32 => (
+                Op::Gosub(branch_target(pc, read_i32(buf, pc + 1)? as isize, len)?),
+                5,
+            ),
+            x if x == sys::QJSJitOp_QJS_OP_ret as u32 => (Op::Ret, 1),
+            x if x == sys::QJSJitOp_QJS_OP_nip_catch as u32 => (Op::NipCatch(0), 1),
             x if x == sys::QJSJitOp_QJS_OP_goto as u32 => {
                 let target = branch_target(pc, read_i32(buf, pc + 1)? as isize, len)?;
                 (Op::Goto(target), 5)
@@ -603,13 +931,19 @@ pub fn decode_bytecode(
                     block_starts.insert(next_pc);
                 }
             }
-            Op::IfFalse(t) | Op::IfTrue(t) => {
+            Op::IfFalse(t) | Op::IfTrue(t) | Op::Catch(t) | Op::Gosub(t) => {
                 block_starts.insert(t);
                 if next_pc < len {
                     block_starts.insert(next_pc);
                 }
             }
-            Op::Return | Op::ReturnUndef | Op::TailCall(_) | Op::TailCallMethod(_)
+            Op::Return
+            | Op::ReturnUndef
+            | Op::Throw
+            | Op::Ret
+            | Op::Generic { ends: true, .. }
+            | Op::TailCall(_)
+            | Op::TailCallMethod(_)
                 if next_pc < len =>
             {
                 block_starts.insert(next_pc);
@@ -627,52 +961,110 @@ pub fn decode_bytecode(
     }
 
     // Verify all branch targets land on valid instruction boundaries and compute
-    // deterministic stack depths via BFS from PC 0.
-    let mut depths: Vec<Option<u16>> = vec![None; insns.len()];
+    // deterministic stack depths via BFS from PC 0. Alongside each depth, the slots that hold
+    // catch offsets: an exception lands on the top one, and nip_catch drops down to it.
+    let mut depths: Vec<Option<(u16, Vec<u16>)>> = vec![None; insns.len()];
+    let mut catch_targets = BTreeSet::new();
+    let mut gosub_returns = BTreeSet::new();
     let mut queue = VecDeque::new();
-    depths[0] = Some(0);
+    depths[0] = Some((0, Vec::new()));
     queue.push_back(0usize);
 
     while let Some(idx) = queue.pop_front() {
-        let depth = depths[idx].unwrap() as u32;
+        let (depth, catches) = depths[idx].clone().unwrap();
+        let depth = depth as u32;
         let insn = insns[idx];
-        let (pop, push) = insn.op.stack_effect();
-        if depth < pop {
-            return Err(RejectReason::StackMismatch);
-        }
-        let after_u32 = depth - pop + push;
+        let (after_u32, after_catches) = match insn.op {
+            Op::NipCatch(_) => {
+                let top = *catches.last().ok_or(RejectReason::StackMismatch)?;
+                if depth < 1 || depth <= top as u32 {
+                    return Err(RejectReason::StackMismatch);
+                }
+                insns[idx].op = Op::NipCatch(top);
+                let mut rest = catches.clone();
+                rest.pop();
+                (top as u32 + 1, rest)
+            }
+            op => {
+                let (pop, push) = op.stack_effect();
+                if depth < pop {
+                    return Err(RejectReason::StackMismatch);
+                }
+                let after = depth - pop + push;
+                // A catch offset survives unless the instruction shrinks the stack below it:
+                // pop/push counts include values an instruction keeps (for_of_next is 3 -> 5,
+                // keeping its iterator, next method and catch offset), so only the net drop counts.
+                let floor = depth - pop.saturating_sub(push);
+                let mut kept: Vec<u16> = catches
+                    .iter()
+                    .copied()
+                    .filter(|&c| (c as u32) < floor)
+                    .collect();
+                if let Op::Catch(_) = op {
+                    kept.push(depth as u16);
+                }
+                if is_for_of_start(op) {
+                    // iter next catch_offset: the loop's catch offset sits on top.
+                    kept.push((after - 1) as u16);
+                }
+                (after, kept)
+            }
+        };
         if after_u32 > info.stack_size as u32 {
             return Err(RejectReason::StackOverflow);
         }
         let after = after_u32 as u16;
 
-        let mut visit = |target_pc: usize| -> Result<(), RejectReason> {
+        let mut visit = |target_pc: usize, state: (u16, Vec<u16>)| -> Result<(), RejectReason> {
             let &target_idx = pc_to_idx
                 .get(&target_pc)
                 .ok_or(RejectReason::InvalidBranchTarget)?;
-            match depths[target_idx] {
+            match &depths[target_idx] {
                 None => {
-                    depths[target_idx] = Some(after);
+                    depths[target_idx] = Some(state);
                     queue.push_back(target_idx);
                 }
-                Some(prev) if prev != after => return Err(RejectReason::StackMismatch),
+                Some(prev) if *prev != state => return Err(RejectReason::StackMismatch),
                 Some(_) => {}
             }
             Ok(())
         };
+        let next = (after, after_catches.clone());
 
         match insn.op {
-            Op::Goto(t) => visit(t)?,
+            Op::Goto(t) => visit(t, next)?,
             Op::IfFalse(t) | Op::IfTrue(t) => {
-                visit(t)?;
+                visit(t, next.clone())?;
                 if insn.next_pc < len {
-                    visit(insn.next_pc)?;
+                    visit(insn.next_pc, next)?;
                 }
             }
-            Op::Return | Op::ReturnUndef | Op::TailCall(_) | Op::TailCallMethod(_) => {}
+            Op::Catch(t) => {
+                // The exception replaces the catch offset: same depth, that catch no longer live.
+                catch_targets.insert(t);
+                visit(t, (after, catches.clone()))?;
+                if insn.next_pc < len {
+                    visit(insn.next_pc, next)?;
+                }
+            }
+            Op::Gosub(t) => {
+                // The finally block runs with the return position pushed; its ret resumes here.
+                visit(t, next)?;
+                if insn.next_pc < len {
+                    gosub_returns.insert(insn.next_pc);
+                    visit(insn.next_pc, (depth as u16, catches.clone()))?;
+                }
+            }
+            Op::Return
+            | Op::ReturnUndef
+            | Op::Throw
+            | Op::Ret
+            | Op::Generic { ends: true, .. }
+            | Op::TailCall(_)
+            | Op::TailCallMethod(_) => {}
             _ => {
                 if insn.next_pc < len {
-                    visit(insn.next_pc)?;
+                    visit(insn.next_pc, next)?;
                 }
             }
         }
@@ -680,18 +1072,34 @@ pub fn decode_bytecode(
 
     // Record computed stack depths; keep only reachable instructions or mark them.
     for (i, insn) in insns.iter_mut().enumerate() {
-        if let Some(d) = depths[i] {
-            insn.stack_before = d;
+        if let Some((d, _)) = &depths[i] {
+            insn.stack_before = *d;
         } else {
             // Unreachable dead bytecode: replace with Nop.
             insn.op = Op::Nop;
         }
     }
     block_starts.retain(|pc| pc_to_idx.get(pc).is_some_and(|&i| depths[i].is_some()));
+    catch_targets.retain(|pc| block_starts.contains(pc));
+    gosub_returns.retain(|pc| block_starts.contains(pc));
 
+    let unwinds = insns
+        .iter()
+        .any(|insn| matches!(insn.op, Op::Catch(_)) || is_for_of_start(insn.op));
+    let binds_frame = info.var_ref_count != 0
+        || insns.iter().any(|insn| {
+            matches!(insn.op, Op::Generic { opcode, a, .. }
+                if opcode as u32 == sys::QJSJitOp_QJS_OP_put_loc_check_init as u32
+                    || (opcode as u32 == sys::QJSJitOp_QJS_OP_special_object as u32 && a == 1))
+        });
     Ok(DecodedFunction {
         insns,
         block_starts,
+        catch_targets,
+        gosub_returns,
+        unwinds,
+        var_ref_count: info.var_ref_count,
+        binds_frame,
         arg_count: info.arg_count,
         var_count: info.var_count,
         stack_size: info.stack_size,
@@ -727,13 +1135,6 @@ mod tests {
         assert_eq!(
             decode_bytecode(&info, 1024).unwrap_err(),
             RejectReason::NotNormalFunction
-        );
-
-        let mut info = make_info(&code);
-        info.var_ref_count = 1;
-        assert_eq!(
-            decode_bytecode(&info, 1024).unwrap_err(),
-            RejectReason::HasCapturedLocals
         );
 
         let mut info = make_info(&[]);
@@ -797,11 +1198,22 @@ mod tests {
             RejectReason::StackOverflow
         );
 
-        // Unsupported opcode (OP_catch)
-        let unsupported = [sys::QJSJitOp_QJS_OP_catch as u8, 0, 0, 0, 0];
+        // Unsupported opcode (OP_with_get_var: `with` scopes stay in the interpreter)
+        let unsupported = [
+            sys::QJSJitOp_QJS_OP_with_get_var as u8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
         assert_eq!(
             decode_bytecode(&make_info(&unsupported), 1024).unwrap_err(),
-            RejectReason::UnsupportedOpcode(sys::QJSJitOp_QJS_OP_catch as u8)
+            RejectReason::UnsupportedOpcode(sys::QJSJitOp_QJS_OP_with_get_var as u8)
         );
     }
 

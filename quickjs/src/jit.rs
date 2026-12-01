@@ -6,13 +6,13 @@
 //! purely interpreted with zero JIT hook overhead.
 //!
 //! Compiled native code stays allocated on the owning runtime until that
-//! runtime is dropped; keep `hot_threshold > 1` (the default is `16`) if a
+//! runtime is dropped; keep `hot_threshold > 1` (the default is `1000`) if a
 //! workload dynamically creates and discards many short-lived functions.
 
 use crate::{QJSContext, qjs};
 use rong_core::{HostError, JSContext, JSResult};
 
-pub use rong_quickjs_jit::{JitConfig, JitStats, is_supported};
+pub use rong_quickjs_jit::{JitConfig, JitStats, compiled_opcode_counts, is_supported};
 
 fn raw_runtime(ctx: &JSContext<QJSContext>) -> *mut qjs::JSRuntime {
     unsafe { qjs::JS_GetRuntime(ctx.as_ref().ctx) }

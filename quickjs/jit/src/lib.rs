@@ -14,7 +14,11 @@ use std::ffi::c_void;
 pub struct JitConfig {
     /// Number of calls before a bytecode function is compiled to native code.
     ///
-    /// A threshold of `1` compiles on the first call; the default is `16`.
+    /// A threshold of `1` compiles on the first call; the default is `1000`. Compiling costs
+    /// on the order of 100k CPU instructions per bytecode instruction, while compiled code saves
+    /// a few instructions per bytecode instruction run, so a function pays for its compile
+    /// only after thousands of calls, or fewer if it loops. Lower thresholds make code that runs
+    /// only a few dozen times, such as a UI's first render, slower.
     pub hot_threshold: u32,
     /// Maximum bytecode length (in bytes) eligible for JIT compilation.
     ///
@@ -25,7 +29,7 @@ pub struct JitConfig {
 impl Default for JitConfig {
     fn default() -> Self {
         Self {
-            hot_threshold: 16,
+            hot_threshold: 1000,
             max_bytecode_bytes: 16 * 1024,
         }
     }
@@ -46,6 +50,19 @@ pub struct JitStats {
     pub interpreter_fallbacks: u64,
 }
 
+/// How many times each QuickJS opcode has been compiled to native code in this process, indexed
+/// by opcode number. Counted when a function compiles, never on a call: a coverage test reads it
+/// to check that every opcode the JIT claims is really compiled by some test.
+pub fn compiled_opcode_counts() -> Vec<u32> {
+    COMPILED_OPCODES
+        .iter()
+        .map(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+        .collect()
+}
+
+static COMPILED_OPCODES: [std::sync::atomic::AtomicU32; 256] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 256];
+
 /// Returns `true` if the Cranelift JIT backend is supported on this target.
 pub const fn is_supported() -> bool {
     cfg!(all(
@@ -61,7 +78,7 @@ pub const fn is_supported() -> bool {
 mod engine {
     use super::*;
     use crate::compiler::{CompiledFn, CraneliftBackend};
-    use crate::decoder::decode_bytecode;
+    use crate::decoder::{Op, decode_bytecode};
 
     /// Sentinel stored in `JSFunctionBytecode::jit_data` for functions that
     /// cannot be compiled so we do not retry compilation on subsequent calls.
@@ -89,17 +106,7 @@ mod engine {
                 ));
             }
             let stack_limit_ptr = unsafe { sys::QJS_JitStackLimitPtr(rt) } as usize;
-            let direct_calls_ptr = unsafe { sys::QJS_JitDirectCallsPtr(rt) } as usize;
-            let jit_enabled_ptr = unsafe { sys::QJS_JitEnabledPtr(rt) } as usize;
-            let stack_frame_size = unsafe { sys::QJS_JitStackFrameSize() };
-            let current_stack_frame_ptr = unsafe { sys::QJS_JitCurrentStackFramePtr(rt) } as usize;
-            let backend = CraneliftBackend::new(
-                stack_limit_ptr,
-                direct_calls_ptr,
-                jit_enabled_ptr,
-                stack_frame_size,
-                current_stack_frame_ptr,
-            )?;
+            let backend = CraneliftBackend::new(stack_limit_ptr)?;
             Ok(Self {
                 config,
                 backend,
@@ -118,6 +125,7 @@ mod engine {
         bc: *mut c_void,
         func_obj: *const sys::JSValue,
         this_obj: *const sys::JSValue,
+        new_target: *const sys::JSValue,
         argc: std::ffi::c_int,
         argv: *const sys::JSValue,
         _flags: std::ffi::c_int,
@@ -167,8 +175,26 @@ mod engine {
                     }
                 };
 
-                match engine.backend.compile(&decoded, &info) {
+                let read_sites = decoded
+                    .insns
+                    .iter()
+                    .filter(|insn| {
+                        matches!(insn.op, Op::GetField(_) | Op::GetField2(_) | Op::GetLength)
+                    })
+                    .count() as u32;
+                let caches = if read_sites > 0 {
+                    unsafe { sys::QJS_JitAllocCaches(caller_ctx, bc, read_sites) }
+                } else {
+                    std::ptr::null_mut()
+                };
+                match engine.backend.compile(&decoded, &info, caches) {
                     Ok(func) => {
+                        let code =
+                            unsafe { std::slice::from_raw_parts(info.buf, info.len as usize) };
+                        for insn in &decoded.insns {
+                            COMPILED_OPCODES[code[insn.pc] as usize]
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let entry = Box::into_raw(Box::new(CompiledEntry {
                             func,
                             realm: info.realm,
@@ -206,6 +232,7 @@ mod engine {
                 bc,
                 func_obj,
                 this_obj,
+                new_target,
                 argc,
                 argv,
                 ret_out,
