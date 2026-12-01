@@ -803,3 +803,59 @@ fn differential_for_in_for_of_and_iterator_close() {
         assert!(stats.compiled_functions >= 8, "{stats:?}");
     }
 }
+
+#[test]
+fn differential_captured_locals_and_closures() {
+    let script = r#"
+        function counter(start) {
+            var n = start;
+            return { inc() { return ++n; }, get() { return n; }, set(v) { n = v; } };
+        }
+        function capturedArg(a) { var f = () => a * 2; a += 1; return f(); }
+        function perIteration(n) {
+            var fs = [];
+            for (let i = 0; i < n; i++) fs.push(() => i);
+            return fs.map(f => f());
+        }
+        function sharedAfterReturn(v) {
+            let x = v;
+            const read = () => x;
+            x = x + 10;
+            return read;
+        }
+        function mapped(a, b) { arguments[0] = "m"; b = "b2"; return [a, arguments[1], arguments.length]; }
+        function mappedShort(a, b) { arguments[1] = "late"; return [a, b, arguments.length]; }
+        function throwsWithClosure(v) {
+            let kept = v;
+            const f = () => kept;
+            if (v % 2) throw f;
+            return f();
+        }
+        function tdz(v) {
+            const g = () => later;
+            try { g(); } catch (e) { return e.name + ":" + v; }
+            let later = v;
+            return later;
+        }
+        function recurse(n) { let k = n; const f = () => k; return n === 0 ? [f()] : recurse(n - 1).concat(f()); }
+        function deriv(v) {
+            class A { constructor() { this.v = v; } }
+            class B extends A { constructor() { super(); this.w = this.v + 1; } }
+            return new B().w;
+        }
+        var out = [];
+        for (var i = 0; i < 5; i++) {
+            var c = counter(i); c.inc(); c.set(c.get() * 3); c.inc();
+            out.push(c.get(), capturedArg(i), perIteration(i), sharedAfterReturn(i)());
+            out.push(mapped(i, i + 1), mappedShort(i), tdz(i), recurse(i), deriv(i));
+            try { out.push(throwsWithClosure(i)); } catch (f) { out.push("thrown " + f()); }
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("captured_locals", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 10, "{stats:?}");
+    }
+}

@@ -82,6 +82,8 @@ struct Helpers {
     generic_op: FuncId,
     unwind: FuncId,
     invalid_ret: FuncId,
+    bind_frame: FuncId,
+    close_frame: FuncId,
     get_var: FuncId,
     get_var_undef: FuncId,
     put_var: FuncId,
@@ -199,6 +201,8 @@ impl CraneliftBackend {
         builder.symbol("QJS_JitOp", sys::QJS_JitOp as *const u8);
         builder.symbol("QJS_JitUnwind", sys::QJS_JitUnwind as *const u8);
         builder.symbol("QJS_JitInvalidRet", sys::QJS_JitInvalidRet as *const u8);
+        builder.symbol("QJS_JitBindFrame", sys::QJS_JitBindFrame as *const u8);
+        builder.symbol("QJS_JitCloseFrame", sys::QJS_JitCloseFrame as *const u8);
         builder.symbol("QJS_JitGetVar", sys::QJS_JitGetVar as *const u8);
         builder.symbol("QJS_JitGetVarUndef", sys::QJS_JitGetVarUndef as *const u8);
         builder.symbol("QJS_JitPutVar", sys::QJS_JitPutVar as *const u8);
@@ -369,6 +373,13 @@ impl CraneliftBackend {
                 &[ptr_ty],
                 Some(types::I32),
             )?,
+            bind_frame: decl(
+                &mut module,
+                "QJS_JitBindFrame",
+                &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, types::I32, types::I32],
+                None,
+            )?,
+            close_frame: decl(&mut module, "QJS_JitCloseFrame", &[ptr_ty], None)?,
             generic_op: decl(
                 &mut module,
                 "QJS_JitOp",
@@ -570,6 +581,12 @@ impl CraneliftBackend {
         let f_invalid_ret = self
             .module
             .declare_func_in_func(self.helpers.invalid_ret, &mut ctx.func);
+        let f_bind_frame = self
+            .module
+            .declare_func_in_func(self.helpers.bind_frame, &mut ctx.func);
+        let f_close_frame = self
+            .module
+            .declare_func_in_func(self.helpers.close_frame, &mut ctx.func);
         let f_get_var = self
             .module
             .declare_func_in_func(self.helpers.get_var, &mut ctx.func);
@@ -746,6 +763,30 @@ impl CraneliftBackend {
             }
             // Initialize loop backedge interrupt-poll counter to 0.
             sstore(&mut b, zero64, frame_slot, poll_off);
+
+            if decoded.binds_frame {
+                let var_refs_slot = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (decoded.var_ref_count as u32).max(1) * 8,
+                    3,
+                ));
+                let args_ptr = b.ins().stack_addr(ptr_ty, frame_slot, args_off);
+                let vars_ptr = b.ins().stack_addr(ptr_ty, frame_slot, vars_off);
+                let refs_ptr = b.ins().stack_addr(ptr_ty, var_refs_slot, 0);
+                let ref_count = b.ins().iconst(types::I32, decoded.var_ref_count as i64);
+                let arg_count_val = b.ins().iconst(types::I32, arg_count as i64);
+                b.ins().call(
+                    f_bind_frame,
+                    &[
+                        p_ctx,
+                        args_ptr,
+                        vars_ptr,
+                        refs_ptr,
+                        ref_count,
+                        arg_count_val,
+                    ],
+                );
+            }
 
             // Shared return and exception epilogue blocks: all exits jump here
             // instead of duplicating slot-cleanup CFG per `return` / `tail_call`.
@@ -1878,6 +1919,9 @@ impl CraneliftBackend {
 
             // Build shared return epilogue block.
             b.switch_to_block(ret_block);
+            if decoded.var_ref_count != 0 {
+                b.ins().call(f_close_frame, &[p_ctx]);
+            }
             emit_cleanup_slots(
                 &mut b,
                 f_free,
@@ -1909,6 +1953,9 @@ impl CraneliftBackend {
                     b.ins().brif(hit, pc_blocks[&handler], &[], next, &[]);
                     b.switch_to_block(next);
                 }
+            }
+            if decoded.var_ref_count != 0 {
+                b.ins().call(f_close_frame, &[p_ctx]);
             }
             emit_cleanup_slots(
                 &mut b,

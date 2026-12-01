@@ -15,7 +15,6 @@ pub const MAX_FRAME_SLOTS: u32 = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     NotNormalFunction,
-    HasCapturedLocals,
     BytecodeTooLarge,
     FrameTooLarge,
     EmptyBytecode,
@@ -206,11 +205,16 @@ fn decode_generic(
         return Ok(Some((generic(argc as u32, 0, argc + 2, 1), 3)));
     }
     if is(QJSJitOp_QJS_OP_special_object) {
-        // Mapped arguments alias the frame's argument slots, which compiled code keeps elsewhere.
-        if read_u8(buf, pc + 1)? == 1 {
-            return Err(RejectReason::UnsupportedOpcode(raw));
-        }
         return u8_op(0, 1);
+    }
+    if is(QJSJitOp_QJS_OP_put_loc_check_init)
+        || is(QJSJitOp_QJS_OP_put_var_ref_check)
+        || is(QJSJitOp_QJS_OP_put_var_ref_check_init)
+    {
+        return u16_op(1, 0);
+    }
+    if is(QJSJitOp_QJS_OP_close_loc) {
+        return u16_op(0, 0);
     }
     if is(QJSJitOp_QJS_OP_rest) {
         return u16_op(0, 1);
@@ -392,6 +396,10 @@ pub struct DecodedFunction {
     pub gosub_returns: BTreeSet<usize>,
     /// Whether catch offsets can be on the stack, so an exception unwinds through them.
     pub unwinds: bool,
+    /// Locals captured by closures: the frame must describe the compiled slots.
+    pub var_ref_count: u16,
+    /// Whether the running frame must point at the compiled slots (`QJS_JitBindFrame`).
+    pub binds_frame: bool,
     pub arg_count: u16,
     pub var_count: u16,
     pub stack_size: u16,
@@ -548,9 +556,6 @@ pub fn decode_bytecode(
     if info.func_kind != 0 {
         return Err(RejectReason::NotNormalFunction);
     }
-    if info.var_ref_count != 0 {
-        return Err(RejectReason::HasCapturedLocals);
-    }
     let len = info.len as usize;
     if len == 0 || info.buf.is_null() {
         return Err(RejectReason::EmptyBytecode);
@@ -672,8 +677,6 @@ pub fn decode_bytecode(
             x if x == sys::QJSJitOp_QJS_OP_put_loc_check as u32 => {
                 (Op::PutLocCheck(read_u16(buf, pc + 1)?), 3)
             }
-            // Safe no-op because `decode_bytecode` requires `var_ref_count == 0`.
-            x if x == sys::QJSJitOp_QJS_OP_close_loc as u32 => (Op::Nop, 3),
 
             // Arguments
             x if x == sys::QJSJitOp_QJS_OP_get_arg as u32 => {
@@ -1071,12 +1074,20 @@ pub fn decode_bytecode(
     let unwinds = insns
         .iter()
         .any(|insn| matches!(insn.op, Op::Catch(_)) || is_for_of_start(insn.op));
+    let binds_frame = info.var_ref_count != 0
+        || insns.iter().any(|insn| {
+            matches!(insn.op, Op::Generic { opcode, a, .. }
+                if opcode as u32 == sys::QJSJitOp_QJS_OP_put_loc_check_init as u32
+                    || (opcode as u32 == sys::QJSJitOp_QJS_OP_special_object as u32 && a == 1))
+        });
     Ok(DecodedFunction {
         insns,
         block_starts,
         catch_targets,
         gosub_returns,
         unwinds,
+        var_ref_count: info.var_ref_count,
+        binds_frame,
         arg_count: info.arg_count,
         var_count: info.var_count,
         stack_size: info.stack_size,
@@ -1112,13 +1123,6 @@ mod tests {
         assert_eq!(
             decode_bytecode(&info, 1024).unwrap_err(),
             RejectReason::NotNormalFunction
-        );
-
-        let mut info = make_info(&code);
-        info.var_ref_count = 1;
-        assert_eq!(
-            decode_bytecode(&info, 1024).unwrap_err(),
-            RejectReason::HasCapturedLocals
         );
 
         let mut info = make_info(&[]);

@@ -881,8 +881,12 @@ int QJS_JitOp(
         case OP_SPECIAL_OBJECT_NULL_PROTO:
             *sp++ = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
             break;
+        case OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS:
+            /* Aliases the argument slots QJS_JitBindFrame gave the frame. */
+            *sp++ = js_build_mapped_arguments(ctx, argc, vc((JSValue *)argv), sf,
+                                              min_int(argc, fb->arg_count));
+            break;
         default:
-            /* Mapped arguments alias the frame's own argument slots: the decoder refuses them. */
             JS_ThrowInternalError(ctx, "unsupported JIT special object %d", (int)a);
             goto exception;
         }
@@ -928,6 +932,31 @@ int QJS_JitOp(
             JS_FreeValue(ctx, sp[-1]);
         }
         sp--;
+        break;
+    case OP_put_loc_check_init:
+        if (unlikely(!JS_IsUninitialized(sf->var_buf[a]))) {
+            JS_ThrowReferenceError(ctx, "'this' can be initialized only once");
+            goto exception;
+        }
+        set_value(ctx, &sf->var_buf[a], sp[-1]);
+        sp[-1] = JS_UNDEFINED;
+        sp--;
+        break;
+    case OP_put_var_ref_check:
+    case OP_put_var_ref_check_init: {
+        JSVarRef *var_ref = fp->u.func.var_refs[a];
+        bool uninit = JS_IsUninitialized(*var_ref->pvalue);
+        if (unlikely(opcode == OP_put_var_ref_check ? uninit : !uninit)) {
+            JS_ThrowReferenceErrorUninitialized2(ctx, fb, (int)a, true);
+            goto exception;
+        }
+        set_value(ctx, var_ref->pvalue, sp[-1]);
+        sp[-1] = JS_UNDEFINED;
+        sp--;
+        break;
+    }
+    case OP_close_loc:
+        close_lexical_var(ctx, fb, sf, (int)a);
         break;
     case OP_fclosure:
     case OP_fclosure8:
@@ -985,6 +1014,30 @@ int QJS_JitUnwind(JSContext *ctx, JSValue *stack_base, JSValue *stack_end)
         }
     }
     return 0;
+}
+
+/*
+ * Points the running frame at compiled code's argument, local and var-ref slots, as
+ * JS_CallInternal does for its own, so closures, mapped arguments and the frame-reading
+ * opcodes see the locals in place. The var-ref slots start empty.
+ */
+void QJS_JitBindFrame(JSContext *ctx, JSValue *arg_buf, JSValue *var_buf, void **var_refs,
+                      uint32_t var_ref_count, uint32_t arg_count)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    sf->arg_buf = arg_buf;
+    sf->var_buf = var_buf;
+    sf->var_refs = (JSVarRef **)var_refs;
+    sf->var_ref_count = (uint16_t)var_ref_count;
+    sf->arg_count = (uint16_t)arg_count;
+    for (uint32_t i = 0; i < var_ref_count; i++)
+        var_refs[i] = NULL;
+}
+
+/* Detaches the closures still pointing into the frame, before its slots are freed. */
+void QJS_JitCloseFrame(JSContext *ctx)
+{
+    close_var_refs(ctx->rt, ctx->rt->current_stack_frame);
 }
 
 int QJS_JitInvalidRet(JSContext *ctx)
