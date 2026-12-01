@@ -54,6 +54,7 @@ const TAG_UNDEFINED: i64 = sys::JS_TAG_UNDEFINED as i64;
 const TAG_UNINITIALIZED: i64 = sys::JS_TAG_UNINITIALIZED as i64;
 const TAG_EXCEPTION: i64 = sys::JS_TAG_EXCEPTION as i64;
 const TAG_FLOAT64: i64 = sys::JS_TAG_FLOAT64 as i64;
+const TAG_CATCH_OFFSET: i64 = sys::JS_TAG_CATCH_OFFSET as i64;
 
 struct Helpers {
     poll_interrupts: FuncId,
@@ -79,6 +80,8 @@ struct Helpers {
     throw_value: FuncId,
     to_propkey2: FuncId,
     generic_op: FuncId,
+    unwind: FuncId,
+    invalid_ret: FuncId,
     get_var: FuncId,
     get_var_undef: FuncId,
     put_var: FuncId,
@@ -194,6 +197,8 @@ impl CraneliftBackend {
         builder.symbol("QJS_JitThrow", sys::QJS_JitThrow as *const u8);
         builder.symbol("QJS_JitToPropKey2", sys::QJS_JitToPropKey2 as *const u8);
         builder.symbol("QJS_JitOp", sys::QJS_JitOp as *const u8);
+        builder.symbol("QJS_JitUnwind", sys::QJS_JitUnwind as *const u8);
+        builder.symbol("QJS_JitInvalidRet", sys::QJS_JitInvalidRet as *const u8);
         builder.symbol("QJS_JitGetVar", sys::QJS_JitGetVar as *const u8);
         builder.symbol("QJS_JitGetVarUndef", sys::QJS_JitGetVarUndef as *const u8);
         builder.symbol("QJS_JitPutVar", sys::QJS_JitPutVar as *const u8);
@@ -350,6 +355,18 @@ impl CraneliftBackend {
                 &mut module,
                 "QJS_JitToPropKey2",
                 &[ptr_ty, ptr_ty, ptr_ty, ptr_ty],
+                Some(types::I32),
+            )?,
+            unwind: decl(
+                &mut module,
+                "QJS_JitUnwind",
+                &[ptr_ty, ptr_ty, ptr_ty],
+                Some(types::I32),
+            )?,
+            invalid_ret: decl(
+                &mut module,
+                "QJS_JitInvalidRet",
+                &[ptr_ty],
                 Some(types::I32),
             )?,
             generic_op: decl(
@@ -547,6 +564,12 @@ impl CraneliftBackend {
         let f_generic_op = self
             .module
             .declare_func_in_func(self.helpers.generic_op, &mut ctx.func);
+        let f_unwind = self
+            .module
+            .declare_func_in_func(self.helpers.unwind, &mut ctx.func);
+        let f_invalid_ret = self
+            .module
+            .declare_func_in_func(self.helpers.invalid_ret, &mut ctx.func);
         let f_get_var = self
             .module
             .declare_func_in_func(self.helpers.get_var, &mut ctx.func);
@@ -1155,6 +1178,63 @@ impl CraneliftBackend {
                             terminated = true;
                         } else {
                             emit_check_exc(&mut b, err, exc_block);
+                        }
+                    }
+                    Op::Catch(target) => {
+                        // A catch offset: the unwinder lands an exception on it.
+                        let pos = b.ins().iconst(types::I64, target as i64);
+                        let tag = b.ins().iconst(types::I64, TAG_CATCH_OFFSET);
+                        sstore(&mut b, pos, frame_slot, slot_off(sp));
+                        sstore(&mut b, tag, frame_slot, slot_off(sp) + 8);
+                    }
+                    Op::Gosub(target) => {
+                        let pos = b.ins().iconst(types::I64, insn.next_pc as i64);
+                        let tag = b.ins().iconst(types::I64, TAG_INT);
+                        sstore(&mut b, pos, frame_slot, slot_off(sp));
+                        sstore(&mut b, tag, frame_slot, slot_off(sp) + 8);
+                        b.ins().jump(pc_blocks[&target], &[]);
+                        terminated = true;
+                    }
+                    Op::Ret => {
+                        // Back to whichever gosub entered this finally block.
+                        let top = slot_off(sp - 1);
+                        let pos = sload(&mut b, frame_slot, top);
+                        let tag = sload(&mut b, frame_slot, top + 8);
+                        store_slot_const(&mut b, frame_slot, top, 0, TAG_UNDEFINED);
+                        let is_int = b.ins().icmp_imm_s(IntCC::Equal, tag, TAG_INT);
+                        let dispatch = b.create_block();
+                        let invalid = b.create_block();
+                        b.ins().brif(is_int, dispatch, &[], invalid, &[]);
+                        b.switch_to_block(dispatch);
+                        for &resume in &decoded.gosub_returns {
+                            let next = b.create_block();
+                            let hit = b.ins().icmp_imm_s(IntCC::Equal, pos, resume as i64);
+                            b.ins().brif(hit, pc_blocks[&resume], &[], next, &[]);
+                            b.switch_to_block(next);
+                        }
+                        b.ins().jump(invalid, &[]);
+                        b.switch_to_block(invalid);
+                        b.ins().call(f_invalid_ret, &[p_ctx]);
+                        b.ins().jump(exc_block, &[]);
+                        terminated = true;
+                    }
+                    Op::NipCatch(catch_slot) => {
+                        // catch_offset ... value -> value, the catch offset dropped.
+                        let value = slot_off(sp - 1);
+                        let catch_off = slot_off(catch_slot as u32);
+                        for depth in catch_slot as u32 + 1..sp - 1 {
+                            emit_free_and_undef(
+                                &mut b,
+                                f_free,
+                                ptr_ty,
+                                p_ctx,
+                                frame_slot,
+                                slot_off(depth),
+                            );
+                        }
+                        copy_slot(&mut b, frame_slot, value, catch_off);
+                        if sp - 1 != catch_slot as u32 {
+                            store_slot_const(&mut b, frame_slot, value, 0, TAG_UNDEFINED);
                         }
                     }
                     Op::ToPropKey2 => {
@@ -1812,6 +1892,24 @@ impl CraneliftBackend {
 
             // Build shared exception epilogue block.
             b.switch_to_block(exc_block);
+            if decoded.unwinds {
+                // A try or a loop's iterator on the stack: unwind as the interpreter does, and
+                // resume at the handler it reaches.
+                let base = b.ins().stack_addr(ptr_ty, frame_slot, stack_off);
+                let end = b.ins().stack_addr(
+                    ptr_ty,
+                    frame_slot,
+                    stack_off + (stack_size * JSVAL_SIZE) as i32,
+                );
+                let c = b.ins().call(f_unwind, &[p_ctx, base, end]);
+                let pos = b.inst_results(c)[0];
+                for &handler in &decoded.catch_targets {
+                    let next = b.create_block();
+                    let hit = b.ins().icmp_imm_s(IntCC::Equal, pos, handler as i64);
+                    b.ins().brif(hit, pc_blocks[&handler], &[], next, &[]);
+                    b.switch_to_block(next);
+                }
+            }
             emit_cleanup_slots(
                 &mut b,
                 f_free,

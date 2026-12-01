@@ -205,6 +205,8 @@ int QJS_JitPushEmptyString(JSContext *ctx, JSValue *out);
 int QJS_JitNewObject(JSContext *ctx, JSValue *out);
 int QJS_JitArrayFrom(JSContext *ctx, int argc, const JSValue *argv, JSValue *out);
 int QJS_JitThrow(JSContext *ctx, const JSValue *val);
+int QJS_JitUnwind(JSContext *ctx, JSValue *stack_base, JSValue *stack_end);
+int QJS_JitInvalidRet(JSContext *ctx);
 int QJS_JitOp(JSContext *ctx, int opcode, uint32_t a, uint32_t b, JSValue *sp, JSValue *slots_end, const JSValue *func_obj, const JSValue *this_obj, int argc, const JSValue *argv);
 int QJS_JitToPropKey2(JSContext *ctx, const JSValue *obj, const JSValue *key, JSValue *out);
 int QJS_JitDefineField(JSContext *ctx, const JSValue *obj, uint32_t atom, const JSValue *val);

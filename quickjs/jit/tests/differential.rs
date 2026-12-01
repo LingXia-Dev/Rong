@@ -715,3 +715,91 @@ fn differential_stack_shuffles_from_compound_and_member_assignment() {
         assert!(stats.compiled_functions >= 7, "{stats:?}");
     }
 }
+
+#[test]
+fn differential_try_catch_finally_compile_and_unwind() {
+    let script = r#"
+        var log = [];
+        function plain(v) { try { if (v) throw "t" + v; return "ok"; } catch (e) { return "caught " + e; } }
+        function nested(v) {
+            try {
+                try { if (v > 1) throw new RangeError("inner " + v); return "none"; }
+                catch (e) { if (v > 2) throw e; return "inner caught " + e.message; }
+            } catch (e) { return "outer caught " + e.name; }
+        }
+        function bindingless(v) { try { null.x; } catch { return "no binding " + v; } }
+        function fin(v) {
+            try { if (v === 1) throw "x"; log.push("try " + v); }
+            catch (e) { log.push("catch " + v); }
+            finally { log.push("finally " + v); }
+            return v;
+        }
+        function override(v) { try { return "try"; } finally { if (v) return "finally"; } }
+        function loopFinally(n) {
+            var r = [];
+            for (var i = 0; i < n; i++) {
+                try { if (i === 1) continue; if (i === 3) break; r.push(i); }
+                finally { r.push("f" + i); }
+            }
+            return r;
+        }
+        function helperThrows(v) {
+            var o = { get bad() { throw new TypeError("getter " + v); } };
+            try { return o.bad; } catch (e) { return e.message; }
+        }
+        function callNonFunction(v) { try { v(); } catch (e) { return e.name; } }
+        function escapes(v) { try { throw "escape " + v; } finally { log.push("cleanup " + v); } }
+        var out = [];
+        for (var i = 0; i < 5; i++) {
+            out.push(plain(i % 2), nested(i), bindingless(i), fin(i % 3), override(i % 2));
+            out.push(loopFinally(i + 2), helperThrows(i), callNonFunction(i));
+            try { escapes(i); } catch (e) { out.push(e); }
+        }
+        out.push(log);
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("try_catch_finally", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 10, "{stats:?}");
+    }
+}
+
+#[test]
+fn differential_for_in_for_of_and_iterator_close() {
+    let script = r#"
+        var closed = [];
+        function iterable(n, tag) {
+            return {
+                [Symbol.iterator]() {
+                    var i = 0;
+                    return { next: () => ({ value: i, done: i++ >= n }), return: () => { closed.push(tag); return {}; } };
+                },
+            };
+        }
+        function keys(o) { var r = []; for (var k in o) r.push(k); return r; }
+        function values(a) { var r = 0; for (var v of a) r += v; return r; }
+        function early(it) { for (var v of it) { if (v === 2) return "early " + v; } return "full"; }
+        function breaks(it) { var r = []; for (var v of it) { if (v === 1) break; r.push(v); } return r; }
+        function throws(it) { for (var v of it) { if (v === 1) throw "thrown " + v; } return "none"; }
+        function caughtInside(it) { var r = []; for (var v of it) { try { if (v === 1) throw v; r.push(v); } catch (e) { r.push("c" + e); } } return r; }
+        function destructure(pairs) { var r = []; for (var [a, b] of pairs) r.push(a + b); var [x, , ...rest] = [1, 2, 3, 4]; r.push(x, rest); return r; }
+        function spreadIt(it) { return [...it]; }
+        var out = [];
+        for (var i = 0; i < 4; i++) {
+            out.push(keys({ a: 1, b: 2, [i]: 3 }), values([1, 2, i]), values(new Set([i, i + 1])), values("ab"));
+            out.push(early(iterable(4, "e" + i)), breaks(iterable(3, "b" + i)), caughtInside(iterable(3, "c" + i)));
+            try { throws(iterable(3, "t" + i)); } catch (e) { out.push(e); }
+            out.push(destructure([[1, 2], [i, i]]), spreadIt(iterable(2, "s" + i)));
+        }
+        out.push(closed);
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("for_in_for_of", script);
+    if jit::is_supported() {
+        let (_, stats) = eval_with_jit(script, true);
+        let stats = stats.expect("stats must exist when JIT is enabled");
+        assert!(stats.compiled_functions >= 8, "{stats:?}");
+    }
+}

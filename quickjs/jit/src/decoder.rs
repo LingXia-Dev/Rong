@@ -69,6 +69,10 @@ impl Shuffle {
     }
 }
 
+fn is_for_of_start(op: Op) -> bool {
+    matches!(op, Op::Generic { opcode, .. } if opcode as u32 == sys::QJSJitOp_QJS_OP_for_of_start as u32)
+}
+
 /// Opcodes that run through `QJS_JitOp`: the operands each reads and its stack effect, as
 /// `quickjs-opcode.h` declares them. `None` when `op` is not one of them.
 fn decode_generic(
@@ -214,6 +218,18 @@ fn decode_generic(
     if is(QJSJitOp_QJS_OP_fclosure) {
         return atom(0, 1);
     }
+    if is(QJSJitOp_QJS_OP_for_in_start) {
+        return none(1, 1);
+    }
+    if is(QJSJitOp_QJS_OP_for_in_next) || is(QJSJitOp_QJS_OP_for_of_start) {
+        return none(1, 3);
+    }
+    if is(QJSJitOp_QJS_OP_for_of_next) {
+        return u8_op(3, 5);
+    }
+    if is(QJSJitOp_QJS_OP_iterator_close) {
+        return none(3, 0);
+    }
     if is(QJSJitOp_QJS_OP_fclosure8) {
         return u8_op(0, 1);
     }
@@ -240,6 +256,15 @@ pub enum Op {
     Swap,
     /// A fixed rearrangement of the top stack slots; see [`Shuffle`].
     Shuffle(Shuffle),
+    /// `try`: pushes a catch offset naming the handler at this bytecode position.
+    Catch(usize),
+    /// `finally`: pushes the return position and enters the finally block at the target.
+    Gosub(usize),
+    /// Leaves a finally block for the position its gosub pushed.
+    Ret,
+    /// Drops everything above the nearest catch offset, which the top value then replaces;
+    /// the operand is that catch offset's slot, fixed by the stack analysis.
+    NipCatch(u16),
     /// An opcode compiled through `QJS_JitOp`, which runs the interpreter's own case on the
     /// frame's stack slots. `pop`/`push` are its stack effect; `ends` marks one that always throws.
     Generic {
@@ -361,6 +386,12 @@ pub struct DecodedInsn {
 pub struct DecodedFunction {
     pub insns: Vec<DecodedInsn>,
     pub block_starts: BTreeSet<usize>,
+    /// Handler positions of the function's `catch` instructions, where an exception may land.
+    pub catch_targets: BTreeSet<usize>,
+    /// Positions after each gosub, where a `ret` may continue.
+    pub gosub_returns: BTreeSet<usize>,
+    /// Whether catch offsets can be on the stack, so an exception unwinds through them.
+    pub unwinds: bool,
     pub arg_count: u16,
     pub var_count: u16,
     pub stack_size: u16,
@@ -446,6 +477,9 @@ impl Op {
             Op::Dup1 => (2, 3),
             Op::Nip => (2, 1),
             Op::Swap | Op::ToPropKey2 => (2, 2),
+            Op::Catch(_) | Op::Gosub(_) => (0, 1),
+            Op::Ret => (1, 0),
+            Op::NipCatch(_) => (1, 1),
             Op::Generic { pop, push, .. } => (pop as u32, push as u32),
             Op::Shuffle(s) => {
                 let (window, out) = s.spec();
@@ -783,6 +817,16 @@ pub fn decode_bytecode(
             x if x == sys::QJSJitOp_QJS_OP_strict_neq as u32 => (Op::StrictNeq, 1),
 
             // Control flow
+            x if x == sys::QJSJitOp_QJS_OP_catch as u32 => (
+                Op::Catch(branch_target(pc, read_i32(buf, pc + 1)? as isize, len)?),
+                5,
+            ),
+            x if x == sys::QJSJitOp_QJS_OP_gosub as u32 => (
+                Op::Gosub(branch_target(pc, read_i32(buf, pc + 1)? as isize, len)?),
+                5,
+            ),
+            x if x == sys::QJSJitOp_QJS_OP_ret as u32 => (Op::Ret, 1),
+            x if x == sys::QJSJitOp_QJS_OP_nip_catch as u32 => (Op::NipCatch(0), 1),
             x if x == sys::QJSJitOp_QJS_OP_goto as u32 => {
                 let target = branch_target(pc, read_i32(buf, pc + 1)? as isize, len)?;
                 (Op::Goto(target), 5)
@@ -872,7 +916,7 @@ pub fn decode_bytecode(
                     block_starts.insert(next_pc);
                 }
             }
-            Op::IfFalse(t) | Op::IfTrue(t) => {
+            Op::IfFalse(t) | Op::IfTrue(t) | Op::Catch(t) | Op::Gosub(t) => {
                 block_starts.insert(t);
                 if next_pc < len {
                     block_starts.insert(next_pc);
@@ -881,6 +925,7 @@ pub fn decode_bytecode(
             Op::Return
             | Op::ReturnUndef
             | Op::Throw
+            | Op::Ret
             | Op::Generic { ends: true, .. }
             | Op::TailCall(_)
             | Op::TailCallMethod(_)
@@ -901,57 +946,110 @@ pub fn decode_bytecode(
     }
 
     // Verify all branch targets land on valid instruction boundaries and compute
-    // deterministic stack depths via BFS from PC 0.
-    let mut depths: Vec<Option<u16>> = vec![None; insns.len()];
+    // deterministic stack depths via BFS from PC 0. Alongside each depth, the slots that hold
+    // catch offsets: an exception lands on the top one, and nip_catch drops down to it.
+    let mut depths: Vec<Option<(u16, Vec<u16>)>> = vec![None; insns.len()];
+    let mut catch_targets = BTreeSet::new();
+    let mut gosub_returns = BTreeSet::new();
     let mut queue = VecDeque::new();
-    depths[0] = Some(0);
+    depths[0] = Some((0, Vec::new()));
     queue.push_back(0usize);
 
     while let Some(idx) = queue.pop_front() {
-        let depth = depths[idx].unwrap() as u32;
+        let (depth, catches) = depths[idx].clone().unwrap();
+        let depth = depth as u32;
         let insn = insns[idx];
-        let (pop, push) = insn.op.stack_effect();
-        if depth < pop {
-            return Err(RejectReason::StackMismatch);
-        }
-        let after_u32 = depth - pop + push;
+        let (after_u32, after_catches) = match insn.op {
+            Op::NipCatch(_) => {
+                let top = *catches.last().ok_or(RejectReason::StackMismatch)?;
+                if depth < 1 || depth <= top as u32 {
+                    return Err(RejectReason::StackMismatch);
+                }
+                insns[idx].op = Op::NipCatch(top);
+                let mut rest = catches.clone();
+                rest.pop();
+                (top as u32 + 1, rest)
+            }
+            op => {
+                let (pop, push) = op.stack_effect();
+                if depth < pop {
+                    return Err(RejectReason::StackMismatch);
+                }
+                let after = depth - pop + push;
+                // A catch offset survives unless the instruction shrinks the stack below it:
+                // pop/push counts include values an instruction keeps (for_of_next is 3 -> 5,
+                // keeping its iterator, next method and catch offset), so only the net drop counts.
+                let floor = depth - pop.saturating_sub(push);
+                let mut kept: Vec<u16> = catches
+                    .iter()
+                    .copied()
+                    .filter(|&c| (c as u32) < floor)
+                    .collect();
+                if let Op::Catch(_) = op {
+                    kept.push(depth as u16);
+                }
+                if is_for_of_start(op) {
+                    // iter next catch_offset: the loop's catch offset sits on top.
+                    kept.push((after - 1) as u16);
+                }
+                (after, kept)
+            }
+        };
         if after_u32 > info.stack_size as u32 {
             return Err(RejectReason::StackOverflow);
         }
         let after = after_u32 as u16;
 
-        let mut visit = |target_pc: usize| -> Result<(), RejectReason> {
+        let mut visit = |target_pc: usize, state: (u16, Vec<u16>)| -> Result<(), RejectReason> {
             let &target_idx = pc_to_idx
                 .get(&target_pc)
                 .ok_or(RejectReason::InvalidBranchTarget)?;
-            match depths[target_idx] {
+            match &depths[target_idx] {
                 None => {
-                    depths[target_idx] = Some(after);
+                    depths[target_idx] = Some(state);
                     queue.push_back(target_idx);
                 }
-                Some(prev) if prev != after => return Err(RejectReason::StackMismatch),
+                Some(prev) if *prev != state => return Err(RejectReason::StackMismatch),
                 Some(_) => {}
             }
             Ok(())
         };
+        let next = (after, after_catches.clone());
 
         match insn.op {
-            Op::Goto(t) => visit(t)?,
+            Op::Goto(t) => visit(t, next)?,
             Op::IfFalse(t) | Op::IfTrue(t) => {
-                visit(t)?;
+                visit(t, next.clone())?;
                 if insn.next_pc < len {
-                    visit(insn.next_pc)?;
+                    visit(insn.next_pc, next)?;
+                }
+            }
+            Op::Catch(t) => {
+                // The exception replaces the catch offset: same depth, that catch no longer live.
+                catch_targets.insert(t);
+                visit(t, (after, catches.clone()))?;
+                if insn.next_pc < len {
+                    visit(insn.next_pc, next)?;
+                }
+            }
+            Op::Gosub(t) => {
+                // The finally block runs with the return position pushed; its ret resumes here.
+                visit(t, next)?;
+                if insn.next_pc < len {
+                    gosub_returns.insert(insn.next_pc);
+                    visit(insn.next_pc, (depth as u16, catches.clone()))?;
                 }
             }
             Op::Return
             | Op::ReturnUndef
             | Op::Throw
+            | Op::Ret
             | Op::Generic { ends: true, .. }
             | Op::TailCall(_)
             | Op::TailCallMethod(_) => {}
             _ => {
                 if insn.next_pc < len {
-                    visit(insn.next_pc)?;
+                    visit(insn.next_pc, next)?;
                 }
             }
         }
@@ -959,18 +1057,26 @@ pub fn decode_bytecode(
 
     // Record computed stack depths; keep only reachable instructions or mark them.
     for (i, insn) in insns.iter_mut().enumerate() {
-        if let Some(d) = depths[i] {
-            insn.stack_before = d;
+        if let Some((d, _)) = &depths[i] {
+            insn.stack_before = *d;
         } else {
             // Unreachable dead bytecode: replace with Nop.
             insn.op = Op::Nop;
         }
     }
     block_starts.retain(|pc| pc_to_idx.get(pc).is_some_and(|&i| depths[i].is_some()));
+    catch_targets.retain(|pc| block_starts.contains(pc));
+    gosub_returns.retain(|pc| block_starts.contains(pc));
 
+    let unwinds = insns
+        .iter()
+        .any(|insn| matches!(insn.op, Op::Catch(_)) || is_for_of_start(insn.op));
     Ok(DecodedFunction {
         insns,
         block_starts,
+        catch_targets,
+        gosub_returns,
+        unwinds,
         arg_count: info.arg_count,
         var_count: info.var_count,
         stack_size: info.stack_size,
@@ -1076,11 +1182,22 @@ mod tests {
             RejectReason::StackOverflow
         );
 
-        // Unsupported opcode (OP_catch)
-        let unsupported = [sys::QJSJitOp_QJS_OP_catch as u8, 0, 0, 0, 0];
+        // Unsupported opcode (OP_with_get_var: `with` scopes stay in the interpreter)
+        let unsupported = [
+            sys::QJSJitOp_QJS_OP_with_get_var as u8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
         assert_eq!(
             decode_bytecode(&make_info(&unsupported), 1024).unwrap_err(),
-            RejectReason::UnsupportedOpcode(sys::QJSJitOp_QJS_OP_catch as u8)
+            RejectReason::UnsupportedOpcode(sys::QJSJitOp_QJS_OP_with_get_var as u8)
         );
     }
 

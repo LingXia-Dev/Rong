@@ -896,6 +896,39 @@ int QJS_JitOp(
             goto exception;
         break;
     }
+    case OP_for_in_start:
+        if (js_for_in_start(ctx, sp))
+            goto exception;
+        break;
+    case OP_for_in_next:
+        if (js_for_in_next(ctx, sp))
+            goto exception;
+        sp += 2;
+        break;
+    case OP_for_of_start:
+        if (js_for_of_start(ctx, sp, false))
+            goto exception;
+        sp += 1;
+        /* Catch offset 0: an exception unwinding through the loop closes its iterator. */
+        *sp++ = JS_NewCatchOffset(ctx, 0);
+        break;
+    case OP_for_of_next:
+        if (js_for_of_next(ctx, sp, -3 - (int)a))
+            goto exception;
+        sp += 2;
+        break;
+    case OP_iterator_close:
+        /* iter_obj next catch_offset -> */
+        sp--; /* drop the catch offset */
+        JS_FreeValue(ctx, sp[-1]); /* drop the next method */
+        sp--;
+        if (!JS_IsUndefined(sp[-1])) {
+            if (JS_IteratorClose(ctx, sp[-1], false))
+                goto exception;
+            JS_FreeValue(ctx, sp[-1]);
+        }
+        sp--;
+        break;
     case OP_fclosure:
     case OP_fclosure8:
         *sp++ = js_closure(ctx, js_dup(fb->cpool[a]), fp->u.func.var_refs, sf);
@@ -914,6 +947,50 @@ done:
     for (JSValue *v = sp; v <= top && v < slots_end; v++)
         *v = JS_UNDEFINED;
     return failed;
+}
+
+/*
+ * The interpreter's exception unwinding over the JIT's stack slots, `stack_base` to `stack_end`
+ * (the slots above the stack top hold JS_UNDEFINED). Returns the bytecode position of the
+ * handler a catch offset names, with the exception in that offset's slot; 0 when none catches,
+ * with every slot freed. Iterators of loops being unwound are closed on the way.
+ */
+int QJS_JitUnwind(JSContext *ctx, JSValue *stack_base, JSValue *stack_end)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValue *sp = stack_end;
+
+    QJS_JitOnException(ctx);
+    if (!JS_IsUncatchableError(rt->current_exception)) {
+        while (sp > stack_base) {
+            JSValue val = *--sp;
+            *sp = JS_UNDEFINED;
+            JS_FreeValue(ctx, val);
+            if (JS_VALUE_GET_TAG(val) == JS_TAG_CATCH_OFFSET) {
+                int pos = JS_VALUE_GET_INT(val);
+                if (pos == 0) {
+                    /* enumerator: close it with a throw */
+                    JS_FreeValue(ctx, sp[-1]); /* drop the next method */
+                    sp[-1] = JS_UNDEFINED;
+                    sp--;
+                    JS_IteratorClose(ctx, sp[-1], true);
+                } else {
+                    *sp = rt->current_exception;
+                    rt->current_exception = JS_UNINITIALIZED;
+                    JS_FreeValueRT(rt, ctx->error_back_trace);
+                    ctx->error_back_trace = JS_UNDEFINED;
+                    return pos;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int QJS_JitInvalidRet(JSContext *ctx)
+{
+    JS_ThrowInternalError(ctx, "invalid ret value");
+    return 1;
 }
 
 int QJS_JitThrow(JSContext *ctx, const JSValue *val)
