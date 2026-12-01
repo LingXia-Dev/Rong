@@ -5,7 +5,13 @@ use icu_provider::buf::{AsDeserializingBufferProvider, DeserializingBufferProvid
 use icu_provider::prelude::*;
 use icu_provider_blob::BlobDataProvider;
 use rong_core::{HostError, JSResult, RongJSError};
+use std::any::TypeId;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
+
+/// A marker, and whether its ids with attributes count.
+type LocaleListKey = (TypeId, bool);
 
 /// An app's ICU4X locale data, loaded once from a data blob made by
 /// `icu4x-datagen --format blob`. Cheap to clone: contexts of one app share it.
@@ -18,6 +24,10 @@ struct Inner {
     expander: LocaleExpander,
     fallbacker: LocaleFallbacker,
     fallback_locale: std::cell::OnceCell<String>,
+    /// [`IntlData::locales`] and [`IntlData::locales_any`] by marker. Listing walks every id
+    /// the blob holds for the marker (thousands for the date patterns of a full blob), and
+    /// every constructor and `supportedLocalesOf` asks again.
+    locale_lists: RefCell<HashMap<LocaleListKey, Rc<[String]>>>,
 }
 
 impl IntlData {
@@ -60,6 +70,7 @@ impl IntlData {
             expander,
             fallbacker,
             fallback_locale: std::cell::OnceCell::new(),
+            locale_lists: RefCell::default(),
         })))
     }
 
@@ -108,36 +119,54 @@ impl IntlData {
 
     /// The locales the blob holds for `M` itself, short of the root, in the
     /// blob's (sorted) order.
-    pub(crate) fn locales<M: DataMarker>(&self) -> Vec<String> {
-        self.0
-            .blob
-            .iter_ids_for_marker(M::INFO)
-            .map(|ids| {
-                ids.into_iter()
-                    .filter(|id| id.marker_attributes.is_empty() && !id.locale.is_unknown())
-                    .map(|id| id.locale.to_string())
-                    .collect()
-            })
-            .unwrap_or_default()
+    pub(crate) fn locales<M: DataMarker + 'static>(&self) -> Rc<[String]> {
+        self.locale_list::<M>(false, || {
+            self.0
+                .blob
+                .iter_ids_for_marker(M::INFO)
+                .map(|ids| {
+                    ids.into_iter()
+                        .filter(|id| id.marker_attributes.is_empty() && !id.locale.is_unknown())
+                        .map(|id| id.locale.to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
     }
 
     /// The locales the blob holds any data for `M` under, attributes or not,
     /// short of the root; sorted and without repeats.
-    pub(crate) fn locales_any<M: DataMarker>(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .0
-            .blob
-            .iter_ids_for_marker(M::INFO)
-            .map(|ids| {
-                ids.into_iter()
-                    .filter(|id| !id.locale.is_unknown())
-                    .map(|id| id.locale.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.sort();
-        out.dedup();
-        out
+    pub(crate) fn locales_any<M: DataMarker + 'static>(&self) -> Rc<[String]> {
+        self.locale_list::<M>(true, || {
+            let mut out: Vec<String> = self
+                .0
+                .blob
+                .iter_ids_for_marker(M::INFO)
+                .map(|ids| {
+                    ids.into_iter()
+                        .filter(|id| !id.locale.is_unknown())
+                        .map(|id| id.locale.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.sort();
+            out.dedup();
+            out
+        })
+    }
+
+    fn locale_list<M: 'static>(
+        &self,
+        any: bool,
+        list: impl FnOnce() -> Vec<String>,
+    ) -> Rc<[String]> {
+        let key = (TypeId::of::<M>(), any);
+        if let Some(found) = self.0.locale_lists.borrow().get(&key) {
+            return found.clone();
+        }
+        let found: Rc<[String]> = list().into();
+        self.0.locale_lists.borrow_mut().insert(key, found.clone());
+        found
     }
 
     /// Whether `locale` or a locale it falls back to, short of the root, is

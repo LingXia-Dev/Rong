@@ -99,8 +99,9 @@ impl IntlState {
             .and_then(|tag| locale::best_available_locale(&available, tag))
             .or_else(|| {
                 service_locales(&self.data, service)
-                    .into_iter()
+                    .iter()
                     .find(|tag| available(tag))
+                    .cloned()
             })
             .unwrap_or_else(|| String::from("und"));
         if self
@@ -739,7 +740,7 @@ fn transform_case(state: &IntlState, text: &str, tag: &str, upper: bool) -> Opti
 
 /// The locales with Gregorian date patterns, the base every calendar's
 /// formatting needs.
-fn date_time_locales(data: &IntlData) -> Vec<String> {
+fn date_time_locales(data: &IntlData) -> std::rc::Rc<[String]> {
     data.locales_any::<icu::datetime::provider::semantic_skeletons::DatetimePatternsDateGregorianV1>()
 }
 
@@ -890,7 +891,7 @@ impl locale::LocaleData for NumberingSystems<'_> {
 }
 
 /// The locales the blob holds for a service's data, sorted.
-fn service_locales(data: &IntlData, service: &str) -> Vec<String> {
+fn service_locales(data: &IntlData, service: &str) -> std::rc::Rc<[String]> {
     match service {
         "PluralRules" => data.locales::<icu::plurals::provider::PluralsCardinalV1>(),
         "NumberFormat" => data.locales::<icu::decimal::provider::DecimalSymbolsV1>(),
@@ -899,7 +900,7 @@ fn service_locales(data: &IntlData, service: &str) -> Vec<String> {
         }
         "ListFormat" => data.locales_any::<icu::list::provider::ListAndV1>(),
         "DateTimeFormat" => date_time_locales(data),
-        _ => Vec::new(),
+        _ => std::rc::Rc::from([]),
     }
 }
 
