@@ -310,6 +310,63 @@ fn unsupported_opcodes_fall_back_to_interpreter() {
 }
 
 #[test]
+fn deferred_compiles_only_when_the_host_asks() {
+    if !jit::is_supported() {
+        return;
+    }
+    let rt = rong::quickjs::RongJS::runtime();
+    let ctx = rt.context();
+    jit::init(
+        &ctx,
+        JitConfig {
+            hot_threshold: 3,
+            deferred: true,
+            ..JitConfig::default()
+        },
+    )
+    .unwrap();
+    ctx.eval::<()>(Source::from_bytes(
+        "globalThis.inc = function(x) { return x + 1; }; \
+         globalThis.dbl = function(x) { return x * 2; }; \
+         globalThis.gone = function(x) { return x - 1; };",
+    ))
+    .unwrap();
+
+    // Past the threshold, the functions are queued, not compiled: calls stay interpreted.
+    let v: i32 = ctx
+        .eval(Source::from_bytes(
+            "var s = 0; for (var i = 0; i < 10; i++) { s += inc(i) + dbl(i) + gone(i); } s",
+        ))
+        .unwrap();
+    assert_eq!(v, 45 * 4);
+    let queued = jit::stats(&ctx).unwrap();
+    assert_eq!(queued.compiled_functions, 0);
+    assert_eq!(queued.jit_calls, 0);
+
+    // A queued function freed before the host compiles leaves the queue.
+    ctx.eval::<()>(Source::from_bytes("globalThis.gone = undefined;"))
+        .unwrap();
+    rt.run_gc();
+
+    // A zero budget still compiles one; the rest wait for the next call.
+    assert_eq!(jit::compile_pending(&ctx, std::time::Duration::ZERO), 1);
+    assert_eq!(jit::stats(&ctx).unwrap().compiled_functions, 1);
+    assert_eq!(
+        jit::compile_pending(&ctx, std::time::Duration::from_secs(1)),
+        1
+    );
+    assert_eq!(
+        jit::compile_pending(&ctx, std::time::Duration::from_secs(1)),
+        0
+    );
+    assert_eq!(jit::stats(&ctx).unwrap().compiled_functions, 2);
+
+    let v: i32 = ctx.eval(Source::from_bytes("inc(41) + dbl(21)")).unwrap();
+    assert_eq!(v, 84);
+    assert_eq!(jit::stats(&ctx).unwrap().jit_calls, 2);
+}
+
+#[test]
 fn hot_threshold_and_disable_toggle() {
     if !jit::is_supported() {
         return;

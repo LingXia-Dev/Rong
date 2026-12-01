@@ -24,6 +24,10 @@ pub struct JitConfig {
     ///
     /// Larger functions stay in the QuickJS interpreter to bound compile time.
     pub max_bytecode_bytes: usize,
+    /// Queue a function that reaches `hot_threshold` instead of compiling it on that call; the
+    /// host compiles the queue with [`compile_pending_raw`] when it has time, so a compile never
+    /// lands inside work the user waits for (a UI frame). Off by default.
+    pub deferred: bool,
 }
 
 impl Default for JitConfig {
@@ -31,6 +35,7 @@ impl Default for JitConfig {
         Self {
             hot_threshold: 1000,
             max_bytecode_bytes: 16 * 1024,
+            deferred: false,
         }
     }
 }
@@ -84,6 +89,12 @@ mod engine {
     /// cannot be compiled so we do not retry compilation on subsequent calls.
     const JIT_REJECTED: *mut c_void = std::ptr::dangling_mut::<c_void>();
 
+    /// Sentinel in `jit_data` for a function queued for [`compile_pending_raw`].
+    static PENDING_MARK: u8 = 0;
+    fn jit_pending() -> *mut c_void {
+        &PENDING_MARK as *const u8 as *mut c_void
+    }
+
     struct CompiledEntry {
         func: CompiledFn,
         realm: *mut sys::JSContext,
@@ -94,6 +105,8 @@ mod engine {
         backend: CraneliftBackend,
         stats: JitStats,
         enabled: bool,
+        /// Bytecode queued by a deferred config, oldest first.
+        pending: std::collections::VecDeque<*mut c_void>,
     }
 
     impl JitEngine {
@@ -115,7 +128,66 @@ mod engine {
                     ..JitStats::default()
                 },
                 enabled: true,
+                pending: std::collections::VecDeque::new(),
             })
+        }
+
+        /// Decodes and compiles `bc`, recording the outcome on it; the entry, or `None` when
+        /// it stays interpreted.
+        fn compile(
+            &mut self,
+            ctx: *mut sys::JSContext,
+            bc: *mut c_void,
+        ) -> Option<*const CompiledEntry> {
+            let mut info = std::mem::MaybeUninit::<sys::QJSJitBytecodeInfo>::zeroed();
+            unsafe { sys::QJS_JitGetBytecodeInfo(bc, info.as_mut_ptr()) };
+            let info = unsafe { info.assume_init() };
+
+            let decoded = match decode_bytecode(&info, self.config.max_bytecode_bytes) {
+                Ok(d) => d,
+                Err(_) => {
+                    unsafe { sys::QJS_JitSetBytecodeData(bc, JIT_REJECTED) };
+                    self.stats.rejected_functions += 1;
+                    return None;
+                }
+            };
+
+            let read_sites = decoded
+                .insns
+                .iter()
+                .filter(|insn| {
+                    matches!(insn.op, Op::GetField(_) | Op::GetField2(_) | Op::GetLength)
+                })
+                .count() as u32;
+            let caches = if read_sites > 0 {
+                unsafe { sys::QJS_JitAllocCaches(ctx, bc, read_sites) }
+            } else {
+                std::ptr::null_mut()
+            };
+            match self.backend.compile(&decoded, &info, caches) {
+                Ok(func) => {
+                    let code = unsafe { std::slice::from_raw_parts(info.buf, info.len as usize) };
+                    for insn in &decoded.insns {
+                        COMPILED_OPCODES[code[insn.pc] as usize]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let entry = Box::into_raw(Box::new(CompiledEntry {
+                        func,
+                        realm: info.realm,
+                    }));
+                    unsafe {
+                        sys::QJS_JitSetBytecodeData(bc, entry as *mut c_void);
+                        sys::QJS_JitSetBytecodeEntry(bc, Some(func));
+                    }
+                    self.stats.compiled_functions += 1;
+                    Some(entry as *const CompiledEntry)
+                }
+                Err(_) => {
+                    unsafe { sys::QJS_JitSetBytecodeData(bc, JIT_REJECTED) };
+                    self.stats.rejected_functions += 1;
+                    None
+                }
+            }
         }
     }
 
@@ -147,7 +219,7 @@ mod engine {
             }
 
             let data = unsafe { sys::QJS_JitGetBytecodeData(bc) };
-            if data == JIT_REJECTED {
+            if data == JIT_REJECTED || data == jit_pending() {
                 engine.stats.interpreter_fallbacks += 1;
                 return 0;
             }
@@ -160,55 +232,15 @@ mod engine {
                     engine.stats.interpreter_fallbacks += 1;
                     return 0;
                 }
-
-                let mut info = std::mem::MaybeUninit::<sys::QJSJitBytecodeInfo>::zeroed();
-                unsafe { sys::QJS_JitGetBytecodeInfo(bc, info.as_mut_ptr()) };
-                let info = unsafe { info.assume_init() };
-
-                let decoded = match decode_bytecode(&info, engine.config.max_bytecode_bytes) {
-                    Ok(d) => d,
-                    Err(_) => {
-                        unsafe { sys::QJS_JitSetBytecodeData(bc, JIT_REJECTED) };
-                        engine.stats.rejected_functions += 1;
-                        engine.stats.interpreter_fallbacks += 1;
-                        return 0;
-                    }
-                };
-
-                let read_sites = decoded
-                    .insns
-                    .iter()
-                    .filter(|insn| {
-                        matches!(insn.op, Op::GetField(_) | Op::GetField2(_) | Op::GetLength)
-                    })
-                    .count() as u32;
-                let caches = if read_sites > 0 {
-                    unsafe { sys::QJS_JitAllocCaches(caller_ctx, bc, read_sites) }
-                } else {
-                    std::ptr::null_mut()
-                };
-                match engine.backend.compile(&decoded, &info, caches) {
-                    Ok(func) => {
-                        let code =
-                            unsafe { std::slice::from_raw_parts(info.buf, info.len as usize) };
-                        for insn in &decoded.insns {
-                            COMPILED_OPCODES[code[insn.pc] as usize]
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        let entry = Box::into_raw(Box::new(CompiledEntry {
-                            func,
-                            realm: info.realm,
-                        }));
-                        unsafe {
-                            sys::QJS_JitSetBytecodeData(bc, entry as *mut c_void);
-                            sys::QJS_JitSetBytecodeEntry(bc, Some(func));
-                        }
-                        engine.stats.compiled_functions += 1;
-                        entry as *const CompiledEntry
-                    }
-                    Err(_) => {
-                        unsafe { sys::QJS_JitSetBytecodeData(bc, JIT_REJECTED) };
-                        engine.stats.rejected_functions += 1;
+                if engine.config.deferred {
+                    unsafe { sys::QJS_JitSetBytecodeData(bc, jit_pending()) };
+                    engine.pending.push_back(bc);
+                    engine.stats.interpreter_fallbacks += 1;
+                    return 0;
+                }
+                match engine.compile(caller_ctx, bc) {
+                    Some(entry) => entry,
+                    None => {
                         engine.stats.interpreter_fallbacks += 1;
                         return 0;
                     }
@@ -248,10 +280,17 @@ mod engine {
     }
 
     unsafe extern "C" fn jit_free_bytecode_hook(
-        _opaque: *mut c_void,
-        _bc: *mut c_void,
+        opaque: *mut c_void,
+        bc: *mut c_void,
         jit_data: *mut c_void,
     ) {
+        if jit_data == jit_pending() {
+            if !opaque.is_null() {
+                let engine = unsafe { &mut *(opaque as *mut JitEngine) };
+                engine.pending.retain(|&queued| queued != bc);
+            }
+            return;
+        }
         if !jit_data.is_null() && jit_data != JIT_REJECTED {
             unsafe {
                 drop(Box::from_raw(jit_data as *mut CompiledEntry));
@@ -314,6 +353,38 @@ mod engine {
         true
     }
 
+    /// Compiles functions queued by a deferred config, oldest first, until `budget` has passed
+    /// (at least one when any is queued). Returns how many it took off the queue.
+    ///
+    /// # Safety
+    /// `rt` must be a valid, live `*mut JSRuntime` and `ctx` one of its contexts; no script may
+    /// be running on it.
+    pub unsafe fn compile_pending_raw(
+        rt: *mut sys::JSRuntime,
+        ctx: *mut sys::JSContext,
+        budget: std::time::Duration,
+    ) -> usize {
+        let existing = unsafe { sys::QJS_GetJitOpaque(rt) };
+        if existing.is_null() {
+            return 0;
+        }
+        let engine = unsafe { &mut *(existing as *mut JitEngine) };
+        if !engine.enabled {
+            return 0;
+        }
+        let started = std::time::Instant::now();
+        let mut taken = 0;
+        while let Some(bc) = engine.pending.pop_front() {
+            taken += 1;
+            unsafe { sys::QJS_JitSetBytecodeData(bc, std::ptr::null_mut()) };
+            let _ = engine.compile(ctx, bc);
+            if started.elapsed() >= budget {
+                break;
+            }
+        }
+        taken
+    }
+
     /// Returns a snapshot of JIT statistics for `rt`, if initialized.
     ///
     /// # Safety
@@ -351,6 +422,14 @@ mod engine {
             ..JitStats::default()
         })
     }
+
+    pub unsafe fn compile_pending_raw(
+        _rt: *mut sys::JSRuntime,
+        _ctx: *mut sys::JSContext,
+        _budget: std::time::Duration,
+    ) -> usize {
+        0
+    }
 }
 
-pub use engine::{init_raw, set_enabled_raw, stats_raw};
+pub use engine::{compile_pending_raw, init_raw, set_enabled_raw, stats_raw};

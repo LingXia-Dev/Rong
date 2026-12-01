@@ -268,6 +268,7 @@ fn max_bytecode_bytes_and_reinit_config() {
         JitConfig {
             hot_threshold: 1,
             max_bytecode_bytes: 1,
+            ..JitConfig::default()
         },
     )
     .unwrap();
@@ -287,6 +288,7 @@ fn max_bytecode_bytes_and_reinit_config() {
         JitConfig {
             hot_threshold: 1,
             max_bytecode_bytes: 16 * 1024,
+            ..JitConfig::default()
         },
     )
     .unwrap();
