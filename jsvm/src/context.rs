@@ -28,6 +28,14 @@ pub(crate) struct JSVMContextInner {
     env_scope: jsvm::JSVM_EnvScope,
     handle_scope: jsvm::JSVM_HandleScope,
     runtime: Rc<JSVMRuntimeInner>,
+    /// Shared ArrayBuffer memory the env views; released after the env is destroyed.
+    shared: RefCell<Vec<rong_core::SharedBytes>>,
+}
+
+impl JSVMContextInner {
+    pub(crate) fn keep_alive(&self, bytes: rong_core::SharedBytes) {
+        self.shared.borrow_mut().push(bytes);
+    }
 }
 
 impl Drop for JSVMContextInner {
@@ -122,6 +130,7 @@ impl JSContextImpl for JSVMContext {
                 env_scope,
                 handle_scope,
                 runtime: runtime.inner.clone(),
+                shared: RefCell::new(Vec::new()),
             });
             CONTEXT_REGISTRY.with(|registry| {
                 registry

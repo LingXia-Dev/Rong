@@ -50,7 +50,7 @@ pub use source::{Source, SourceKind};
 pub use value::{
     AnyJSTypedArray, Coerced, FromJSValue, IntoJSValue, JSArray, JSArrayBuffer, JSBytes, JSDate,
     JSException, JSFunc, JSObject, JSProxy, JSSymbol, JSTypedArray, JSTypedArrayKind, JSValue,
-    JSValueType, JsonToJSValue, PropertyAttributes, PropertyDescriptor, PropertyKey,
+    JSValueType, JsonToJSValue, PropertyAttributes, PropertyDescriptor, PropertyKey, SharedBytes,
     TypedArrayElement, Uint8Clamped,
 };
 

@@ -1,5 +1,5 @@
 use crate::{JSVMValue, jsvm};
-use rong_core::{JSArrayBufferOps, JSTypeOf, JSValueImpl};
+use rong_core::{JSArrayBufferOps, JSTypeOf, JSValueImpl, SharedBytes};
 use std::ptr;
 use std::slice;
 
@@ -40,6 +40,46 @@ impl JSArrayBufferOps for JSVMValue {
         // For now, we'll copy the data using the standard API
         // In a real implementation, we might need to use external backing store
         Self::from_bytes(ctx, &vec)
+    }
+
+    /// The backing store comes from JSVM's allocator (V8 may require that) and has no
+    /// deleter, so the env keeps the engine's handle until it is destroyed.
+    fn new_shared(ctx: &Self::Context, len: usize) -> (Self, Option<SharedBytes>) {
+        let _scope = crate::scope::OpScope::enter(ctx.to_raw());
+        let Some(inner) = crate::context::context_guard_from_env(ctx.to_raw()) else {
+            return (Self::create_undefined(ctx), None);
+        };
+        unsafe {
+            let mut data: *mut std::ffi::c_void = ptr::null_mut();
+            let status = jsvm::OH_JSVM_AllocateArrayBufferBackingStoreData(
+                len,
+                jsvm::JSVM_InitializedFlag_JSVM_ZERO_INITIALIZED,
+                &mut data,
+            );
+            let Some(data) = std::ptr::NonNull::new(data.cast::<u8>())
+                .filter(|_| status == jsvm::JSVM_Status_JSVM_OK)
+            else {
+                return (Self::create_undefined(ctx), None);
+            };
+            let bytes = SharedBytes::from_raw_parts(data, len, free_backing_store);
+            let mut array_buffer: jsvm::JSVM_Value = ptr::null_mut();
+            let status = jsvm::OH_JSVM_CreateArrayBufferFromBackingStoreData(
+                ctx.to_raw(),
+                bytes.as_ptr().cast(),
+                len,
+                0,
+                len,
+                &mut array_buffer,
+            );
+            if status != jsvm::JSVM_Status_JSVM_OK {
+                return (Self::create_undefined(ctx), None);
+            }
+            inner.keep_alive(bytes.clone());
+            (
+                JSVMValue::from_owned_raw(ctx.to_raw(), array_buffer).with_object(),
+                Some(bytes),
+            )
+        }
     }
 
     /// Get the byte length of the ArrayBuffer
@@ -110,4 +150,9 @@ impl JSArrayBufferOps for JSVMValue {
             }
         }
     }
+}
+
+unsafe fn free_backing_store(data: *mut u8, _len: usize) {
+    // SAFETY: allocated by `OH_JSVM_AllocateArrayBufferBackingStoreData` in `new_shared`.
+    unsafe { jsvm::OH_JSVM_FreeArrayBufferBackingStoreData(data.cast()) };
 }

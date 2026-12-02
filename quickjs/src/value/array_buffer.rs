@@ -1,6 +1,6 @@
 use crate::QJSValue;
 use crate::qjs;
-use rong_core::{JSArrayBufferOps, JSValueImpl};
+use rong_core::{JSArrayBufferOps, JSValueImpl, SharedBytes};
 use std::slice;
 
 impl JSArrayBufferOps for QJSValue {
@@ -45,6 +45,37 @@ impl JSArrayBufferOps for QJSValue {
                 QJSValue::from_owned_raw(ctx.to_raw(), exception).with_exception()
             } else {
                 QJSValue::from_owned_raw(ctx.to_raw(), array_buffer)
+            }
+        }
+    }
+
+    fn new_shared(ctx: &Self::Context, len: usize) -> (Self, Option<SharedBytes>) {
+        let Some(bytes) = SharedBytes::zeroed(len) else {
+            return (Self::create_undefined(ctx), None);
+        };
+        unsafe {
+            let opaque = bytes.clone().into_raw();
+            let array_buffer = qjs::JS_NewArrayBuffer(
+                ctx.to_raw(),
+                bytes.as_ptr(),
+                len,
+                0,
+                Some(shared_release),
+                opaque,
+                false,
+            );
+            if qjs::QJS_IsException(ctx.to_raw(), array_buffer) {
+                drop(SharedBytes::from_raw(opaque));
+                let exception = qjs::JS_GetException(ctx.to_raw());
+                (
+                    QJSValue::from_owned_raw(ctx.to_raw(), exception).with_exception(),
+                    None,
+                )
+            } else {
+                (
+                    QJSValue::from_owned_raw(ctx.to_raw(), array_buffer),
+                    Some(bytes),
+                )
             }
         }
     }
@@ -107,4 +138,19 @@ unsafe extern "C" fn vec_realloc(
     }
     vec.resize(size, 0);
     vec.as_mut_ptr().cast()
+}
+
+/// Backing store of an ArrayBuffer made by `new_shared`: `opaque` is the engine's
+/// `SharedBytes` handle. Freeing (`size == 0`) releases it; the memory cannot move.
+unsafe extern "C" fn shared_release(
+    _rt: *mut qjs::JSRuntime,
+    opaque: *mut ::std::os::raw::c_void,
+    _ptr: *mut ::std::os::raw::c_void,
+    size: usize,
+) -> *mut ::std::os::raw::c_void {
+    if size == 0 && !opaque.is_null() {
+        // SAFETY: from `SharedBytes::into_raw` in `new_shared`; QuickJS frees once.
+        drop(unsafe { SharedBytes::from_raw(opaque) });
+    }
+    std::ptr::null_mut()
 }
