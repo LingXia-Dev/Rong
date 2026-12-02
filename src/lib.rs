@@ -10,7 +10,7 @@ pub use rong_core::{
     JSTypedArray as CoreJSTypedArray, JSTypedArrayKind, JSValue as CoreJSValue, JSValueType,
     JsonToJSValue, MemoryUsage, Promise as CorePromise,
     PropertyDescriptor as CorePropertyDescriptor, RejectionEvent as CoreRejectionEvent,
-    RejectionEvents, RongJSError, Source, SourceKind, TaskScope, Uint8Clamped, error,
+    RejectionEvents, RongJSError, SharedBytes, Source, SourceKind, TaskScope, Uint8Clamped, error,
     illegal_constructor, install_async_iterator_symbol, install_iterator_symbol,
 };
 // Re-export selected runtime API from rong_core::rong so downstream crates use `rong::...`

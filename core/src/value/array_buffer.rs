@@ -4,6 +4,9 @@ use crate::{
 };
 
 use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 pub struct JSArrayBuffer<V: JSValueImpl> {
     inner: JSObject<V>,
@@ -70,6 +73,110 @@ pub trait JSArrayBufferOps: JSValueImpl {
 
     /// Get a mutable slice view of the ArrayBuffer's data.
     fn as_mut_slice(&mut self) -> &mut [u8];
+
+    /// Create an ArrayBuffer over `len` (> 0) new zeroed bytes that the host also holds.
+    /// The engine keeps its own handle to the memory, released when it frees the buffer.
+    fn new_shared(ctx: &Self::Context, len: usize) -> (Self, Option<SharedBytes>);
+}
+
+/// Memory shared between an ArrayBuffer and the host. Any thread may write it through
+/// the atomic accessors while script runs; it stays valid until the engine and every
+/// host handle have released it, so it outlives a dropped context or runtime.
+#[derive(Clone)]
+pub struct SharedBytes(Arc<SharedBlock>);
+
+struct SharedBlock {
+    ptr: NonNull<u8>,
+    len: usize,
+    free: unsafe fn(*mut u8, usize),
+}
+
+// SAFETY: the block is plain memory; the host touches it only through atomics.
+unsafe impl Send for SharedBlock {}
+unsafe impl Sync for SharedBlock {}
+
+impl Drop for SharedBlock {
+    fn drop(&mut self) {
+        // SAFETY: the last handle is gone; `free` pairs with the allocator of `ptr`.
+        unsafe { (self.free)(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+const SHARED_ALIGN: usize = 16;
+
+unsafe fn free_zeroed(ptr: *mut u8, len: usize) {
+    let layout = std::alloc::Layout::from_size_align(len, SHARED_ALIGN).expect("layout");
+    // SAFETY: allocated by `SharedBytes::zeroed` with this layout.
+    unsafe { std::alloc::dealloc(ptr, layout) }
+}
+
+impl SharedBytes {
+    /// `len` (> 0) zeroed bytes from the Rust allocator, aligned for any typed array.
+    pub fn zeroed(len: usize) -> Option<Self> {
+        let layout = std::alloc::Layout::from_size_align(len, SHARED_ALIGN).ok()?;
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: `layout` has a non-zero size.
+        let ptr = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })?;
+        Some(Self(Arc::new(SharedBlock {
+            ptr,
+            len,
+            free: free_zeroed,
+        })))
+    }
+
+    /// Adopt `len` zeroed bytes from an engine's own allocator, released by `free`.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for `len` bytes, aligned to at least 4, zeroed, owned by no one else,
+    /// and `free(ptr, len)` must release it.
+    pub unsafe fn from_raw_parts(
+        ptr: NonNull<u8>,
+        len: usize,
+        free: unsafe fn(*mut u8, usize),
+    ) -> Self {
+        Self(Arc::new(SharedBlock { ptr, len, free }))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.len == 0
+    }
+
+    /// Start of the memory, for an engine to view without copying.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.0.ptr.as_ptr()
+    }
+
+    /// The `index`th 32-bit word, as script sees it through a `Uint32Array` from offset 0.
+    pub fn u32_at(&self, index: usize) -> &AtomicU32 {
+        assert!(
+            index < self.0.len / 4,
+            "word {index} is outside {} bytes",
+            self.0.len
+        );
+        // SAFETY: in bounds and 4-aligned (see `from_raw_parts`); script races these
+        // words as it would a SharedArrayBuffer.
+        unsafe { AtomicU32::from_ptr(self.0.ptr.as_ptr().cast::<u32>().add(index)) }
+    }
+
+    /// A handle for an engine's deallocator context.
+    pub fn into_raw(self) -> *mut std::ffi::c_void {
+        Box::into_raw(Box::new(self)).cast()
+    }
+
+    /// Release a handle from [`Self::into_raw`].
+    ///
+    /// # Safety
+    /// `raw` came from `into_raw` and is released once.
+    pub unsafe fn from_raw(raw: *mut std::ffi::c_void) -> Self {
+        // SAFETY: per the contract above.
+        *unsafe { Box::from_raw(raw.cast::<Self>()) }
+    }
 }
 
 impl<V> JSArrayBuffer<V>
@@ -89,6 +196,28 @@ where
     ) -> JSResult<Self> {
         let value = V::from_vec(ctx.as_ref(), data.into());
         value.try_map(|value| Self::from_js_value(ctx, JSValue::from_raw(ctx, value)))?
+    }
+
+    /// An ArrayBuffer over `len` (> 0) new zeroed bytes, and the host's handle to them.
+    /// The host may write the memory from any thread; see [`SharedBytes`].
+    pub fn new_shared(ctx: &JSContext<V::Context>, len: usize) -> JSResult<(Self, SharedBytes)> {
+        if len == 0 {
+            return Err(HostError::new(
+                crate::error::E_INVALID_ARG,
+                "a shared ArrayBuffer needs at least one byte",
+            )
+            .into());
+        }
+        let (value, bytes) = V::new_shared(ctx.as_ref(), len);
+        let buffer =
+            value.try_map(|value| Self::from_js_value(ctx, JSValue::from_raw(ctx, value)))??;
+        let bytes = bytes.ok_or_else(|| {
+            HostError::new(
+                crate::error::E_INTERNAL,
+                "the engine could not share ArrayBuffer memory",
+            )
+        })?;
+        Ok((buffer, bytes))
     }
 
     /// Get the byte length of the ArrayBuffer.

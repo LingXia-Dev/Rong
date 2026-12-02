@@ -1,6 +1,6 @@
 use crate::JSCValue;
 use crate::jsc;
-use rong_core::{JSArrayBufferOps, JSValueImpl};
+use rong_core::{JSArrayBufferOps, JSValueImpl, SharedBytes};
 use std::ptr;
 use std::slice;
 
@@ -36,6 +36,38 @@ impl JSArrayBufferOps for JSCValue {
                 JSCValue::from_owned_raw(ctx.to_raw(), exception).with_exception()
             } else {
                 JSCValue::from_owned_obj(ctx.to_raw(), array_buffer)
+            }
+        }
+    }
+
+    fn new_shared(ctx: &Self::Context, len: usize) -> (Self, Option<SharedBytes>) {
+        let Some(bytes) = SharedBytes::zeroed(len) else {
+            return (Self::create_undefined(ctx), None);
+        };
+        unsafe {
+            let mut exception: jsc::JSValueRef = ptr::null_mut();
+            let deallocator_context = bytes.clone().into_raw();
+            let array_buffer = jsc::JSObjectMakeArrayBufferWithBytesNoCopy(
+                ctx.to_raw(),
+                bytes.as_ptr().cast(),
+                len,
+                Some(shared_release),
+                deallocator_context,
+                &mut exception,
+            );
+            if !exception.is_null() || array_buffer.is_null() {
+                drop(SharedBytes::from_raw(deallocator_context));
+                let value = if exception.is_null() {
+                    Self::create_undefined(ctx)
+                } else {
+                    JSCValue::from_owned_raw(ctx.to_raw(), exception).with_exception()
+                };
+                (value, None)
+            } else {
+                (
+                    JSCValue::from_owned_obj(ctx.to_raw(), array_buffer),
+                    Some(bytes),
+                )
             }
         }
     }
@@ -95,5 +127,16 @@ unsafe extern "C" fn deallocator_callback(
     if !deallocator_context.is_null() {
         // Drop the Vec<u8> we stored as the deallocator context.
         let _ = unsafe { Box::from_raw(deallocator_context as *mut Vec<u8>) };
+    }
+}
+
+/// Releases the engine's `SharedBytes` handle of a `new_shared` ArrayBuffer.
+unsafe extern "C" fn shared_release(
+    _bytes: *mut ::std::os::raw::c_void,
+    deallocator_context: *mut ::std::os::raw::c_void,
+) {
+    if !deallocator_context.is_null() {
+        // SAFETY: from `SharedBytes::into_raw` in `new_shared`; JavaScriptCore calls once.
+        drop(unsafe { SharedBytes::from_raw(deallocator_context) });
     }
 }
