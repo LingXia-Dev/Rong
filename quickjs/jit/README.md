@@ -21,6 +21,9 @@ This crate is internal to `rong_quickjs`. Enable the `quickjs-jit` feature on
 - **Platform support**: Enabled on `x86_64` and `aarch64` (Windows, macOS,
   Linux, Android, HarmonyOS). On iOS and other targets, the crate compiles as a
   graceful no-op (`is_supported() == false`).
+- **macOS hardened runtime**: code lives in `MAP_JIT` pages, so a signed app
+  needs only the `com.apple.security.cs.allow-jit` entitlement. Without it
+  `init` returns an error and the runtime stays on the interpreter.
 - **Operational notes**:
   - Compiled machine code lives in the runtime's `JITModule` arena and is
     released when the `JSRuntime` is dropped; avoid `hot_threshold = 1` on
