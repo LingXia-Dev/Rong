@@ -1,5 +1,6 @@
-//! Runs a hot function and checks whether the JIT compiled it. CI signs this binary with the
-//! macOS hardened runtime, with and without `com.apple.security.cs.allow-jit`:
+//! Runs a hot function and checks whether the JIT compiled it. CI signs this binary ad hoc with
+//! the macOS hardened runtime and `com.apple.security.cs.allow-jit`. An ad-hoc signature does not
+//! enforce the entitlement, so check the refusal with a Developer ID signature that lacks it:
 //!
 //! ```sh
 //! hardened_runtime jit           # init succeeds and the function runs compiled
