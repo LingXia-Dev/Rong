@@ -23,5 +23,8 @@ cranelift-jit = "0.135"
 cranelift-module = "0.135"
 cranelift-native = "0.135"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rong = { workspace = true, features = ["quickjs", "quickjs-jit"] }

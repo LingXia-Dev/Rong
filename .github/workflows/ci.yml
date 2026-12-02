@@ -336,6 +336,28 @@ jobs:
             exit 1
           fi
 
+      # Plain test binaries are not hardened, so they never meet the code-page rule a
+      # signed app runs under. Sign the probe both ways and run it.
+      - name: JIT under the hardened runtime (macOS)
+        if: runner.os == 'macOS' && matrix.engine == 'quickjs'
+        run: |
+          set -euo pipefail
+          cargo build -p rong_quickjs_jit --example hardened_runtime
+          dir="$RUNNER_TEMP/hardened"
+          mkdir -p "$dir"
+          cat > "$dir/allow-jit.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>
+          PLIST
+          cp target/debug/examples/hardened_runtime "$dir/with-jit"
+          cp target/debug/examples/hardened_runtime "$dir/without-jit"
+          codesign --force --options runtime --entitlements "$dir/allow-jit.plist" -s - "$dir/with-jit"
+          codesign --force --options runtime -s - "$dir/without-jit"
+          codesign -dv "$dir/with-jit" 2>&1 | grep -q 'flags=.*runtime'
+          "$dir/with-jit" jit
+          "$dir/without-jit" interpreter
+
       - name: Test (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

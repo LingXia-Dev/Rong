@@ -151,6 +151,16 @@ impl CraneliftBackend {
             .map_err(|e| e.to_string())?;
 
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        #[cfg(target_os = "macos")]
+        {
+            crate::memory::probe().map_err(|e| {
+                format!(
+                    "cannot map JIT code ({e}); under the hardened runtime the app needs \
+                     the com.apple.security.cs.allow-jit entitlement"
+                )
+            })?;
+            builder.memory_provider(Box::new(crate::memory::MapJitMemory::new()));
+        }
 
         // Register QuickJS C runtime helpers.
         builder.symbol(
@@ -1895,6 +1905,8 @@ impl CraneliftBackend {
             b.finalize(self.module.target_config());
         }
 
+        #[cfg(target_os = "macos")]
+        let write_window = crate::memory::WriteWindow::open();
         if let Err(e) = self.module.define_function(func_id, &mut ctx) {
             self.module.clear_context(&mut ctx);
             self.broken = true;
@@ -1905,6 +1917,8 @@ impl CraneliftBackend {
             self.broken = true;
             return Err(format!("cranelift finalize_definitions: {e}"));
         }
+        #[cfg(target_os = "macos")]
+        drop(write_window);
 
         let code_ptr = self.module.get_finalized_function(func_id);
         let compiled: CompiledFn = unsafe { std::mem::transmute(code_ptr) };

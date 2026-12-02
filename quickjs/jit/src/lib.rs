@@ -5,6 +5,7 @@
 
 mod compiler;
 mod decoder;
+mod memory;
 
 use rong_quickjs_sys as sys;
 use std::ffi::c_void;
