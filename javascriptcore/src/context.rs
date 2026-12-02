@@ -99,8 +99,9 @@ impl JSContextImpl for JSCContext {
         // Keep behavior consistent with the QuickJS backend, which evaluates in
         // strict mode (it sets JS_EVAL_FLAG_STRICT by default). JavaScriptCore's
         // JSEvaluateScript has no strict-mode flag, so we enforce it by
-        // prepending a "use strict" directive prologue.
-        let mut code_bytes = b"\"use strict\";\n".to_vec();
+        // prepending a "use strict" directive prologue. It shares the first line, so reported
+        // lines are the caller's: JSC clamps a starting line below 1.
+        let mut code_bytes = b"\"use strict\";".to_vec();
         code_bytes.extend_from_slice(source.code());
         let code: Vec<u16> = String::from_utf8_lossy(&code_bytes)
             .encode_utf16()
@@ -301,7 +302,7 @@ impl JSContextImpl for JSCContext {
 
         // Match the `eval` method: prepend a "use strict" directive prologue
         // so the compiled bytecode matches what a normal eval would produce.
-        let mut code_with_strict = b"\"use strict\";\n".to_vec();
+        let mut code_with_strict = b"\"use strict\";".to_vec();
         code_with_strict.extend_from_slice(code);
 
         let filename_cstr = CString::new(filename).map_err(|_| {
@@ -609,5 +610,26 @@ impl JSCContext {
 
             JSCValue::from_owned_obj(self.raw, error).with_error()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::JavaScriptCore;
+    use rong_core::{JSEngine, Source};
+
+    #[test]
+    fn errors_report_the_callers_line_numbers() {
+        let runtime = JavaScriptCore::runtime();
+        let context = runtime.context();
+        let made: f64 = context
+            .eval(Source::from_bytes("\n(new Error()).line"))
+            .unwrap();
+        let thrown: f64 = context
+            .eval(Source::from_bytes(
+                "let line;\ntry { null.f } catch (e) { line = e.line }\nline",
+            ))
+            .unwrap();
+        assert_eq!((made, thrown), (2.0, 2.0));
     }
 }
