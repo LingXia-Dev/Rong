@@ -736,6 +736,30 @@ impl<C: JSContextImpl> JSContext<C> {
     }
 
     /// Get class registry from context
+    /// The constructors registered for `type_id` in the other open contexts
+    /// of this context's runtime.
+    pub(crate) fn classes_elsewhere_in_runtime(&self, type_id: TypeId) -> Vec<C::Value> {
+        let own = self.get_opaque() as usize;
+        let runtime = runtime_identity(self.runtime());
+        let others: Vec<usize> = CTX_OPAQUE
+            .read()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.runtime == runtime && entry.opaque != own)
+            .map(|entry| entry.opaque)
+            .collect();
+        others
+            .into_iter()
+            .filter_map(|opaque| {
+                let data = opaque as *mut ContextOpaque<C::Value>;
+                // SAFETY: a runtime's contexts share its thread, and an entry
+                // is removed before its context's data is freed.
+                let registry = unsafe { (*data).registry.try_borrow().ok()? };
+                registry.get(&type_id).cloned()
+            })
+            .collect()
+    }
+
     pub(crate) fn get_class_registry(&self) -> Option<&RefCell<HashMap<TypeId, C::Value>>> {
         let data = self.get_opaque();
         if data.is_null() {
