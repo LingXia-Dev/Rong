@@ -13,6 +13,16 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   private `JSGlobalContextSetUnhandledRejectionCallback`. Off by default: App
   Store review can reject private API, so enable it in builds that are not
   shipped there (development, test).
+- A promise Rust awaits as the result of its own call is handled by that
+  await, on every engine: `eval_async`, `JSFunc::call_async` and the
+  `enqueue_js_invoke` queue attach their handlers before the rejections of
+  the call are delivered, so an async function that throws reaches the
+  caller alone, not the rejection tracker too. Before, `call_async` and the
+  queue reported it unhandled on every engine (then handled later where the
+  engine says so), and `eval_async` did on JavaScriptCore. A promise Rust
+  takes from `call` or `eval` and awaits only after a drain is still a late
+  handler. Pending reports match their promise across the contexts of a
+  runtime.
 
 ### Functions
 

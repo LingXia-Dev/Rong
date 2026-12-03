@@ -4,6 +4,7 @@
 
 use rong_test::*;
 use std::cell::RefCell;
+use std::future::Future;
 use std::rc::Rc;
 
 type Log = Rc<RefCell<Vec<String>>>;
@@ -335,4 +336,344 @@ fn a_tracker_for_unhandled_only_is_not_told_of_later_handlers() -> JSResult<()> 
     assert_eq!(logged(&log), ["unhandled: Error: late"]);
     ctx.clear_rejection_tracker();
     Ok(())
+}
+
+/// Tracks every event this engine can report, or `None` when it reports none.
+fn track_all_it_can(ctx: &JSContext) -> JSResult<Option<(Log, RejectionEvents)>> {
+    let events = ctx.supports_rejection_tracking();
+    if !events.unhandled {
+        return Ok(None);
+    }
+    Ok(track(ctx, events)?.map(|log| (log, events)))
+}
+
+/// Each tracker an embedder may register here: unhandled alone (the usual
+/// one) and, where the engine reports it, every event.
+fn configurations(ctx: &JSContext) -> Vec<RejectionEvents> {
+    let can = ctx.supports_rejection_tracking();
+    let mut sets = Vec::new();
+    if can.unhandled {
+        sets.push(RejectionEvents::UNHANDLED);
+        if can.handled_later {
+            sets.push(RejectionEvents::ALL);
+        }
+    }
+    sets
+}
+
+async fn rejection_of(promise: Promise) -> String {
+    let err = promise
+        .into_future::<JSValue>()
+        .await
+        .expect_err("the awaited promise rejects");
+    err.to_string()
+}
+
+#[test]
+fn a_promise_rust_awaits_that_had_already_rejected_is_not_reported() {
+    // An async function that throws rejects before evaluation returns: the
+    // engine sees it with no handler before Rust awaits it.
+    async_run!(|ctx: JSContext| async move {
+        for events in configurations(&ctx) {
+            let log = track(&ctx, events)?.expect("the engine reports these");
+            for (code, message) in [
+                ("(async () => { throw new Error('thrown'); })()", "thrown"),
+                ("Promise.reject(new TypeError('rejected'))", "rejected"),
+            ] {
+                let err = ctx
+                    .eval_async::<JSValue>(Source::from_bytes(code))
+                    .await
+                    .expect_err("the awaited promise rejects");
+                assert!(err.to_string().contains(message), "{err}");
+                let promise = ctx.eval::<Promise>(Source::from_bytes(code))?;
+                assert!(rejection_of(promise).await.contains(message));
+            }
+            ctx.runtime().run_pending_jobs();
+            // Nor as handled later, where the engine reports that.
+            assert_eq!(logged(&log), Vec::<String>::new());
+            // Tracking still reports what nothing awaits.
+            eval(&ctx, "Promise.reject(new Error('lost')); undefined")?;
+            ctx.runtime().run_pending_jobs();
+            assert_eq!(logged(&log), ["unhandled: Error: lost"]);
+            ctx.clear_rejection_tracker();
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn a_promise_that_rejects_while_rust_awaits_it_is_not_reported() {
+    async_run!(|ctx: JSContext| async move {
+        let Some((log, _)) = track_all_it_can(&ctx)? else {
+            return Ok(());
+        };
+        let promise = ctx.eval::<Promise>(Source::from_bytes(
+            "new Promise((_, reject) => { globalThis.rejectIt = reject; })",
+        ))?;
+        let mut waiting = Box::pin(promise.into_future::<JSValue>());
+        // The first poll attaches the handlers, while the promise is pending.
+        std::future::poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        eval(&ctx, "rejectIt(new Error('later')); undefined")?;
+        let err = waiting.await.expect_err("the awaited promise rejects");
+        assert!(err.to_string().contains("later"), "{err}");
+        ctx.runtime().run_pending_jobs();
+        assert_eq!(logged(&log), Vec::<String>::new());
+        ctx.clear_rejection_tracker();
+        Ok(())
+    });
+}
+
+#[test]
+fn a_promise_rust_awaits_that_resolves_reports_nothing() {
+    async_run!(|ctx: JSContext| async move {
+        let Some((log, _)) = track_all_it_can(&ctx)? else {
+            return Ok(());
+        };
+        for code in ["Promise.resolve(3)", "(async () => 3)()"] {
+            let value: i32 = ctx.eval_async(Source::from_bytes(code)).await?;
+            assert_eq!(value, 3);
+        }
+        ctx.runtime().run_pending_jobs();
+        assert_eq!(logged(&log), Vec::<String>::new());
+        ctx.clear_rejection_tracker();
+        Ok(())
+    });
+}
+
+#[test]
+fn a_rejection_reported_before_rust_awaits_it_is_reported_once() {
+    // The await cannot take back a report already made: an engine that sees
+    // late handlers says so, the others say nothing more.
+    async_run!(|ctx: JSContext| async move {
+        let Some((log, events)) = track_all_it_can(&ctx)? else {
+            return Ok(());
+        };
+        eval(
+            &ctx,
+            "globalThis.early = Promise.reject(new Error('early')); undefined",
+        )?;
+        ctx.runtime().run_pending_jobs();
+        assert_eq!(logged(&log), ["unhandled: Error: early"]);
+        let promise = ctx.eval::<Promise>(Source::from_bytes("early"))?;
+        assert!(rejection_of(promise).await.contains("early"));
+        ctx.runtime().run_pending_jobs();
+        let mut expected = vec!["unhandled: Error: early"];
+        if events.handled_later {
+            expected.push("handled later: Error: early");
+        }
+        assert_eq!(logged(&log), expected);
+        ctx.clear_rejection_tracker();
+        Ok(())
+    });
+}
+
+#[test]
+fn a_function_rust_calls_and_awaits_is_not_reported() {
+    // `call_async` and the invoke queue run the call's jobs before Rust holds
+    // the promise; its handlers must still come before any report.
+    async_run!(|ctx: JSContext| async move {
+        for events in configurations(&ctx) {
+            let log = track(&ctx, events)?.expect("the engine reports these");
+            for (code, message) in [
+                ("async () => { throw new Error('at once'); }", "at once"),
+                (
+                    "async () => { await null; throw new Error('after a turn'); }",
+                    "after a turn",
+                ),
+            ] {
+                let f: JSFunc = ctx.eval(Source::from_bytes(format!("({code})")))?;
+                let err = f
+                    .call_async::<_, JSValue>(None, ())
+                    .await
+                    .expect_err("the call rejects");
+                assert!(err.to_string().contains(message), "{err}");
+                for priority in [JsInvokePriority::Normal, JsInvokePriority::Event] {
+                    let err = enqueue_js_invoke(&ctx, f.clone(), None, None, priority, None, true)
+                        .await
+                        .expect_err("the invoke rejects");
+                    assert!(err.to_string().contains(message), "{err}");
+                }
+                // Without a reply the queue awaits it in a task of its own.
+                enqueue_js_invoke(
+                    &ctx,
+                    f.clone(),
+                    None,
+                    None,
+                    JsInvokePriority::Normal,
+                    None,
+                    false,
+                )
+                .await?;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            ctx.runtime().run_pending_jobs();
+            assert_eq!(
+                logged(&log),
+                Vec::<String>::new(),
+                "handled_later: {}",
+                events.handled_later
+            );
+            ctx.clear_rejection_tracker();
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn a_rejected_promise_rust_holds_but_awaits_later_is_reported() {
+    // `call` delivers at its checkpoint: a promise awaited only afterwards had
+    // no handler when the queue drained.
+    async_run!(|ctx: JSContext| async move {
+        for events in configurations(&ctx) {
+            let log = track(&ctx, events)?.expect("the engine reports these");
+            let f: JSFunc = ctx.eval(Source::from_bytes(
+                "(async () => { throw new Error('kept'); })",
+            ))?;
+            let promise: Promise = f.call(None, ())?;
+            ctx.runtime().run_pending_jobs();
+            assert!(rejection_of(promise).await.contains("kept"));
+            ctx.runtime().run_pending_jobs();
+            let mut expected = vec!["unhandled: Error: kept"];
+            if events.handled_later {
+                expected.push("handled later: Error: kept");
+            }
+            assert_eq!(logged(&log), expected);
+            ctx.clear_rejection_tracker();
+        }
+        Ok(())
+    });
+}
+
+/// Rejects a promise made in `maker` and awaits it through `awaiter`; the
+/// tracker sits on `maker`, where the rejection is recorded.
+async fn await_across(maker: &JSContext, awaiter: &JSContext) -> JSResult<()> {
+    for events in configurations(maker) {
+        let log = track(maker, events)?.expect("the engine reports these");
+        eval(
+            maker,
+            "globalThis.p = (async () => { throw new Error('from the maker'); })(); undefined",
+        )?;
+        awaiter
+            .global()
+            .set("p", maker.global().get::<_, JSObject>("p")?)?;
+        let promise = awaiter.eval::<Promise>(Source::from_bytes("p"))?;
+        // Only that it rejects: the text of an Error from another context is
+        // a separate matter.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            promise.into_future::<JSValue>(),
+        )
+        .await
+        .expect("the await through the other context settles")
+        .expect_err("the awaited promise rejects");
+        awaiter.runtime().run_pending_jobs();
+        assert_eq!(logged(&log), Vec::<String>::new());
+        maker.clear_rejection_tracker();
+    }
+    Ok(())
+}
+
+#[test]
+fn a_promise_awaited_through_a_later_context_is_not_reported() {
+    async_run!(|ctx: JSContext| async move {
+        let later = ctx.runtime().context();
+        await_across(&ctx, &later).await
+    });
+}
+
+#[test]
+fn a_promise_awaited_through_an_earlier_context_is_not_reported() {
+    async_run!(|ctx: JSContext| async move {
+        let later = ctx.runtime().context();
+        await_across(&later, &ctx).await
+    });
+}
+
+#[test]
+fn an_await_withdraws_only_its_own_promise() {
+    async_run!(|ctx: JSContext| async move {
+        for events in configurations(&ctx) {
+            let log = track(&ctx, events)?.expect("the engine reports these");
+            eval(&ctx, "Promise.reject(new Error('a')); undefined")?;
+            let err = ctx
+                .eval_async::<JSValue>(Source::from_bytes(
+                    "(async () => { throw new Error('awaited'); })()",
+                ))
+                .await
+                .expect_err("the awaited promise rejects");
+            assert!(err.to_string().contains("awaited"), "{err}");
+            eval(&ctx, "Promise.reject(new Error('b')); undefined")?;
+            ctx.runtime().run_pending_jobs();
+            assert_eq!(logged(&log), ["unhandled: Error: a", "unhandled: Error: b"]);
+            ctx.clear_rejection_tracker();
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn a_call_rust_awaits_still_reports_the_rejections_it_left_behind() {
+    // Withdrawing is for the promise the call returned; another it rejected
+    // and dropped is reported by the same call, with no later drain needed.
+    async_run!(|ctx: JSContext| async move {
+        for events in configurations(&ctx) {
+            let log = track(&ctx, events)?.expect("the engine reports these");
+            let plain: JSFunc = ctx.eval(Source::from_bytes(
+                "(() => { Promise.reject(new Error('left by a function')); return 1; })",
+            ))?;
+            assert_eq!(plain.call_async::<_, i32>(None, ()).await?, 1);
+            assert_eq!(logged(&log), ["unhandled: Error: left by a function"]);
+            let asynchronous: JSFunc = ctx.eval(Source::from_bytes(
+                "(async () => { Promise.reject(new Error('left by an async function')); return 1; })",
+            ))?;
+            assert_eq!(asynchronous.call_async::<_, i32>(None, ()).await?, 1);
+            assert_eq!(
+                logged(&log),
+                [
+                    "unhandled: Error: left by a function",
+                    "unhandled: Error: left by an async function"
+                ]
+            );
+            ctx.clear_rejection_tracker();
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn a_queued_call_whose_promise_settles_later_still_gets_its_outcome() {
+    // The queue attaches before its task first polls; that poll must take
+    // over the wake-up, or the reply never comes.
+    async_run!(|ctx: JSContext| async move {
+        for events in configurations(&ctx) {
+            let log = track(&ctx, events)?.expect("the engine reports these");
+            let f: JSFunc = ctx.eval(Source::from_bytes(
+                "(() => new Promise((_, reject) => { globalThis.rejectLate = reject; }))",
+            ))?;
+            let later = ctx.clone();
+            ctx.spawn_task(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let _ = later.eval::<()>(Source::from_bytes(
+                    "rejectLate(new Error('late')); undefined",
+                ));
+                later.runtime().run_pending_jobs();
+            });
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                enqueue_js_invoke(&ctx, f, None, None, JsInvokePriority::Normal, None, true),
+            )
+            .await
+            .expect("the reply comes once the promise settles");
+            let err = reply.expect_err("the invoke rejects");
+            assert!(err.to_string().contains("late"), "{err}");
+            ctx.runtime().run_pending_jobs();
+            assert_eq!(logged(&log), Vec::<String>::new());
+            ctx.clear_rejection_tracker();
+        }
+        Ok(())
+    });
 }

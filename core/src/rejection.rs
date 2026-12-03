@@ -161,7 +161,7 @@ where
             // ends, since freeing one can run engine code.
             if let Some(i) = pending
                 .iter()
-                .position(|p| p.kind == Kind::Unhandled && p.promise == promise)
+                .position(|p| p.kind == Kind::Unhandled && p.promise.same_in_runtime(&promise))
             {
                 let handled = pending.remove(i);
                 drop(pending);
@@ -178,6 +178,29 @@ where
             promise,
             reason,
         });
+    }
+}
+
+/// Rust awaits `promise`, which handles it. An engine that reports late handlers
+/// hears the handler Rust attaches; for one that does not (JavaScriptCore), a
+/// rejection it saw before the await is withdrawn here, or the caller that gets
+/// the rejection would also see it reported unhandled.
+pub(crate) fn awaited<C>(ctx: &JSContext<C>, promise: &C::Value)
+where
+    C: JSContextImpl,
+{
+    if !tracking_on_this_thread() || ctx.supports_rejection_tracking().handled_later {
+        return;
+    }
+    let runtime = ctx.runtime();
+    let mut pending = runtime.rejections.pending.borrow_mut();
+    if let Some(i) = pending
+        .iter()
+        .position(|p| p.kind == Kind::Unhandled && p.promise.same_in_runtime(promise))
+    {
+        let handled = pending.remove(i);
+        drop(pending);
+        drop(handled);
     }
 }
 

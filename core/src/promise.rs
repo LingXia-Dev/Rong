@@ -357,6 +357,7 @@ where
     V: JSValueImpl + JSObjectOps + 'static,
     <V::Context as crate::JSContextImpl>::Runtime: 'static,
 {
+    crate::rejection::awaited(ctx, promise.obj.as_value());
     match ctx.as_ref().register_promise_handlers(
         promise.obj.as_value(),
         resolve.as_value(),
@@ -407,6 +408,80 @@ impl<V: JSValueImpl + 'static> Promise<V> {
             _marker: PhantomData::<T>,
         }
     }
+
+    /// Like [`Promise::into_future`], with the callbacks attached at once
+    /// rather than at the first poll: for a promise Rust got from a call that
+    /// ran its jobs but left rejections undelivered, or whose future is
+    /// awaited in a later task.
+    pub(crate) fn into_attached_future<T>(self) -> JSResult<PromiseFuture<V, T>>
+    where
+        T: FromJSValue<V> + 'static,
+        V: JSObjectOps,
+    {
+        let mut future = self.into_future();
+        future.attach(Waker::noop())?;
+        Ok(future)
+    }
+}
+
+impl<V: JSValueImpl + 'static, T> PromiseFuture<V, T>
+where
+    T: FromJSValue<V> + 'static,
+    V: JSObjectOps,
+{
+    /// Attaches the settle callbacks now and drains the microtask queue, so a
+    /// rejection already queued is withdrawn before the drain can report it.
+    fn attach(&mut self, waker: &Waker) -> JSResult<()> {
+        // Create initial state with waker
+        let state = Rc::new(RefCell::new(PromiseState::Pending(waker.clone())));
+        self.state = Some(state.clone());
+
+        let ctx = &self.promise.obj.context();
+
+        // Clone state for callbacks
+        let state = self.state.clone().unwrap();
+
+        // resolved callback used to wake up future and save resolved value
+        let resolve_state = state.clone();
+        let resolve = JSFunc::new(ctx, move |ctx: JSContext<V::Context>, value: JSValue<V>| {
+            //println!("resolve callback called");
+            let mut state = resolve_state.borrow_mut();
+            if !matches!(&*state, PromiseState::Pending(_)) {
+                return;
+            }
+
+            let resolved = T::from_js_value(&ctx, value);
+
+            if let PromiseState::Pending(waker) =
+                std::mem::replace(&mut *state, PromiseState::Resolved(resolved))
+            {
+                waker.wake_by_ref();
+            }
+        })
+        .unwrap();
+
+        // rejected callback used to wake up future and save rejected value
+        let reject_state = state.clone();
+        let reject = JSFunc::new(
+            ctx,
+            move |_ctx: JSContext<V::Context>, reason: JSValue<V>| {
+                //println!("reject callback called");
+                let mut state = reject_state.borrow_mut();
+                if !matches!(&*state, PromiseState::Pending(_)) {
+                    return;
+                }
+                if let PromiseState::Pending(waker) = std::mem::replace(
+                    &mut *state,
+                    PromiseState::Resolved(Err(RongJSError::from_thrown_value(reason))),
+                ) {
+                    waker.wake_by_ref();
+                }
+            },
+        )
+        .unwrap();
+
+        register_future_handlers(ctx, &self.promise, &resolve, &reject, &state)
+    }
 }
 
 impl<V: JSValueImpl + 'static, T> Future for PromiseFuture<V, T>
@@ -419,75 +494,12 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        // First poll: Initialize state and setup callbacks
-        if this.state.is_none() {
-            // Create initial state with waker
-            let state = Rc::new(RefCell::new(PromiseState::Pending(cx.waker().clone())));
-            this.state = Some(state.clone());
-
-            let ctx = &this.promise.obj.context();
-
-            // Clone state for callbacks
-            let state = this.state.clone().unwrap();
-
-            // resolved callback used to wake up future and save resolved value
-            let resolve_state = state.clone();
-            let resolve = JSFunc::new(ctx, move |ctx: JSContext<V::Context>, value: JSValue<V>| {
-                //println!("resolve callback called");
-                let mut state = resolve_state.borrow_mut();
-                if !matches!(&*state, PromiseState::Pending(_)) {
-                    return;
-                }
-
-                let resolved = T::from_js_value(&ctx, value);
-
-                if let PromiseState::Pending(waker) =
-                    std::mem::replace(&mut *state, PromiseState::Resolved(resolved))
-                {
-                    waker.wake_by_ref();
-                }
-            })
-            .unwrap();
-
-            // rejected callback used to wake up future and save rejected value
-            let reject_state = state.clone();
-            let reject = JSFunc::new(
-                ctx,
-                move |_ctx: JSContext<V::Context>, reason: JSValue<V>| {
-                    //println!("reject callback called");
-                    let mut state = reject_state.borrow_mut();
-                    if !matches!(&*state, PromiseState::Pending(_)) {
-                        return;
-                    }
-                    if let PromiseState::Pending(waker) = std::mem::replace(
-                        &mut *state,
-                        PromiseState::Resolved(Err(RongJSError::from_thrown_value(reason))),
-                    ) {
-                        waker.wake_by_ref();
-                    }
-                },
-            )
-            .unwrap();
-
-            register_future_handlers(ctx, &this.promise, &resolve, &reject, &state)?;
-
-            // If the callback already fired during the microtask drain above,
-            // return the result immediately instead of pending forever.
-            if let Some(state) = &this.state {
-                let s = state.borrow();
-                if matches!(&*s, PromiseState::Resolved(_)) {
-                    drop(s);
-                    let mut s = state.borrow_mut();
-                    match std::mem::replace(&mut *s, PromiseState::Pending(cx.waker().clone())) {
-                        PromiseState::Resolved(result) => return Poll::Ready(result),
-                        other => {
-                            *s = other;
-                        }
-                    }
-                }
-            }
-
-            return Poll::Pending;
+        // First poll: attach the callbacks, unless they were attached when
+        // the future was made.
+        if this.state.is_none()
+            && let Err(err) = this.attach(cx.waker())
+        {
+            return Poll::Ready(Err(err));
         }
 
         if let Some(state) = &this.state {

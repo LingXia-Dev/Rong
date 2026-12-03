@@ -159,6 +159,14 @@ impl QJSValue {
 }
 
 impl JSValueImpl for QJSValue {
+    fn same_in_runtime(&self, other: &Self) -> bool {
+        // Contexts of one runtime share its objects.
+        unsafe {
+            qjs::QJS_ValueIdentTag(self.value) == qjs::QJS_ValueIdentTag(other.value)
+                && qjs::QJS_ValueIdentPayload(self.value) == qjs::QJS_ValueIdentPayload(other.value)
+        }
+    }
+
     type RawValue = qjs::JSValue;
     type Context = QJSContext;
 
