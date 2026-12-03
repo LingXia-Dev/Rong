@@ -318,6 +318,10 @@ jobs:
           ENGINE: ${{ matrix.engine }}
         run: cargo make clippy-engine
 
+      - name: Rejection tracking on the system framework
+        if: matrix.engine == 'jscore' && runner.os == 'macOS'
+        run: cargo test --test rejection_tracking --no-default-features --features jscore,jscore-rejection
+
       - name: Test (Unix)
         if: runner.os != 'Windows'
         env:
