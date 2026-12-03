@@ -8,15 +8,16 @@ use crate::cldr_dates::{
     HOUR_CYCLES,
 };
 use crate::data::IntlData;
+use crate::date_pattern::{self, Generator};
 use crate::date_range::{self, Watch};
 use icu::calendar::types::RataDie;
-use icu::calendar::{Date, Iso};
+use icu::calendar::{Date, Gregorian, Iso};
 use icu::datetime::fieldbag::DateTimeFieldBag;
 use icu::datetime::fieldbag::field;
 use icu::datetime::fieldsets::builder::{DateFields, FieldSetBuilder, ZoneStyle};
-use icu::datetime::fieldsets::enums::CompositeFieldSet;
+use icu::datetime::fieldsets::enums::{CompositeFieldSet, DateFieldSet};
 use icu::datetime::options::{Length, TimePrecision};
-use icu::datetime::pattern::DateTimeNames;
+use icu::datetime::pattern::{DateTimeNames, DateTimePattern, FixedCalendarDateTimeNames};
 use icu::datetime::provider::pattern::GenericPatternItem;
 use icu::datetime::provider::range_patterns::DatetimePatternsRangeGlueV1;
 use icu::datetime::range::DateRangeFormatter;
@@ -29,7 +30,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
-use writeable::{PartsWrite, Writeable};
+use writeable::{PartsWrite, TryWriteable, Writeable};
 
 /// The calendars ECMA-402 names (AvailableCalendars), sorted.
 pub(crate) const CALENDARS: &[&str] = &[
@@ -76,6 +77,18 @@ pub(crate) struct Format {
     pub fields: Vec<(&'static str, String)>,
     /// What the parts need that ICU4X cannot write.
     fixups: Fixups,
+    /// The Gregorian pattern ICU's generator picks for components, which
+    /// formats in place of `formatter` (ranges stay on ICU4X's).
+    picked: Option<Picked>,
+}
+
+/// A pattern picked from CLDR's availableFormats and the names it writes.
+struct Picked {
+    names: FixedCalendarDateTimeNames<Gregorian, CompositeFieldSet>,
+    pattern: DateTimePattern,
+    fixups: Fixups,
+    /// The pattern has a zone, which `Format::formatter` writes.
+    zone: bool,
 }
 
 /// A range formatter, built on first use.
@@ -95,6 +108,8 @@ struct Fixups {
     /// The hour ICU4X adds to minutes, seconds or a lone day period, which
     /// the request did not ask for: taken out of the parts.
     strip_hour: bool,
+    /// The seconds written only to carry a fraction asked without them.
+    strip_second: bool,
     /// A lone minute or second asked as numeric, which ICU4X writes
     /// 2-digit.
     numeric_alone: Option<&'static str>,
@@ -103,6 +118,11 @@ struct Fixups {
     /// The flexible day period (`B`) ICU4X 2.4 cannot write: its am/pm part
     /// takes the CLDR name.
     day_period: Option<DayPeriods>,
+    /// Numeric fields asked as 2-digit (a year keeps its last two digits).
+    two_digit: Vec<&'static str>,
+    /// Names the pattern writes in another width than asked: (part, the
+    /// pattern's name, the name asked for).
+    names: Vec<(&'static str, String, String)>,
 }
 
 /// A locale's flexible day periods in one width.
@@ -111,6 +131,10 @@ struct DayPeriods {
     names: &'static [DayPeriodName],
     /// 1 narrow, 2 short, 3 long.
     width: u8,
+    /// Whether the pattern writes minutes and seconds: ICU names noon by
+    /// the fields shown.
+    minutes: bool,
+    seconds: bool,
 }
 
 impl DayPeriods {
@@ -127,6 +151,10 @@ impl DayPeriods {
             })
         };
         let names = DAY_PERIOD_NAME_SETS[usize::from(find(DAY_PERIOD_NAMES)?)];
+        // Rules are per language, and zh-Hant's chain skips zh for the root's
+        // am/pm.
+        let language = parsed.id.language.as_str().to_string();
+        chain.insert(chain.len() - 1, language);
         let rules = chain.iter().find_map(|l| {
             DAY_PERIOD_RULES
                 .binary_search_by(|(k, _)| (*k).cmp(l.as_str()))
@@ -137,14 +165,26 @@ impl DayPeriods {
             rules,
             names,
             width,
+            minutes: true,
+            seconds: true,
         })
     }
 
+    fn showing(self, pattern: &str) -> Self {
+        DayPeriods {
+            minutes: has_symbol(pattern, &['m']),
+            seconds: has_symbol(pattern, &['s']),
+            ..self
+        }
+    }
+
     /// The name of the period a local time falls in: an `at` rule only at
-    /// its exact minute.
+    /// its exact minute, and never midnight's.
     fn name(&self, time: Time) -> Option<&'static str> {
         let minute = u16::from(time.hour.number()) * 60 + u16::from(time.minute.number());
-        let exact = time.second.number() == 0 && time.subsecond.number() == 0;
+        let exact = (!self.minutes || time.minute.number() == 0)
+            && (!self.seconds || time.second.number() == 0 && time.subsecond.number() == 0);
+        let hour = minute - u16::from(time.minute.number());
         let named = |period: &str| {
             self.names
                 .iter()
@@ -156,10 +196,13 @@ impl DayPeriods {
                 })
                 .filter(|n| !n.is_empty())
         };
+        // ICU writes no "midnight", which reads as either end of the day.
         let at = self
             .rules
             .iter()
-            .filter(|(_, from, before)| from == before && exact && *from == minute)
+            .filter(|(p, from, before)| {
+                from == before && exact && *from == hour && *p != "midnight"
+            })
             .find_map(|(p, ..)| named(p));
         at.or_else(|| {
             self.rules
@@ -280,7 +323,9 @@ fn component<'a>(request: &'a Request, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-fn field_set(request: &Request) -> Result<CompositeFieldSet, String> {
+/// The field set; `length` sizes a component pattern in place of ICU4X's
+/// choice.
+fn field_set(request: &Request, length: Option<Length>) -> Result<CompositeFieldSet, String> {
     if request.date_style.is_some() || request.time_style.is_some() {
         let mut builder = FieldSetBuilder::new();
         let length = |style: &str| match style {
@@ -396,7 +441,15 @@ fn field_set(request: &Request) -> Result<CompositeFieldSet, String> {
         "longGeneric" => field::TimeZoneName::LongGeneric,
         _ => field::TimeZoneName::ShortSpecific,
     });
-    Ok(bag.to_composite_field_set())
+    let mut builder = bag.to_field_set_builder();
+    if length.is_some() {
+        builder.length = length;
+    }
+    // Column alignment pads every number; `Fixups` pads only those asked.
+    builder.alignment = None;
+    builder
+        .build_composite()
+        .map_err(|e| format!("no pattern for these components: {e:?}"))
 }
 
 fn build(data: &IntlData, request: &Request) -> Result<Format, String> {
@@ -409,22 +462,33 @@ fn build(data: &IntlData, request: &Request) -> Result<Format, String> {
         extensions.push(("hc", if hour_24 { "h23" } else { hc }));
     }
     let prefs = preferences(&request.data_locale, &extensions)?;
-    let field_set = field_set(request)?;
-    let watch = Watch::new(data.provider(), Vec::new());
-    let formatter = DateTimeFormatter::try_new_unstable(&watch, prefs, field_set).map_err(|e| {
-        format!(
-            "the data blob has no date and time data for {} in the {} calendar: {e}",
-            request.data_locale, request.calendar
-        )
-    })?;
-    let formatter = if watch.decimal() {
-        formatter
-    } else {
-        with_decimal_formatter(data, prefs, field_set, formatter)?
+    // ICU4X sizes the pattern by its widest text field (a short weekday spelled
+    // a numeric month); as in ICU, the month's kind picks it, `Fixups` the widths.
+    let month = component(request, "month");
+    let numeric_month = matches!(month, Some("numeric" | "2-digit"));
+    let (lengths, fallback): (&[Length], _) = match month {
+        None => (&[], None),
+        Some("numeric" | "2-digit") => (
+            &[Length::Short, Length::Medium, Length::Long],
+            Some(Length::Short),
+        ),
+        Some("long") => (&[Length::Long, Length::Medium], Some(Length::Long)),
+        // de's medium date is numeric, ja's only text month is the long one.
+        Some(_) => (&[Length::Medium, Length::Long], Some(Length::Long)),
     };
-    // The pattern does not depend on the instant for these field sets.
-    let sample = zoned_utc(Time::try_new(0, 0, 0, 0).map_err(|e| e.to_string())?);
-    let pattern = formatter.format(&sample).pattern().to_string();
+    let mut built = None;
+    for &length in lengths {
+        let (field_set, formatter, pattern) = formatter_for(data, request, prefs, Some(length))?;
+        let fits = month_reads_as_text(&pattern).is_none_or(|text| text != numeric_month);
+        if fits {
+            built = Some((field_set, formatter, pattern));
+            break;
+        }
+    }
+    let (field_set, formatter, pattern) = match built {
+        Some(built) => built,
+        None => formatter_for(data, request, prefs, fallback)?,
+    };
     let mut fields = pattern_fields(&pattern);
     let components = request.date_style.is_none() && request.time_style.is_none();
     let strip_hour = components
@@ -465,11 +529,64 @@ fn build(data: &IntlData, request: &Request) -> Result<Format, String> {
                 "short" => 2,
                 _ => 3,
             };
-            DayPeriods::for_locale(data, &request.data_locale, width)
+            DayPeriods::for_locale(data, &request.data_locale, width).map(|d| d.showing(&pattern))
         });
     if let Some(width) = component(request, "dayPeriod").filter(|_| day_period.is_some()) {
         fields.push(("dayPeriod", width.to_string()));
     }
+    let mut two_digit = Vec::new();
+    let mut names = Vec::new();
+    if components {
+        for (key, value) in &mut fields {
+            let asked = component(request, key);
+            if asked == Some("2-digit") && matches!(*key, "year" | "month" | "day" | "hour") {
+                two_digit.push(*key);
+                *value = String::from("2-digit");
+            }
+        }
+        let gregorian_months = matches!(
+            request.calendar.as_str(),
+            "gregory" | "iso8601" | "buddhist" | "japanese" | "roc"
+        );
+        let gregorian_eras = matches!(request.calendar.as_str(), "gregory" | "iso8601");
+        for (key, symbols, renamable) in [
+            ("weekday", &['E', 'c', 'e'][..], true),
+            ("month", &['M', 'L'][..], gregorian_months),
+            ("era", &['G'][..], gregorian_eras),
+        ] {
+            let Some(asked) = component(request, key).and_then(text_width) else {
+                continue;
+            };
+            let Some((symbol, count, _)) = pattern_run(&pattern, symbols) else {
+                continue;
+            };
+            let Some(written) = text_width_of(symbol, count) else {
+                continue;
+            };
+            if written == asked {
+                continue;
+            }
+            if let Some((_, value)) = fields.iter_mut().find(|(k, _)| *k == key) {
+                *value = component(request, key).unwrap_or_default().to_string();
+            }
+            if renamable {
+                let renamed = renames(data, prefs, symbol, count, asked, key);
+                names.extend(renamed.into_iter().map(|(from, to)| (key, from, to)));
+            }
+        }
+    }
+    let zero = crate::number_format::SIMPLE_DIGITS
+        .binary_search_by(|(n, _)| (*n).cmp(request.numbering_system.as_str()))
+        .map_or('0', |at| crate::number_format::SIMPLE_DIGITS[at].1.digit(0));
+    let picked = if request.calendar == "gregory" {
+        pick(data, request, prefs, &formatter, zero)
+    } else {
+        None
+    };
+    let fields = match &picked {
+        Some((_, pattern)) if components => pattern_fields(pattern),
+        _ => fields,
+    };
     Ok(Format {
         formatter,
         prefs,
@@ -479,13 +596,322 @@ fn build(data: &IntlData, request: &Request) -> Result<Format, String> {
         fixups: Fixups {
             hour_24,
             strip_hour,
+            strip_second: false,
             numeric_alone,
-            zero: crate::number_format::SIMPLE_DIGITS
-                .binary_search_by(|(n, _)| (*n).cmp(request.numbering_system.as_str()))
-                .map_or('0', |at| crate::number_format::SIMPLE_DIGITS[at].1.digit(0)),
+            zero,
             day_period,
+            two_digit,
+            names,
         },
+        picked: picked.map(|(picked, _)| picked),
     })
+}
+
+/// The pattern ICU's generator picks for the components, V8's way, and the
+/// names to write it; None where ICU4X cannot write it.
+fn pick(
+    data: &IntlData,
+    request: &Request,
+    prefs: DateTimeFormatterPreferences,
+    formatter: &DateTimeFormatter<CompositeFieldSet>,
+    zero: char,
+) -> Option<(Picked, String)> {
+    let symbol = |hc: &str| match hc {
+        "h11" => 'K',
+        "h12" => 'h',
+        "h24" => 'k',
+        _ => 'H',
+    };
+    let [default, ..] = hour_cycles(data, &request.data_locale);
+    let default = symbol(default.as_str());
+    // V8 asks for `j` unless an hour cycle was chosen, then for h or H and
+    // moves the pattern to the cycle.
+    let chosen = request
+        .hour_cycle
+        .as_deref()
+        .map(symbol)
+        .filter(|s| *s != default);
+    let hour = match chosen {
+        Some('h' | 'K') => 'h',
+        Some(_) => 'H',
+        None => default,
+    };
+    let locale = request.data_locale.parse::<icu::locale::Locale>().ok()?;
+    let generator = Generator::new(&data.fallback_chain(&locale))?;
+    let styles = request.date_style.is_some() || request.time_style.is_some();
+    let mut pattern = if styles {
+        let style =
+            generator.style(request.date_style.as_deref(), request.time_style.as_deref())?;
+        // V8 regenerates a style whose hour is not the cycle's from its skeleton.
+        match chosen
+            .filter(|&c| pattern_run(&style, &['h', 'H', 'K', 'k']).is_some_and(|(s, ..)| s != c))
+        {
+            Some(_) => generator.best(&date_pattern::style_skeleton(&style, hour), default),
+            None => style,
+        }
+    } else {
+        generator.best(&date_pattern::skeleton(&request.components, hour), default)
+    };
+    if let Some(chosen) = chosen {
+        pattern = date_pattern::with_hour_cycle(&pattern, chosen);
+    }
+    let written = date_pattern::for_icu4x(&pattern);
+    let parsed = written.pattern.parse::<DateTimePattern>().ok()?;
+    let mut names =
+        FixedCalendarDateTimeNames::<Gregorian, CompositeFieldSet>::new_without_number_formatting(
+            prefs,
+        );
+    let provider = data.provider();
+    names.load_for_pattern(&provider, &parsed).ok()?;
+    let day_period = written
+        .day_period
+        .and_then(|width| DayPeriods::for_locale(data, &request.data_locale, width))
+        .map(|d| d.showing(&written.pattern));
+    let picked = Picked {
+        names,
+        pattern: parsed,
+        fixups: Fixups {
+            hour_24: written.hour_24,
+            strip_hour: false,
+            strip_second: written.lone_fraction,
+            numeric_alone: None,
+            zero,
+            day_period,
+            two_digit: Vec::new(),
+            names: Vec::new(),
+        },
+        zone: written.zone,
+    };
+    // A field the names cannot write: ICU4X's own pattern instead.
+    let (sample, _) = local_time(data, "UTC", 1_767_225_600_000.0).ok()?;
+    if let Err(e) = picked.parts(&sample, formatter) {
+        log::debug!("rong_intl: {e}; using ICU4X's own pattern");
+        return None;
+    }
+    Some((picked, pattern))
+}
+
+impl Picked {
+    /// The parts; the zone's name is `formatter`'s.
+    fn parts(
+        &self,
+        input: &Input,
+        formatter: &DateTimeFormatter<CompositeFieldSet>,
+    ) -> Result<Vec<Part>, String> {
+        let mut sink = Collector::default();
+        let written = self
+            .names
+            .with_pattern_unchecked(&self.pattern)
+            .format(&gregorian(input))
+            .try_write_to_parts(&mut sink)
+            .map_err(|_| String::from("formatting failed"))?;
+        if written.is_err() || sink.has_error() {
+            return Err(format!(
+                "the data blob cannot write every field of {:?}",
+                self.pattern.to_string()
+            ));
+        }
+        let parts = adjust(&self.fixups, sink.parts(), input.time, input.time);
+        if !self.zone {
+            return Ok(parts);
+        }
+        let mut sink = Collector::default();
+        formatter
+            .format(input)
+            .write_to_parts(&mut sink)
+            .map_err(|_| String::from("formatting failed"))?;
+        let zone: String = sink
+            .parts()
+            .into_iter()
+            .filter(|(kind, ..)| *kind == "timeZoneName")
+            .map(|(_, text, _)| text)
+            .collect();
+        let mut out = Vec::with_capacity(parts.len() + 2);
+        for (kind, text, source) in parts {
+            if kind != "literal" || !text.contains(date_pattern::ZONE_MARK) {
+                out.push((kind, text, source));
+                continue;
+            }
+            for (i, piece) in text.split(date_pattern::ZONE_MARK).enumerate() {
+                if i > 0 {
+                    out.push(("timeZoneName", zone.clone(), source));
+                }
+                if !piece.is_empty() {
+                    out.push(("literal", piece.to_string(), source));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The input in the Gregorian calendar.
+fn gregorian(
+    input: &Input,
+) -> ZonedDateTime<Gregorian, icu::time::TimeZoneInfo<icu::time::zone::models::AtTime>> {
+    ZonedDateTime {
+        date: input.date.to_calendar(Gregorian),
+        time: input.time,
+        zone: input.zone,
+    }
+}
+
+/// A formatter for the request and the pattern it writes.
+fn formatter_for(
+    data: &IntlData,
+    request: &Request,
+    prefs: DateTimeFormatterPreferences,
+    length: Option<Length>,
+) -> Result<
+    (
+        CompositeFieldSet,
+        DateTimeFormatter<CompositeFieldSet>,
+        String,
+    ),
+    String,
+> {
+    let field_set = field_set(request, length)?;
+    let watch = Watch::new(data.provider(), Vec::new());
+    let formatter = DateTimeFormatter::try_new_unstable(&watch, prefs, field_set).map_err(|e| {
+        format!(
+            "the data blob has no date and time data for {} in the {} calendar: {e}",
+            request.data_locale, request.calendar
+        )
+    })?;
+    let formatter = if watch.decimal() {
+        formatter
+    } else {
+        with_decimal_formatter(data, prefs, field_set, formatter)?
+    };
+    // The pattern does not depend on the instant for these field sets.
+    let sample = zoned_utc(Time::try_new(0, 0, 0, 0).map_err(|e| e.to_string())?);
+    let pattern = formatter.format(&sample).pattern().to_string();
+    Ok((field_set, formatter, pattern))
+}
+
+/// A text width as a UTS 35 field length: 3 abbreviated, 4 wide, 5 narrow.
+fn text_width(option: &str) -> Option<usize> {
+    match option {
+        "short" => Some(3),
+        "long" => Some(4),
+        "narrow" => Some(5),
+        _ => None,
+    }
+}
+
+/// The text width of a pattern field; None for a numeric one.
+fn text_width_of(symbol: char, count: usize) -> Option<usize> {
+    match (symbol, count) {
+        ('M' | 'L' | 'c' | 'e', 1 | 2) => None,
+        (_, 1..=3) => Some(3),
+        (_, 4) => Some(4),
+        (_, 5) => Some(5),
+        // 'EEEEEE', CLDR's short weekday, reads as abbreviated.
+        _ => Some(3),
+    }
+}
+
+/// Whether a pattern's month reads as a name: a text field, or a number
+/// with a word after it, as ja and zh write every month ("M月").
+fn month_reads_as_text(pattern: &str) -> Option<bool> {
+    let (_, count, rest) = pattern_run(pattern, &['M', 'L'])?;
+    if count > 2 {
+        return Some(true);
+    }
+    Some(
+        rest.chars()
+            .find(|c| *c != '\'')
+            .is_some_and(char::is_alphabetic),
+    )
+}
+
+/// The first field of a UTS 35 pattern with one of these symbols, outside
+/// quotes: its symbol, its length and the pattern after it.
+fn pattern_run<'a>(pattern: &'a str, symbols: &[char]) -> Option<(char, usize, &'a str)> {
+    let mut quoted = false;
+    let mut chars = pattern.char_indices().peekable();
+    while let Some((_, c)) = chars.next() {
+        if c == '\'' {
+            quoted = !quoted;
+        }
+        if quoted || !symbols.contains(&c) {
+            continue;
+        }
+        let mut n = 1;
+        while chars.peek().is_some_and(|(_, next)| *next == c) {
+            chars.next();
+            n += 1;
+        }
+        let rest = chars.peek().map_or("", |(at, _)| &pattern[*at..]);
+        return Some((c, n, rest));
+    }
+    None
+}
+
+/// The names of a weekday, month or era in the width the pattern writes and
+/// in the width asked, over the Gregorian calendar's (weekday names are the
+/// same in every calendar).
+fn renames(
+    data: &IntlData,
+    prefs: DateTimeFormatterPreferences,
+    symbol: char,
+    count: usize,
+    asked: usize,
+    key: &str,
+) -> Vec<(String, String)> {
+    let symbol = if key == "weekday" && symbol == 'e' {
+        'E'
+    } else {
+        symbol
+    };
+    let parse = |n: usize| {
+        std::iter::repeat_n(symbol, n)
+            .collect::<String>()
+            .parse::<DateTimePattern>()
+            .ok()
+    };
+    let (Some(from), Some(to)) = (parse(count), parse(asked)) else {
+        return Vec::new();
+    };
+    let samples: Vec<Date<Gregorian>> = match key {
+        // 2026-01-05 is a Monday.
+        "weekday" => (5..12)
+            .filter_map(|d| Date::try_new_gregorian(2026, 1, d).ok())
+            .collect(),
+        "month" => (1..=12)
+            .filter_map(|m| Date::try_new_gregorian(2026, m, 15).ok())
+            .collect(),
+        _ => [2026, -99]
+            .into_iter()
+            .filter_map(|y| Date::try_new_gregorian(y, 6, 15).ok())
+            .collect(),
+    };
+    let provider = data.provider();
+    // One width per name kind fits in a names object: one object per width.
+    let names = |pattern: &DateTimePattern| -> Option<Vec<String>> {
+        let mut names =
+            FixedCalendarDateTimeNames::<Gregorian, DateFieldSet>::new_without_number_formatting(
+                prefs,
+            );
+        let formatter = names.load_for_pattern(&provider, pattern).ok()?;
+        samples
+            .iter()
+            .map(|date| {
+                formatter
+                    .format(date)
+                    .try_write_to_string()
+                    .ok()
+                    .map(|s| s.into_owned())
+            })
+            .collect()
+    };
+    let (Some(from), Some(to)) = (names(&from), names(&to)) else {
+        return Vec::new();
+    };
+    from.into_iter()
+        .zip(to)
+        .filter(|(from, to)| from != to)
+        .collect()
 }
 
 /// The formatter with a decimal formatter, which ICU4X 2.4 leaves out for
@@ -665,6 +1091,10 @@ fn adjust(format: &Fixups, parts: Vec<Part>, start: Time, end: Time) -> Vec<Part
                 dropped = true;
                 continue;
             }
+            "second" if format.strip_second => {
+                dropped = true;
+                continue;
+            }
             "dayPeriod" if format.strip_hour && format.day_period.is_none() => {
                 dropped = true;
                 continue;
@@ -684,6 +1114,16 @@ fn adjust(format: &Fixups, parts: Vec<Part>, start: Time, end: Time) -> Vec<Part
             {
                 text = text[first.len_utf8()..].to_string();
             }
+        }
+        if format.two_digit.contains(&kind) {
+            text = two_digits(&text, format.zero);
+        }
+        if let Some((.., to)) = format
+            .names
+            .iter()
+            .find(|(k, from, _)| *k == kind && *from == text)
+        {
+            text = to.clone();
         }
         if kind == "literal" && dropped {
             match out.last_mut() {
@@ -723,6 +1163,9 @@ pub(crate) fn format_to_parts(
     epoch_ms: f64,
 ) -> Result<Vec<Part>, String> {
     let (input, _) = local_time(data, zone, epoch_ms)?;
+    if let Some(picked) = &format.picked {
+        return picked.parts(&input, &format.formatter);
+    }
     let mut sink = Collector::default();
     let formatted = format.formatter.format(&input);
     formatted
@@ -760,6 +1203,13 @@ pub(crate) fn format_range_to_parts(
     };
     let (start, start_offset) = local_time(data, zone, x)?;
     let (mut end, end_offset) = local_time(data, zone, y)?;
+    // Two dates the format writes alike are one date, as the format writes it.
+    if let Some(picked) = &format.picked {
+        let left = picked.parts(&start, &format.formatter)?;
+        if left == picked.parts(&end, &format.formatter)? {
+            return Ok(left.into_iter().map(|(k, v, _)| (k, v, "shared")).collect());
+        }
+    }
     // ICU4X compares the zone with its name timestamp, so two instants in
     // one zone never share a range pattern; at the same offset the names are
     // the same.
@@ -938,6 +1388,21 @@ fn shared_sources(mut parts: Vec<Part>) -> Vec<Part> {
         };
     }
     parts
+}
+
+/// A number in the numbering system's digits as exactly two: padded, or
+/// its last two (a 2-digit year). Anything else, such as a signed year, is
+/// left as it is.
+fn two_digits(text: &str, zero: char) -> String {
+    let digit = |c: char| (u32::from(c).wrapping_sub(u32::from(zero))) < 10;
+    if !text.chars().all(digit) {
+        return text.to_string();
+    }
+    let digits: Vec<char> = text.chars().collect();
+    match digits.len() {
+        1 => [zero, digits[0]].iter().collect(),
+        n => digits[n.saturating_sub(2)..].iter().collect(),
+    }
 }
 
 /// "0" or "00" as 24 in the same digits.
@@ -1144,13 +1609,17 @@ mod tests {
         let en = DayPeriods::for_locale(&data, "en-GB", 3).expect("en names");
         assert_eq!(en.name(at(13, 30)), Some("in the afternoon"));
         assert_eq!(en.name(at(12, 0)), Some("noon"));
-        assert_eq!(en.name(at(0, 0)), Some("midnight"));
+        assert_eq!(en.name(at(0, 0)), Some("in the morning"));
         assert_eq!(en.name(at(0, 1)), Some("in the morning"));
         assert_eq!(en.name(at(22, 0)), Some("at night"));
         // ja's night2 runs past midnight, from 23:00 to 04:00.
         let ja = DayPeriods::for_locale(&data, "ja", 3).expect("ja names");
         assert_eq!(ja.name(at(2, 0)), ja.name(at(23, 30)));
         assert_ne!(ja.name(at(2, 0)), ja.name(at(20, 0)));
+        // zh-Hant names over zh's rules, not the root's am/pm.
+        let zh = DayPeriods::for_locale(&data, "zh-TW", 3).expect("zh-TW names");
+        assert_eq!(zh.name(at(20, 0)), Some("晚上"));
+        assert_eq!(zh.name(at(6, 0)), Some("清晨"));
     }
 
     #[test]
@@ -1166,9 +1635,12 @@ mod tests {
         let fixups = Fixups {
             hour_24: false,
             strip_hour: true,
+            strip_second: false,
             numeric_alone: None,
             zero: '0',
             day_period: None,
+            two_digit: Vec::new(),
+            names: Vec::new(),
         };
         let parts: Vec<Part> = vec![
             ("hour", "1".into(), "shared"),
@@ -1189,5 +1661,27 @@ mod tests {
         assert_eq!(twenty_four("0"), "24");
         assert_eq!(twenty_four("00"), "24");
         assert_eq!(twenty_four("٠"), "٢٤");
+    }
+
+    #[test]
+    fn two_digits_pad_or_keep_the_last_two() {
+        assert_eq!(two_digits("5", '0'), "05");
+        assert_eq!(two_digits("12", '0'), "12");
+        assert_eq!(two_digits("2026", '0'), "26");
+        assert_eq!(two_digits("٣", '٠'), "٠٣");
+        assert_eq!(two_digits("۱۴۰۴", '۰'), "۰۴");
+        // A signed year, or digits of another system, are left alone.
+        assert_eq!(two_digits("-500", '0'), "-500");
+        assert_eq!(two_digits("2026", '٠'), "2026");
+    }
+
+    #[test]
+    fn a_month_reads_as_text_when_spelled_or_suffixed() {
+        assert_eq!(month_reads_as_text("EEE, M/d/y"), Some(false));
+        assert_eq!(month_reads_as_text("y/MM/dd"), Some(false));
+        assert_eq!(month_reads_as_text("y. M. d."), Some(false));
+        assert_eq!(month_reads_as_text("EEE, MMM d, y"), Some(true));
+        assert_eq!(month_reads_as_text("y年M月d日"), Some(true));
+        assert_eq!(month_reads_as_text("'Mo' d"), None);
     }
 }

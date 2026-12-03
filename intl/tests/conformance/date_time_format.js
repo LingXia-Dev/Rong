@@ -482,9 +482,8 @@ const DTF_DATA = {
   'ru {"weekday":"short"}': [[{ vendor: 'apple' }, ['\u041f\u043d', 'weekday'], APPLE]],
   'cy {"month":"long","day":"numeric"}': [[{ cldrAtLeast: 49 }, ['5 Ionawr', 'day literal month'], 'CLDR 49 changed cy MMMMd to d MMMM']],
   'ko {"year":"numeric","month":"2-digit","day":"2-digit"}': [[{ cldrAtLeast: 49 }, ['2026/01/05', 'year literal month literal day'], 'CLDR 49 changed ko yMd to y/M/d']],
-  'mt {"year":"numeric","month":"2-digit","day":"2-digit"}': [[{ source: 'icu4x' }, ['01/05/2026', 'month literal day literal year'], 'CLDR\'s mt yMd is M/d/y (CLDR 44 to 49); ICU\'s mt data writes d/M/y']],
   'fa {"minute":"2-digit","second":"2-digit","fractionalSecondDigits":3}': [[{ source: 'icu4x' }, ['\u06f0\u06f4:\u06f0\u06f5\u066b\u06f6\u06f7\u06f8', 'minute literal second literal fractionalSecond'],
-    'best fit: ICU keeps the matched pattern\'s m, ICU4X widens it to the 2-digit asked for']],
+    'CLDR lists fa mmss as mm:ss, which V8\'s ICU does not pick']],
 };
 for (const [locale, options, want, types] of DTF_TABLE) {
   const name = locale + ' ' + JSON.stringify(options);

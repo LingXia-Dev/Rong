@@ -73,6 +73,30 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   the system ICU first. Before, the process environment won: a bare `CST`
   resolved to US Central, so 02:05 UTC printed as 20:05 on a device set to
   Asia/Shanghai.
+- `Intl.DateTimeFormat` writes each date component in the style asked for.
+  Before, the widest text field sized the whole pattern: `{weekday: 'short',
+  month: 'numeric', …}` wrote `Thu, Dec 3, 2026` (a month part of `Dec`,
+  `NaN` to `Number`), a 2-digit year wrote 2026, a narrow month or a weekday
+  of another width than the month took the month's width, and one 2-digit
+  field padded the others. Now the month's kind picks the pattern, as in
+  ICU's, and the weekday, era, month and 2-digit fields take their own
+  widths, in `format`, the parts, the ranges and `resolvedOptions()`.
+- `Intl.DateTimeFormat` in the Gregorian calendar picks its pattern for a
+  set of components from CLDR's availableFormats, as ICU's pattern generator
+  does for V8 and JavaScriptCore: de `{year, month: '2-digit', day:
+  '2-digit'}` writes `05.01.2026` and `{year, month, day}` `5.1.2026`, a long
+  month with a time takes the locale's "at" glue, and a field the locale
+  lists no pattern for is appended as CLDR says. Before, ICU4X sized its own
+  patterns by length (de wrote `05.01.26` for both).
+- `dateStyle` and `timeStyle` in the Gregorian calendar write CLDR's style
+  patterns and glue, as ICU: ko `2026. 7. 4.` (was `2026/7/4`), ja
+  `8時00分00秒`, pt-BR `4 de jul. de 2026, 14:00`; an `hourCycle` other than
+  the pattern's regenerates it from its skeleton, as V8 (ja long with h12
+  writes `2026/1/5 午前11:02`).
+- The flexible day period (`dayPeriod`, CLDR's `B`) writes no "midnight",
+  names noon by the hour and minutes the pattern shows (es `{dayPeriod}` at
+  12:46 is `del mediodía`), and zh-Hant uses zh's rules: zh-TW wrote am/pm
+  (`上午`, `下午`) in place of `凌晨`, `中午` and `晚上`.
 
 ### JSVM
 

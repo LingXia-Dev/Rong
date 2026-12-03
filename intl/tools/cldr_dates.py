@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Generates src/cldr_dates.rs: the CLDR date data ICU4X's data does not
 carry yet: each region's hour cycles (timeData: the preferred one, and the
-first 12-hour one it allows), and the flexible day periods (`B`: "in the
-afternoon"), their rules per language and their names per locale.
+first 12-hour one it allows), the flexible day periods (`B`: "in the
+afternoon"), their rules per language and their names per locale, and the
+Gregorian patterns a date-time pattern generator picks from (ICU4X derives
+its patterns from lengths, not from CLDR's availableFormats).
 
 The CLDR release is cldr_numbers.py's, which checks it against ICU4X's.
 Only entries that change a lookup are kept, as there.
@@ -29,6 +31,11 @@ OUT = CRATE / "src" / "cldr_dates.rs"
 PERIODS = ("midnight", "noon", "morning1", "morning2", "afternoon1", "afternoon2",
            "evening1", "evening2", "night1", "night2", "am", "pm")
 CYCLES = {"H": "h23", "h": "h12", "K": "h11", "k": "h24"}
+STYLES = ("full", "long", "medium", "short")
+# Skeleton fields no ECMA-402 option asks for: quarters, weeks, day of year.
+UNASKED = set("QqwWDFgrUu")
+APPEND = ("Era", "Year", "Month", "Day-Of-Week", "Day", "Hour", "Minute", "Second", "Timezone")
+FIELDS = ("era", "year", "month", "weekday", "day", "hour", "minute", "second", "zone")
 
 
 def fetch(url):
@@ -49,20 +56,58 @@ def load():
         time_data = supplemental("timeData")["timeData"]
         rules = supplemental("dayPeriods")["dayPeriodRuleSet"]
         parents = supplemental("parentLocales")["parentLocales"]["parentLocale"]
-    names = {}
+    names, patterns, fields = {}, {}, {}
     with package("cldr-dates-full") as tar:
         for member in tar.getmembers():
             parts = member.name.split("/")
-            if len(parts) == 4 and parts[1] == "main" and parts[3] == "ca-gregorian.json":
-                locale = parts[2]
-                data = json.load(tar.extractfile(member))
-                periods = data["main"][locale]["dates"]["calendars"]["gregorian"]["dayPeriods"]["format"]
-                names[locale] = tuple(
-                    (p, periods["narrow"].get(p), periods["abbreviated"].get(p), periods["wide"].get(p))
-                    for p in PERIODS
-                    if p in periods["wide"]
-                )
-    return time_data, rules, parents, names
+            if len(parts) != 4 or parts[1] != "main":
+                continue
+            locale = parts[2]
+            if parts[3] == "dateFields.json":
+                data = json.load(tar.extractfile(member))["main"][locale]["dates"]["fields"]
+                fields[locale] = {f: data[f]["displayName"] for f in FIELDS if f in data}
+            if parts[3] != "ca-gregorian.json":
+                continue
+            gregorian = json.load(tar.extractfile(member))["main"][locale]["dates"]["calendars"]["gregorian"]
+            periods = gregorian["dayPeriods"]["format"]
+            names[locale] = tuple(
+                (p, periods["narrow"].get(p), periods["abbreviated"].get(p), periods["wide"].get(p))
+                for p in PERIODS
+                if p in periods["wide"]
+            )
+            patterns[locale] = gregorian_patterns(gregorian)
+    for locale, named in fields.items():
+        if locale in patterns:
+            patterns[locale].update({"n:" + f: v for f, v in named.items()})
+    return time_data, rules, parents, names, patterns
+
+
+def gregorian_patterns(gregorian):
+    """A locale's Gregorian patterns by key: `d:`, `t:` the date and time
+    styles, `g:` and `@:` the date-time glue (plain and "at"), `i:` the
+    append items, and availableFormats by skeleton."""
+    text = lambda v: v if isinstance(v, str) else v["_value"]
+    out = {}
+    for style in STYLES:
+        out["d:" + style] = text(gregorian["dateFormats"][style])
+        out["t:" + style] = text(gregorian["timeFormats"][style])
+        out["g:" + style] = text(gregorian["dateTimeFormats"][style])
+        at = gregorian.get("dateTimeFormats-atTime", {}).get("standard", {}).get(style)
+        if at:
+            out["@:" + style] = text(at)
+    items = gregorian["dateTimeFormats"]["appendItems"]
+    out.update({"i:" + k: items[k] for k in APPEND if k in items})
+    for skeleton, pattern in gregorian["dateTimeFormats"]["availableFormats"].items():
+        if "-alt-" in skeleton:
+            continue
+        if "-count-" in skeleton:
+            # A count variant stands for its skeleton only as `other`.
+            if not skeleton.endswith("-count-other"):
+                continue
+            skeleton = skeleton.split("-count-")[0]
+        if UNASKED.isdisjoint(skeleton):
+            out[skeleton] = pattern
+    return out
 
 
 def minutes(text):
@@ -85,7 +130,7 @@ def rust(text):
 
 
 def generate():
-    time_data, rules, parents, names = load()
+    time_data, rules, parents, names, patterns = load()
 
     cycles = []
     for key, entry in sorted(time_data.items()):
@@ -159,7 +204,53 @@ def generate():
         "];",
         "",
     ]
+    lines += pattern_lines(patterns, parents)
     return "\n".join(lines)
+
+
+def pattern_lines(patterns, parents):
+    """GREGORIAN_PATTERNS: per locale, the entries its parent's do not hold
+    (CLDR's JSON is resolved: a locale holds all it inherits)."""
+    root = patterns.get("und") or patterns["root"]
+
+    def parent(locale):
+        while True:
+            locale = parents.get(locale) or (locale.rsplit("-", 1)[0] if "-" in locale else "und")
+            if locale in ("und", "root") or locale in patterns:
+                return patterns.get(locale, root)
+
+    kept = {}
+    for locale in sorted(patterns):
+        mine = patterns[locale]
+        if locale in ("und", "root"):
+            kept["und"] = mine
+            continue
+        above = parent(locale)
+        own = {k: v for k, v in mine.items() if above.get(k) != v}
+        if own:
+            kept[locale] = own
+    pool = sorted({x for entries in kept.values() for kv in entries.items() for x in kv})
+    at = {x: i for i, x in enumerate(pool)}
+    lines = [
+        "/// The keys and patterns GREGORIAN_PATTERNS points into.",
+        "pub(crate) static PATTERN_STRINGS: &[&str] = &[",
+        *[f"    {rust(x)}," for x in pool],
+        "];",
+        "",
+        "/// Each locale's Gregorian patterns, as (key, pattern) indexes into",
+        "/// PATTERN_STRINGS; an entry a locale shares with its ancestors is",
+        "/// theirs. Keys: `d:full` to `d:short` and `t:full` to `t:short`, the",
+        "/// date and time styles; `g:` and `@:` with a style, the date-time glue",
+        "/// (plain and \"at\"); `i:` with a field, its append item; `n:` with a",
+        "/// field, its display name; else an availableFormats skeleton. Sorted",
+        "/// by locale.",
+        "pub(crate) static GREGORIAN_PATTERNS: &[(&str, &[(u16, u16)])] = &[",
+    ]
+    for locale, entries in sorted(kept.items()):
+        body = ", ".join(f"({at[k]}, {at[v]})" for k, v in sorted(entries.items()))
+        lines.append(f'    ("{locale}", &[{body}]),')
+    lines += ["];", ""]
+    return lines
 
 
 def main():
