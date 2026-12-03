@@ -131,6 +131,10 @@ struct DayPeriods {
     names: &'static [DayPeriodName],
     /// 1 narrow, 2 short, 3 long.
     width: u8,
+    /// Whether the pattern writes minutes and seconds: ICU names noon by
+    /// the fields shown.
+    minutes: bool,
+    seconds: bool,
 }
 
 impl DayPeriods {
@@ -147,6 +151,10 @@ impl DayPeriods {
             })
         };
         let names = DAY_PERIOD_NAME_SETS[usize::from(find(DAY_PERIOD_NAMES)?)];
+        // Rules are per language, and zh-Hant's chain skips zh for the root's
+        // am/pm.
+        let language = parsed.id.language.as_str().to_string();
+        chain.insert(chain.len() - 1, language);
         let rules = chain.iter().find_map(|l| {
             DAY_PERIOD_RULES
                 .binary_search_by(|(k, _)| (*k).cmp(l.as_str()))
@@ -157,14 +165,26 @@ impl DayPeriods {
             rules,
             names,
             width,
+            minutes: true,
+            seconds: true,
         })
+    }
+
+    fn showing(self, pattern: &str) -> Self {
+        DayPeriods {
+            minutes: has_symbol(pattern, &['m']),
+            seconds: has_symbol(pattern, &['s']),
+            ..self
+        }
     }
 
     /// The name of the period a local time falls in: an `at` rule only at
     /// its exact minute, and never midnight's.
     fn name(&self, time: Time) -> Option<&'static str> {
         let minute = u16::from(time.hour.number()) * 60 + u16::from(time.minute.number());
-        let exact = time.second.number() == 0 && time.subsecond.number() == 0;
+        let exact = (!self.minutes || time.minute.number() == 0)
+            && (!self.seconds || time.second.number() == 0 && time.subsecond.number() == 0);
+        let hour = minute - u16::from(time.minute.number());
         let named = |period: &str| {
             self.names
                 .iter()
@@ -181,7 +201,7 @@ impl DayPeriods {
             .rules
             .iter()
             .filter(|(p, from, before)| {
-                from == before && exact && *from == minute && *p != "midnight"
+                from == before && exact && *from == hour && *p != "midnight"
             })
             .find_map(|(p, ..)| named(p));
         at.or_else(|| {
@@ -509,7 +529,7 @@ fn build(data: &IntlData, request: &Request) -> Result<Format, String> {
                 "short" => 2,
                 _ => 3,
             };
-            DayPeriods::for_locale(data, &request.data_locale, width)
+            DayPeriods::for_locale(data, &request.data_locale, width).map(|d| d.showing(&pattern))
         });
     if let Some(width) = component(request, "dayPeriod").filter(|_| day_period.is_some()) {
         fields.push(("dayPeriod", width.to_string()));
@@ -645,7 +665,8 @@ fn pick(
     names.load_for_pattern(&provider, &parsed).ok()?;
     let day_period = written
         .day_period
-        .and_then(|width| DayPeriods::for_locale(data, &request.data_locale, width));
+        .and_then(|width| DayPeriods::for_locale(data, &request.data_locale, width))
+        .map(|d| d.showing(&written.pattern));
     let picked = Picked {
         names,
         pattern: parsed,
@@ -1595,6 +1616,10 @@ mod tests {
         let ja = DayPeriods::for_locale(&data, "ja", 3).expect("ja names");
         assert_eq!(ja.name(at(2, 0)), ja.name(at(23, 30)));
         assert_ne!(ja.name(at(2, 0)), ja.name(at(20, 0)));
+        // zh-Hant names over zh's rules, not the root's am/pm.
+        let zh = DayPeriods::for_locale(&data, "zh-TW", 3).expect("zh-TW names");
+        assert_eq!(zh.name(at(20, 0)), Some("晚上"));
+        assert_eq!(zh.name(at(6, 0)), Some("清晨"));
     }
 
     #[test]
