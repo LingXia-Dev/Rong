@@ -39,11 +39,16 @@ const INSTANTS = {
   year9999: iso('9999-12-31T23:59:59.999Z'),
   bce: iso('-000500-06-15T12:00:00.000Z'),
 };
-const ZONES = ['UTC', 'America/New_York', 'Europe/Berlin', 'Asia/Shanghai', 'Asia/Kolkata',
+const ZONES = ['UTC', 'America/New_York', 'Europe/Berlin', 'Asia/Shanghai', 'Asia/Colombo',
   'Australia/Lord_Howe', 'America/Sao_Paulo', '+05:45'];
 const EVERYDAY = ['monday', 'december', 'midnight', 'noon', 'leapDay'];
 
-const parts = (list) => list.map((p) => (p.source ? [p.type, p.value, p.source] : [p.type, p.value]));
+const parts = (list) => list.map((p) => [p.type, p.value].concat(p.source ? [p.source] : []));
+// Browsers write the narrow no-break and thin spaces of CLDR's date and time
+// patterns as plain spaces (web compatibility); Node's ICU keeps them. The
+// fixtures hold what browsers show.
+const spaces = (s) => s.replace(/[\u202f\u2009]/g, ' ');
+const dateParts = (list) => parts(list).map(([type, value, ...source]) => [type, spaces(value), ...source]);
 const thrown = (e) => ({ throws: e.constructor.name });
 
 function run(fn) {
@@ -169,8 +174,8 @@ function dateTimeCase(locale, options, instants) {
     return {
       resolved: f.resolvedOptions(),
       outputs: inputs.map((i) => run(() => (Array.isArray(i)
-        ? parts(f.formatRangeToParts(INSTANTS[i[0]], INSTANTS[i[1]]))
-        : parts(f.formatToParts(INSTANTS[i]))))),
+        ? dateParts(f.formatRangeToParts(INSTANTS[i[0]], INSTANTS[i[1]]))
+        : dateParts(f.formatToParts(INSTANTS[i]))))),
     };
   });
   const values = inputs.map((i) => (Array.isArray(i) ? i.map((n) => INSTANTS[n]) : INSTANTS[i]));
@@ -320,11 +325,11 @@ function toLocaleCases() {
   }
   for (const locale of LOCALES) {
     for (const method of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
-      for (const options of [undefined, { timeZone: 'UTC' }, { timeZone: 'Asia/Kolkata', month: 'long', hour: 'numeric' }]) {
+      for (const options of [undefined, { timeZone: 'UTC' }, { timeZone: 'Asia/Colombo', month: 'long', hour: 'numeric' }]) {
         const id = `Date ${method} ${locale} ${JSON.stringify(options)}`;
         const t = INSTANTS.december;
         cases.push({ id, kind: 'date', method, locale, options, t,
-          want: run(() => ({ value: new Date(t)[method](locale, Object.assign({ timeZone: 'UTC' }, options)) })) });
+          want: run(() => ({ value: spaces(new Date(t)[method](locale, Object.assign({ timeZone: 'UTC' }, options))) })) });
       }
     }
     const id = `Number toLocaleString ${locale}`;
