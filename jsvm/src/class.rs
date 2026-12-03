@@ -389,6 +389,7 @@ unsafe extern "C" fn callable_wrapper_finalizer(
     finalize_data: *mut std::ffi::c_void,
     _finalize_hint: *mut std::ffi::c_void,
 ) {
+    let _busy = crate::scope::Busy::finalizing();
     if finalize_data.is_null() {
         return;
     }
@@ -423,6 +424,7 @@ unsafe extern "C" fn finalizer<JC>(
 ) where
     JC: JSClass<JSVMValue>,
 {
+    let _busy = crate::scope::Busy::finalizing();
     if !finalize_data.is_null() {
         let _ = unsafe { Box::from_raw(finalize_data as *mut std::cell::RefCell<JC>) };
     }
@@ -656,7 +658,7 @@ pub(crate) fn callable_instance_of(value: &JSVMValue, meta: &ClassMeta) -> bool 
 }
 
 pub(crate) fn cleanup_class_cache(env: jsvm::JSVM_Env) {
-    CLASS.with(|map| {
+    let _ = CLASS.try_with(|map| {
         let mut map = map.borrow_mut();
         let mut stale = Vec::new();
         for (constructor, info) in map.iter() {

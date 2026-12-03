@@ -25,8 +25,6 @@ thread_local! {
 
 pub(crate) struct JSVMContextInner {
     raw: jsvm::JSVM_Env,
-    env_scope: jsvm::JSVM_EnvScope,
-    handle_scope: jsvm::JSVM_HandleScope,
     runtime: Rc<JSVMRuntimeInner>,
     /// Shared ArrayBuffer memory the env views; released after the env is destroyed.
     shared: RefCell<Vec<rong_core::SharedBytes>>,
@@ -44,21 +42,25 @@ impl Drop for JSVMContextInner {
             return;
         }
 
-        CONTEXT_REGISTRY.with(|registry| {
+        let _ = CONTEXT_REGISTRY.try_with(|registry| {
             registry.borrow_mut().remove(&(self.raw as usize));
         });
 
-        unsafe {
-            crate::class::cleanup_class_cache(self.raw);
-            crate::runtime::clear_unhandled_rejections(self.raw);
-            if !self.handle_scope.is_null() {
-                jsvm::OH_JSVM_CloseHandleScope(self.raw, self.handle_scope);
+        // The last value of a context can go inside a finalizer or a call on
+        // another env; the env itself goes once the thread leaves the engine.
+        let raw = self.raw;
+        let runtime = self.runtime.clone();
+        let shared = std::mem::take(&mut *self.shared.borrow_mut());
+        crate::scope::when_idle(move || {
+            unsafe {
+                crate::class::cleanup_class_cache(raw);
+                crate::runtime::clear_unhandled_rejections(raw);
+                jsvm::OH_JSVM_DestroyEnv(raw);
             }
-            if !self.env_scope.is_null() {
-                jsvm::OH_JSVM_CloseEnvScope(self.raw, self.env_scope);
-            }
-            jsvm::OH_JSVM_DestroyEnv(self.raw);
-        }
+            // Shared memory the env viewed, then the VM, outlive the env.
+            drop(shared);
+            drop(runtime);
+        });
     }
 }
 
@@ -99,27 +101,16 @@ impl JSContextImpl for JSVMContext {
 
     fn new(runtime: &Self::Runtime) -> Self {
         let mut env: jsvm::JSVM_Env = ptr::null_mut();
-        let mut env_scope: jsvm::JSVM_EnvScope = ptr::null_mut();
-        let mut handle_scope: jsvm::JSVM_HandleScope = ptr::null_mut();
 
         unsafe {
-            let status = jsvm::OH_JSVM_CreateEnv(runtime.to_raw(), 0, ptr::null(), &mut env);
+            let status = {
+                let _busy = crate::scope::Busy::enter();
+                jsvm::OH_JSVM_CreateEnv(runtime.to_raw(), 0, ptr::null(), &mut env)
+            };
             if status != jsvm::JSVM_Status_JSVM_OK {
                 panic!("Failed to create Ark JS environment: {:?}", status);
             }
-
-            let status = jsvm::OH_JSVM_OpenEnvScope(env, &mut env_scope);
-            if status != jsvm::JSVM_Status_JSVM_OK {
-                jsvm::OH_JSVM_DestroyEnv(env);
-                panic!("Failed to open env scope: {:?}", status);
-            }
-
-            let status = jsvm::OH_JSVM_OpenHandleScope(env, &mut handle_scope);
-            if status != jsvm::JSVM_Status_JSVM_OK {
-                jsvm::OH_JSVM_CloseEnvScope(env, env_scope);
-                jsvm::OH_JSVM_DestroyEnv(env);
-                panic!("Failed to open handle scope: {:?}", status);
-            }
+            // The env is entered per operation (`OpScope`), never for its lifetime.
 
             // Store the VM pointer on the env so from_borrowed_raw can recover it
             let vm = runtime.to_raw();
@@ -127,8 +118,6 @@ impl JSContextImpl for JSVMContext {
 
             let inner = Rc::new(JSVMContextInner {
                 raw: env,
-                env_scope,
-                handle_scope,
                 runtime: runtime.inner.clone(),
                 shared: RefCell::new(Vec::new()),
             });
@@ -789,6 +778,7 @@ unsafe extern "C" fn deferred_wrapper_finalizer(
     finalize_data: *mut std::ffi::c_void,
     _finalize_hint: *mut std::ffi::c_void,
 ) {
+    let _busy = crate::scope::Busy::finalizing();
     if finalize_data.is_null() {
         return;
     }
