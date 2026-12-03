@@ -177,7 +177,8 @@ pub trait JSRuntimeImpl {
     ///   sizes its stack limit from the thread, and debug builds poll large
     ///   host futures on top of its frames.
     /// - A bigger stack is not free everywhere: JavaScriptCore on Windows
-    ///   gets about 100× slower on an 8 MiB thread.
+    ///   commits all of it, and walks it on every engine call made outside
+    ///   JavaScript and outside a [`crate::JSContext::handle_scope`].
     const THREAD_STACK_SIZE: Option<usize> = None;
 
     /// Creates JavaScript runtime.

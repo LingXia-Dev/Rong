@@ -549,6 +549,20 @@ RongJSCRunBytecodeResult rong_jsc_run_bytecode(
     return runValue(toRef(globalObject, result));
 }
 
+// Every C API call takes the VM's API lock, and on Windows each outermost
+// acquire and release moves the soft stack limit, so JSC touches every stack
+// page down to that limit (`preCommitStackMemory`): megabytes per call. Held
+// around a batch of calls, they nest and pay for it once.
+void rong_jsc_api_lock(JSContextRef ctx)
+{
+    toJS(ctx)->vm().apiLock().lock();
+}
+
+void rong_jsc_api_unlock(JSContextRef ctx)
+{
+    toJS(ctx)->vm().apiLock().unlock();
+}
+
 } // extern "C"
 
 #else  // !RONG_JSC_HAVE_PRIVATE_HEADERS
@@ -593,6 +607,10 @@ RongJSCRunBytecodeResult rong_jsc_run_bytecode(
     // effectively unreachable. Return NULL; the Rust layer maps that to an error.
     return { nullptr, 0, nullptr };
 }
+
+// Without the private headers each C API call locks for itself.
+void rong_jsc_api_lock(JSContextRef /*ctx*/) { }
+void rong_jsc_api_unlock(JSContextRef /*ctx*/) { }
 
 } // extern "C"
 

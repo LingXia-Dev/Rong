@@ -171,6 +171,24 @@ pub mod bytecode_bridge {
     }
 }
 
+/// The VM's API lock, held across a batch of C API calls (source backend).
+///
+/// Each C API call takes this lock; inside a held one, the calls nest and skip
+/// the outermost acquire and release, which on Windows touches every stack page
+/// down to the VM's soft stack limit. Releasing the outermost hold drains the
+/// microtask queue, as the return of an outermost call does.
+#[cfg(jsc_source)]
+pub mod api_lock {
+    unsafe extern "C" {
+        /// # Safety
+        /// `ctx` must be a valid context, used on the thread that calls this.
+        pub fn rong_jsc_api_lock(ctx: *mut crate::OpaqueJSContext);
+        /// # Safety
+        /// Balances one [`rong_jsc_api_lock`] on the same thread.
+        pub fn rong_jsc_api_unlock(ctx: *mut crate::OpaqueJSContext);
+    }
+}
+
 #[cfg(test)]
 mod test {
 
