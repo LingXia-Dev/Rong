@@ -407,6 +407,31 @@ impl Generator {
         glue.replace("{1}", &date).replace("{0}", &time)
     }
 
+    /// The pattern of a date and a time style, glued as ICU's
+    /// SimpleDateFormat glues them: the at-time glue where CLDR has one.
+    pub(crate) fn style(&self, date: Option<&str>, time: Option<&str>) -> Option<String> {
+        let get =
+            |kind: &str, style: &str| self.strings.get(format!("{kind}{style}").as_str()).copied();
+        let date_pattern = match date {
+            Some(style) => Some(get("d:", style)?),
+            None => None,
+        };
+        let time_pattern = match time {
+            Some(style) => Some(get("t:", style)?),
+            None => None,
+        };
+        let (Some(date_pattern), Some(time_pattern), Some(style)) =
+            (date_pattern, time_pattern, date)
+        else {
+            return date_pattern.or(time_pattern).map(str::to_string);
+        };
+        let glue = get("@:", style).or_else(|| get("g:", style))?;
+        Some(
+            glue.replace("{1}", date_pattern)
+                .replace("{0}", time_pattern),
+        )
+    }
+
     fn nearest(&self, request: &Skeleton, mask: u32) -> (&Entry, Distance) {
         let mut best: Option<(&Entry, Distance)> = None;
         for entry in &self.entries {
@@ -607,6 +632,19 @@ pub(crate) fn skeleton(components: &[(String, String)], hour: char) -> Vec<(char
     out
 }
 
+/// A pattern's skeleton as V8 regenerates a style for another hour cycle:
+/// the hour takes `hour`, day periods are dropped.
+pub(crate) fn style_skeleton(pattern: &str, hour: char) -> Vec<(char, usize)> {
+    items(pattern)
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Field('a' | 'b' | 'B', _) | Item::Literal(_) => None,
+            Item::Field('h' | 'H' | 'K' | 'k', n) => Some((hour, n)),
+            Item::Field(c, n) => Some((c, n)),
+        })
+        .collect()
+}
+
 /// V8's ReplaceHourCycleInPattern: every hour symbol becomes the cycle's,
 /// with a space after a day that runs into it.
 pub(crate) fn with_hour_cycle(pattern: &str, symbol: char) -> String {
@@ -747,6 +785,24 @@ mod tests {
         assert_eq!(
             best("en", &[('H', 1), ('m', 1), ('s', 1), ('S', 3)], 'h'),
             "HH:mm:ss.SSS"
+        );
+    }
+
+    #[test]
+    fn styles_take_the_at_time_glue_for_a_long_date() {
+        let en = Generator::new(&["en".to_string()]).unwrap();
+        assert_eq!(
+            en.style(Some("long"), Some("short")).unwrap(),
+            "MMMM d, y 'at' h:mm\u{202f}a"
+        );
+        assert_eq!(
+            en.style(Some("short"), Some("short")).unwrap(),
+            "M/d/yy, h:mm\u{202f}a"
+        );
+        let ja = Generator::new(&["ja".to_string()]).unwrap();
+        assert_eq!(
+            style_skeleton(&ja.style(Some("long"), Some("short")).unwrap(), 'h'),
+            [('y', 1), ('M', 1), ('d', 1), ('h', 1), ('m', 2)]
         );
     }
 

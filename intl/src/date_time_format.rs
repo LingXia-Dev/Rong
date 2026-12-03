@@ -558,14 +558,14 @@ fn build(data: &IntlData, request: &Request) -> Result<Format, String> {
     let zero = crate::number_format::SIMPLE_DIGITS
         .binary_search_by(|(n, _)| (*n).cmp(request.numbering_system.as_str()))
         .map_or('0', |at| crate::number_format::SIMPLE_DIGITS[at].1.digit(0));
-    let picked = if components && request.calendar == "gregory" {
+    let picked = if request.calendar == "gregory" {
         pick(data, request, prefs, &formatter, zero)
     } else {
         None
     };
     let fields = match &picked {
-        Some((_, pattern)) => pattern_fields(pattern),
-        None => fields,
+        Some((_, pattern)) if components => pattern_fields(pattern),
+        _ => fields,
     };
     Ok(Format {
         formatter,
@@ -618,8 +618,20 @@ fn pick(
     };
     let locale = request.data_locale.parse::<icu::locale::Locale>().ok()?;
     let generator = Generator::new(&data.fallback_chain(&locale))?;
-    let fields = date_pattern::skeleton(&request.components, hour);
-    let mut pattern = generator.best(&fields, default);
+    let styles = request.date_style.is_some() || request.time_style.is_some();
+    let mut pattern = if styles {
+        let style =
+            generator.style(request.date_style.as_deref(), request.time_style.as_deref())?;
+        // V8 regenerates a style whose hour is not the cycle's from its skeleton.
+        match chosen
+            .filter(|&c| pattern_run(&style, &['h', 'H', 'K', 'k']).is_some_and(|(s, ..)| s != c))
+        {
+            Some(_) => generator.best(&date_pattern::style_skeleton(&style, hour), default),
+            None => style,
+        }
+    } else {
+        generator.best(&date_pattern::skeleton(&request.components, hour), default)
+    };
     if let Some(chosen) = chosen {
         pattern = date_pattern::with_hour_cycle(&pattern, chosen);
     }
