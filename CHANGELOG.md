@@ -65,6 +65,14 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   the system ICU first. Before, the process environment won: a bare `CST`
   resolved to US Central, so 02:05 UTC printed as 20:05 on a device set to
   Asia/Shanghai.
+- `Intl.DateTimeFormat` writes each date component in the style asked for.
+  Before, the widest text field sized the whole pattern: `{weekday: 'short',
+  month: 'numeric', …}` wrote `Thu, Dec 3, 2026` (a month part of `Dec`,
+  `NaN` to `Number`), a 2-digit year wrote 2026, a narrow month or a weekday
+  of another width than the month took the month's width, and one 2-digit
+  field padded the others. Now the month's kind picks the pattern, as in
+  ICU's, and the weekday, era, month and 2-digit fields take their own
+  widths, in `format`, the parts, the ranges and `resolvedOptions()`.
 
 ### JSVM
 

@@ -127,3 +127,86 @@ only('rong', 'the reference reads select\'s value with ToNumber, from before ToI
 only('rong', 'the reference has no such bound', 'regression', 'a BigInt past 32767 digits is an infinity (implementation limit)', () => {
   assert.sameValue(new Intl.NumberFormat('en').format(10n ** 40000n), '\u221e');
 });
+
+// Each date field takes the style asked for, whatever the others ask: a short
+// weekday once spelled a numeric month ("Thu, Dec 3, 2026"). The expected
+// values are V8's; resolved is weekday, era, year, month, day.
+const DEC3 = Date.UTC(2026, 11, 3, 3, 2, 7);
+const JAN5 = Date.UTC(2026, 0, 5, 3, 2, 7);
+const HMS = { hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23' };
+const COMPONENT_STYLES = [
+  ['en-US', Object.assign({ weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric' }, HMS), DEC3,
+    'Thu, 12/3/2026, 11:02:07', 'weekday=Thu month=12 day=3 year=2026 hour=11 minute=02 second=07', 'short,,numeric,numeric,numeric'],
+  ['en-US', { weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric' }, DEC3,
+    'Thu, 12/3/2026', 'weekday=Thu month=12 day=3 year=2026', 'short,,numeric,numeric,numeric'],
+  ['en-US', { weekday: 'long', year: 'numeric', month: 'numeric', day: 'numeric' }, DEC3,
+    'Thursday, 12/3/2026', 'weekday=Thursday month=12 day=3 year=2026', 'long,,numeric,numeric,numeric'],
+  ['en-US', { weekday: 'narrow', year: 'numeric', month: '2-digit', day: '2-digit' }, JAN5,
+    'M, 01/05/2026', 'weekday=M month=01 day=05 year=2026', 'narrow,,numeric,2-digit,2-digit'],
+  ['en-US', { weekday: 'short', month: 'numeric', day: 'numeric' }, JAN5, 'Mon, 1/5', 'weekday=Mon month=1 day=5', 'short,,,numeric,numeric'],
+  ['en-US', { year: '2-digit', month: 'short', day: 'numeric' }, JAN5, 'Jan 5, 26', 'month=Jan day=5 year=26', ',,2-digit,short,numeric'],
+  ['en-US', { year: 'numeric', month: 'narrow', day: 'numeric' }, JAN5, 'J 5, 2026', 'month=J day=5 year=2026', ',,numeric,narrow,numeric'],
+  ['en-US', { weekday: 'short', year: 'numeric', month: 'long', day: 'numeric' }, JAN5,
+    'Mon, January 5, 2026', 'weekday=Mon month=January day=5 year=2026', 'short,,numeric,long,numeric'],
+  ['en-US', { era: 'long', year: 'numeric', month: 'short', day: 'numeric' }, JAN5,
+    'Jan 5, 2026 Anno Domini', 'month=Jan day=5 year=2026 era=Anno Domini', ',long,numeric,short,numeric'],
+  ['en-US', Object.assign({ month: '2-digit', day: '2-digit' }, HMS), JAN5,
+    '01/05, 11:02:07', 'month=01 day=05 hour=11 minute=02 second=07', ',,,2-digit,2-digit'],
+  ['de', Object.assign({ weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit' }, HMS), DEC3,
+    'Do., 03.12.2026, 11:02:07', 'weekday=Do. day=03 month=12 year=2026 hour=11 minute=02 second=07', 'short,,numeric,2-digit,2-digit',
+    ['Do. 03.12.2026, 11:02:07', 'weekday=Do. day=03 month=12 year=2026 hour=11 minute=02 second=07']],
+  ['de', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }, JAN5,
+    'Montag, 5. Januar 2026', 'weekday=Montag day=5 month=Januar year=2026', 'long,,numeric,long,numeric'],
+  ['de', { year: 'numeric', month: 'short', day: 'numeric' }, JAN5, '5. Jan. 2026', 'day=5 month=Jan. year=2026', ',,numeric,short,numeric'],
+  ['zh', Object.assign({ weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric' }, HMS), DEC3,
+    '2026/12/3周四 11:02:07', 'year=2026 month=12 day=3 weekday=周四 hour=11 minute=02 second=07', 'short,,numeric,numeric,numeric'],
+  ['zh', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }, JAN5,
+    '2026年1月5日星期一', 'year=2026 month=1 day=5 weekday=星期一', 'long,,numeric,numeric,numeric',
+    ['2026年1月5日 星期一', 'year=2026 month=1 day=5 weekday=星期一']],
+  ['zh', { year: '2-digit', month: '2-digit', day: '2-digit' }, JAN5, '26/01/05', 'year=26 month=01 day=05', ',,2-digit,2-digit,2-digit'],
+  ['ja', { weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit' }, JAN5,
+    '2026/01/05(月)', 'year=2026 month=01 day=05 weekday=月', 'short,,numeric,2-digit,2-digit'],
+  ['ja', { year: 'numeric', month: 'short', day: 'numeric' }, JAN5, '2026年1月5日', 'year=2026 month=1 day=5', ',,numeric,numeric,numeric'],
+  ['ar', { weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric' }, JAN5,
+    'الاثنين، 5\u200f/1\u200f/2026', 'weekday=الاثنين day=5 month=1 year=2026', 'short,,numeric,numeric,numeric',
+    ['اثنين، 5\u200f/1\u200f/2026', 'weekday=اثنين day=5 month=1 year=2026']],
+  ['ar', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }, JAN5,
+    'الاثنين، 5 يناير 2026', 'weekday=الاثنين day=5 month=يناير year=2026', 'long,,numeric,long,numeric',
+    ['الاثنين، 5 يناير، 2026', 'weekday=الاثنين day=5 month=يناير year=2026']],
+  ['ar-EG', { weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric' }, DEC3,
+    'الخميس، ٣\u200f/١٢\u200f/٢٠٢٦', 'weekday=الخميس day=٣ month=١٢ year=٢٠٢٦', 'short,,numeric,numeric,numeric',
+    ['خميس، ٣\u200f/١٢\u200f/٢٠٢٦', 'weekday=خميس day=٣ month=١٢ year=٢٠٢٦']],
+  ['ar-EG', { year: '2-digit', month: '2-digit', day: '2-digit' }, JAN5,
+    '٠٥\u200f/٠١\u200f/٢٦', 'day=٠٥ month=٠١ year=٢٦', ',,2-digit,2-digit,2-digit'],
+  ['hi-u-nu-deva', { weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric' }, JAN5,
+    'सोम, ५/१/२०२६', 'weekday=सोम day=५ month=१ year=२०२६', 'short,,numeric,numeric,numeric'],
+  ['fa', { year: '2-digit', month: '2-digit', day: '2-digit' }, JAN5, '۰۴/۱۰/۱۵', 'year=۰۴ month=۱۰ day=۱۵', ',,2-digit,2-digit,2-digit'],
+  ['fr', { weekday: 'long', year: 'numeric', month: 'short', day: 'numeric' }, JAN5,
+    'lundi 5 janv. 2026', 'weekday=lundi day=5 month=janv. year=2026', 'long,,numeric,short,numeric'],
+  ['ru', { weekday: 'short', year: 'numeric', month: 'long', day: 'numeric' }, JAN5,
+    'пн, 5 января 2026 г.', 'weekday=пн day=5 month=января year=2026', 'short,,numeric,long,numeric',
+    ['Пн, 5 января 2026 г.', 'weekday=Пн day=5 month=января year=2026']],
+];
+const APPLE_DATA = 'Apple\'s ICU carries its own CLDR data: weekday abbreviations, separators';
+for (const [locale, options, t, want, fields, resolved, apple] of COMPONENT_STYLES) {
+  const name = 'component styles hold together: ' + locale + ' ' + JSON.stringify(options);
+  const variants = apple ? [[{ vendor: 'apple' }, apple, APPLE_DATA]] : [];
+  dataTest('regression', name, [want, fields], variants, ([want, fields]) => {
+    const f = new Intl.DateTimeFormat(locale, Object.assign({ timeZone: 'Asia/Shanghai' }, options));
+    assert.sameValue(f.format(t), want);
+    const parts = f.formatToParts(t).filter((p) => p.type !== 'literal');
+    assert.sameValue(parts.map((p) => p.type + '=' + p.value).join(' '), fields);
+    const r = f.resolvedOptions();
+    assert.sameValue(['weekday', 'era', 'year', 'month', 'day'].map((k) => r[k] || '').join(','), resolved);
+  });
+}
+
+test('regression', 'a numeric month is a number in every part, for every date of a month', () => {
+  // A date picker keyed its days by Number(part.value): a spelled month read NaN.
+  const f = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric' });
+  for (let day = 1; day <= 31; day++) {
+    const parts = f.formatToParts(Date.UTC(2026, 11, day));
+    const get = (type) => Number(parts.find((p) => p.type === type).value);
+    assert.sameValue([get('year'), get('month'), get('day')].join('-'), '2026-12-' + day);
+  }
+});
