@@ -1,4 +1,4 @@
-# rong_tz
+# rong_intl_tz
 
 Time zones for the `Intl` that RongJS provides on QuickJS: a zone's UTC offset
 at an instant, wall-clock fields to an instant with Temporal's default

@@ -3,7 +3,7 @@ members = [
     "core",
     "rong_macro",
     "quickjs", "quickjs/sys", "quickjs/jit",
-    "intl", "tz",
+    "intl", "intl/tz",
     "javascriptcore", "javascriptcore/sys",
     "jsvm", "jsvm/sys",
     "testing/rong_test",
@@ -46,7 +46,7 @@ rong_core = { path = "core"      , version = "0.8.0" }
 rong_quickjs = { path = "quickjs"      , version = "0.8.0" }
 rong_quickjs_sys = { path = "quickjs/sys"      , version = "0.7.0" }
 rong_intl = { path = "intl"      , version = "0.8.0" }
-rong_tz = { path = "tz"      , version = "0.8.0" }
+rong_intl_tz = { path = "intl/tz", version = "0.8.0" }
 rong_quickjs_jit = { path = "quickjs/jit"      , version = "0.8.0" }
 rong_jscore = { path = "javascriptcore"      , version = "0.8.0" }
 rong_jscore_sys = { path = "javascriptcore/sys"      , version = "0.6.1" }
