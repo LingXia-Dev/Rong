@@ -80,6 +80,15 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   month with a time takes the locale's "at" glue, and a field the locale
   lists no pattern for is appended as CLDR says. Before, ICU4X sized its own
   patterns by length (de wrote `05.01.26` for both).
+- `dateStyle` and `timeStyle` in the Gregorian calendar write CLDR's style
+  patterns and glue, as ICU: ko `2026. 7. 4.` (was `2026/7/4`), ja
+  `8時00分00秒`, pt-BR `4 de jul. de 2026, 14:00`; an `hourCycle` other than
+  the pattern's regenerates it from its skeleton, as V8 (ja long with h12
+  writes `2026/1/5 午前11:02`).
+- The flexible day period (`dayPeriod`, CLDR's `B`) writes no "midnight",
+  names noon by the hour and minutes the pattern shows (es `{dayPeriod}` at
+  12:46 is `del mediodía`), and zh-Hant uses zh's rules: zh-TW wrote am/pm
+  (`上午`, `下午`) in place of `凌晨`, `中午` and `晚上`.
 
 ### JSVM
 

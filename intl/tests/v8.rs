@@ -55,6 +55,7 @@ fn v8_answers_hold_on_rong_intl() -> Result<(), String> {
 
     let mut new = Vec::new();
     let mut listed = 0;
+    let mut held = std::collections::BTreeSet::new();
     for (api, fixture) in FIXTURES {
         let cases = JSObject::from_json_string(&ctx, fixture).map_err(|e| e.to_string())?;
         let differs: Vec<Vec<String>> = check
@@ -64,8 +65,10 @@ fn v8_answers_hold_on_rong_intl() -> Result<(), String> {
         for d in &differs {
             let key = format!("{api} | {} | {}", d[0], d[1]);
             *by_check.entry(d[1].clone()).or_default() += 1;
-            if known.remove(&key).is_some() {
+            // A check can differ in several fields; its key is listed once.
+            if known.remove(&key).is_some() || held.contains(&key) {
                 listed += 1;
+                held.insert(key);
             } else {
                 new.push(format!(
                     "{key:?}: {:?}",
