@@ -277,10 +277,10 @@ fn each_engine_reports_what_it_can() {
             not(feature = "primary-jsvm")
         )
     ));
-    let expected = if jscore && cfg!(feature = "jscore-source") {
+    let expected = if jscore && cfg!(any(feature = "jscore-source", feature = "jscore-rejection")) {
         RejectionEvents::UNHANDLED
     } else if jscore {
-        // Only private API on the system framework.
+        // Only private API on the system framework, behind `jscore-rejection`.
         RejectionEvents::NONE
     } else {
         RejectionEvents::ALL
