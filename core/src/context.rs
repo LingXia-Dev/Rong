@@ -972,8 +972,13 @@ impl<C: JSContextImpl> JSContext<C> {
     /// values kept in Rust survive. Inside one native call, the handles of
     /// every operation are otherwise freed only when that call returns, so a
     /// native function that does a large batch of work should run each
-    /// iteration in its own scope. Engines without handle scopes (QuickJS,
-    /// JavaScriptCore) just call `f`.
+    /// iteration in its own scope. QuickJS just calls `f`.
+    ///
+    /// Source-built JavaScriptCore (Windows, Linux) holds the VM's API lock
+    /// for the scope instead, so a batch of calls made from Rust is one VM
+    /// entry: on Windows each entry otherwise walks the thread's whole stack.
+    /// Promise jobs queued inside then run when the scope closes, as they do
+    /// when an outermost call returns.
     ///
     /// ```rust,no_run
     /// use rong_core::prelude::*;

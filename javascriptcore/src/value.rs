@@ -504,6 +504,27 @@ impl JSValueImpl for JSCValue {
     type RawValue = *const jsc::OpaqueJSValue;
     type Context = JSCContext;
 
+    /// Holds the VM's API lock for the scope, so its calls are one VM entry:
+    /// JavaScriptCore on Windows pays megabytes of stack touching per outermost
+    /// entry. Microtasks queued inside run when the scope closes.
+    #[cfg(jsc_source)]
+    fn in_handle_scope<R>(
+        ctx: &<Self::Context as JSContextImpl>::RawContext,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let _lock = ApiLock::hold(*ctx);
+        f()
+    }
+
+    #[cfg(jsc_source)]
+    fn in_new_handle_scope<R>(
+        ctx: &<Self::Context as JSContextImpl>::RawContext,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let _lock = ApiLock::hold(*ctx);
+        f()
+    }
+
     fn from_borrowed_raw(
         ctx: <Self::Context as JSContextImpl>::RawContext,
         value: Self::RawValue,
@@ -819,5 +840,27 @@ impl Clone for JSCValue {
         let mut cloned = JSCValue::new(self.ctx, self.value);
         cloned.value_type = self.value_type;
         cloned.protect()
+    }
+}
+
+/// One hold of the VM's API lock, released on drop (also on unwind).
+#[cfg(jsc_source)]
+struct ApiLock(*mut jsc::OpaqueJSContext);
+
+#[cfg(jsc_source)]
+impl ApiLock {
+    fn hold(ctx: *mut jsc::OpaqueJSContext) -> Option<Self> {
+        if ctx.is_null() {
+            return None;
+        }
+        unsafe { jsc::api_lock::rong_jsc_api_lock(ctx) };
+        Some(Self(ctx))
+    }
+}
+
+#[cfg(jsc_source)]
+impl Drop for ApiLock {
+    fn drop(&mut self) {
+        unsafe { jsc::api_lock::rong_jsc_api_unlock(self.0) };
     }
 }

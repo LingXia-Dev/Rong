@@ -337,3 +337,83 @@ fn handles_of_a_batch_in_one_native_call_stay_unless_scoped() -> Result<(), Stri
     }
     Ok(())
 }
+
+/// A scope leaves queued promise jobs as an outermost call does: an engine that
+/// runs them when that call returns runs them by the time the scope closes.
+#[test]
+fn a_scope_settles_its_jobs_as_an_outermost_call_does() -> Result<(), String> {
+    let rt = RongJS::runtime();
+    let ctx = rt.context();
+    let ran_after = |scoped: bool| -> Result<bool, String> {
+        let queue = || {
+            ctx.eval::<()>(Source::from_bytes(
+                "globalThis.ran = false; Promise.resolve().then(() => { globalThis.ran = true; });",
+            ))
+        };
+        if scoped {
+            ctx.handle_scope(queue)
+        } else {
+            queue()
+        }
+        .map_err(|e| describe(&ctx, &e))?;
+        let ran: bool = ctx.global().get("ran").map_err(|e| describe(&ctx, &e))?;
+        rt.run_pending_jobs();
+        Ok(ran)
+    };
+    let (unscoped, scoped) = (ran_after(false)?, ran_after(true)?);
+    if unscoped != scoped {
+        return Err(format!(
+            "a job queued by an outermost call had run: {unscoped}; inside a closed scope: {scoped}"
+        ));
+    }
+    Ok(())
+}
+
+/// A host reading a large array back from Rust, inside one scope, on a big
+/// thread stack: JavaScriptCore on Windows once paid a walk over megabytes of
+/// stack for each engine call (seconds for this read), and pays it once per
+/// scope now.
+#[test]
+fn a_scoped_bulk_read_on_a_big_stack_is_fast() -> Result<(), String> {
+    const VALUES: u32 = 40_000;
+    const LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| -> Result<std::time::Duration, String> {
+            let rt = RongJS::runtime();
+            let ctx = rt.context();
+            let values: JSArray = ctx
+                .eval(Source::from_bytes(format!(
+                    "Array.from({{length: {VALUES}}}, (_, i) => i % 2 ? i : 'v' + i)"
+                )))
+                .map_err(|e| describe(&ctx, &e))?;
+            let started = std::time::Instant::now();
+            let read = ctx.handle_scope(|| -> Result<u32, RongJSError> {
+                let mut read = 0;
+                for index in 0..values.len()? {
+                    let value = values.get_value(index)?;
+                    if value.is_number() || value.is_string() {
+                        read += 1;
+                    }
+                }
+                Ok(read)
+            });
+            let read = read.map_err(|e| describe(&ctx, &e))?;
+            if read != VALUES {
+                return Err(format!("read {read} of {VALUES} values"));
+            }
+            Ok(started.elapsed())
+        })
+        .map_err(|e| e.to_string())?
+        .join()
+        .map_err(|_| "the reading thread panicked".to_string())?
+        .and_then(|elapsed| {
+            log_line(&format!("{VALUES} values read in one scope: {elapsed:?}"));
+            if elapsed > LIMIT {
+                return Err(format!(
+                    "{VALUES} values took {elapsed:?} to read in one scope"
+                ));
+            }
+            Ok(())
+        })
+}
