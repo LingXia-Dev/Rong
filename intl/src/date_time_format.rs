@@ -161,7 +161,7 @@ impl DayPeriods {
     }
 
     /// The name of the period a local time falls in: an `at` rule only at
-    /// its exact minute.
+    /// its exact minute, and never midnight's.
     fn name(&self, time: Time) -> Option<&'static str> {
         let minute = u16::from(time.hour.number()) * 60 + u16::from(time.minute.number());
         let exact = time.second.number() == 0 && time.subsecond.number() == 0;
@@ -176,10 +176,13 @@ impl DayPeriods {
                 })
                 .filter(|n| !n.is_empty())
         };
+        // ICU writes no "midnight", which reads as either end of the day.
         let at = self
             .rules
             .iter()
-            .filter(|(_, from, before)| from == before && exact && *from == minute)
+            .filter(|(p, from, before)| {
+                from == before && exact && *from == minute && *p != "midnight"
+            })
             .find_map(|(p, ..)| named(p));
         at.or_else(|| {
             self.rules
@@ -1573,7 +1576,7 @@ mod tests {
         let en = DayPeriods::for_locale(&data, "en-GB", 3).expect("en names");
         assert_eq!(en.name(at(13, 30)), Some("in the afternoon"));
         assert_eq!(en.name(at(12, 0)), Some("noon"));
-        assert_eq!(en.name(at(0, 0)), Some("midnight"));
+        assert_eq!(en.name(at(0, 0)), Some("in the morning"));
         assert_eq!(en.name(at(0, 1)), Some("in the morning"));
         assert_eq!(en.name(at(22, 0)), Some("at night"));
         // ja's night2 runs past midnight, from 23:00 to 04:00.
