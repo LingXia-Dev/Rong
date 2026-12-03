@@ -32,7 +32,7 @@ CRATES=(
   "rong_core"
 
   "rong_quickjs_sys"
-  "rong_tz"
+  "rong_intl_tz"
   "rong_intl"
   "rong_quickjs_jit"
   "rong_jscore_sys"
@@ -82,7 +82,7 @@ CORE_CRATES=(
 
 ENGINE_CRATES=(
   "rong_quickjs_sys"
-  "rong_tz"
+  "rong_intl_tz"
   "rong_intl"
   "rong_quickjs_jit"
   "rong_jscore_sys"

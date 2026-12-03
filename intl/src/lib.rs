@@ -554,11 +554,15 @@ where
         "systemTimeZone",
         JSFunc::<E::Value>::new(ctx, move |own: JSContext<E::Context>| -> JSResult<String> {
             let state = state(&own)?;
-            let name = state.settings.get().time_zone.or_else(rong_tz::system_zone);
+            let name = state
+                .settings
+                .get()
+                .time_zone
+                .or_else(rong_intl_tz::system_zone);
             // UTC stands in for a host zone that cannot be read, never for
             // one that cannot be answered: that would give wrong offsets.
             let Some(name) = name else {
-                if !rong_tz::has_database() {
+                if !rong_intl_tz::has_database() {
                     return Err(no_database_error("the host's time zone"));
                 }
                 return Ok(String::from("UTC"));
@@ -672,14 +676,14 @@ fn state<C: JSContextImpl>(ctx: &JSContext<C>) -> JSResult<&IntlState> {
 /// A named zone with no tz database to answer it: an error naming the
 /// cause, not `Invalid time zone`.
 fn no_database(name: &str) -> JSResult<()> {
-    match rong_tz::canonical_zone(name) {
-        Err(rong_tz::TzError::NoDatabase(_)) => Err(no_database_error(name)),
+    match rong_intl_tz::canonical_zone(name) {
+        Err(rong_intl_tz::TzError::NoDatabase(_)) => Err(no_database_error(name)),
         _ => Ok(()),
     }
 }
 
 fn no_database_error(what: &str) -> rong_core::RongJSError {
-    bad(&rong_tz::TzError::NoDatabase(what.to_string()).to_string())
+    bad(&rong_intl_tz::TzError::NoDatabase(what.to_string()).to_string())
 }
 
 fn bad(message: &str) -> rong_core::RongJSError {

@@ -1,5 +1,5 @@
 [package]
-name = "rong_tz"
+name = "rong_intl_tz"
 version = "0.8.0"
 edition.workspace = true
 

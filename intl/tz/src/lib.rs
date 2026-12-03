@@ -299,7 +299,7 @@ impl Registry {
     }
 }
 
-/// Sets where rong_tz's one report (which database it chose) goes, such as
+/// Sets where rong_intl_tz's one report (which database it chose) goes, such as
 /// the host's device log. The first call wins; returns whether this one did.
 pub fn set_reporter(report: impl Fn(&str) + Send + Sync + 'static) -> bool {
     REPORTER.set(Box::new(report)).is_ok()
@@ -344,7 +344,7 @@ fn open_source(source: Source, skipped: &mut Vec<String>) -> Result<Database, Co
 }
 
 fn report_line(database: &Database, skipped: &[String]) -> String {
-    let mut line = format!("rong_tz: time zone database: {}", database.source);
+    let mut line = format!("rong_intl_tz: time zone database: {}", database.source);
     for note in skipped {
         line.push_str("; skipped ");
         line.push_str(note);

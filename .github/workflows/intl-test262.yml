@@ -4,7 +4,6 @@ on:
   pull_request:
     paths:
       - "intl/**"
-      - "tz/**"
       - "quickjs/src/intl.rs"
       - "jsvm/src/intl.rs"
       - ".github/workflows/intl-test262.yml"
