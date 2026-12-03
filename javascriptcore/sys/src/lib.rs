@@ -26,7 +26,7 @@ unsafe extern "C" {
 }
 
 // Unhandled-rejection callback from JSContextRefPrivate.h. Private on the
-// system framework, so only the source backend uses it.
+// system framework, so it is used there only with `rejection-spi`.
 unsafe extern "C" {
     pub fn JSGlobalContextSetUnhandledRejectionCallback(
         ctx: JSGlobalContextRef,

@@ -6,6 +6,14 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### JavaScriptCore
+
+- `jscore-rejection` on `rong` (`rejection-spi` on `rong_jscore`) reports
+  unhandled promise rejections on Apple's system framework too, through the
+  private `JSGlobalContextSetUnhandledRejectionCallback`. Off by default: App
+  Store review can reject private API, so enable it in builds that are not
+  shipped there (development, test).
+
 ### Functions
 
 - **Breaking:** a host function can be called again while a call of it is

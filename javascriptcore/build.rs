@@ -3,6 +3,7 @@ fn main() {
     // Declared so rustc's unexpected_cfgs lint stays quiet.
     println!("cargo:rustc-check-cfg=cfg(jsc_source)");
     println!("cargo:rustc-check-cfg=cfg(jsc_interrupt)");
+    println!("cargo:rustc-check-cfg=cfg(jsc_rejection)");
 
     // `rong_jscore_sys` (links = "jscore") publishes the backend it actually
     // linked via `cargo::metadata=backend=...`, surfaced to this build script as
@@ -22,6 +23,9 @@ fn main() {
     // feature so production iOS consumers can leave it out.
     if is_source || std::env::var_os("CARGO_FEATURE_INTERRUPT_SPI").is_some() {
         println!("cargo:rustc-cfg=jsc_interrupt");
+    }
+    if is_source || std::env::var_os("CARGO_FEATURE_REJECTION_SPI").is_some() {
+        println!("cargo:rustc-cfg=jsc_rejection");
     }
 
     println!("cargo:rerun-if-env-changed=DEP_JSCORE_WEBKIT_REVISION");

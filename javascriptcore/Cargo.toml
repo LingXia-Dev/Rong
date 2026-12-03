@@ -20,6 +20,10 @@ source = ["rong_jscore_sys/source", "interrupt-spi"]
 # System-framework consumers opt in because the header is private on iOS;
 # source builds enable this automatically.
 interrupt-spi = []
+# Unhandled promise rejection reports via JSGlobalContextSetUnhandledRejectionCallback
+# (JSContextRefPrivate.h). Opt-in on the system framework, where the header is private;
+# source builds enable this automatically.
+rejection-spi = []
 
 [dependencies]
 rong_jscore_sys = { workspace = true }
