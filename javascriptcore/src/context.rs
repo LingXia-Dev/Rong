@@ -46,17 +46,17 @@ impl JSContextImpl for JSCContext {
 
     // JavaScriptCore reports a promise still unhandled when its microtask
     // queue drains, and nothing about handlers added later. The system
-    // framework offers this only as private API, so only the source build
+    // framework offers this only as private API: on it, only `rejection-spi`
     // reports anything.
     fn rejection_events(&self) -> rong_core::RejectionEvents {
-        if cfg!(jsc_source) {
+        if cfg!(jsc_rejection) {
             rong_core::RejectionEvents::UNHANDLED
         } else {
             rong_core::RejectionEvents::NONE
         }
     }
 
-    #[cfg(jsc_source)]
+    #[cfg(jsc_rejection)]
     fn install_rejection_hook(ctx: &rong_core::JSContext<Self>) -> rong_core::JSResult<()> {
         use rong_core::rejection::{self, RejectionHook};
         type Value = rong_core::JSValue<JSCValue>;

@@ -182,6 +182,9 @@ jscore-source = ["jscore", "rong_jscore/source"]
 # Opt in when linking Apple's system framework; source builds do not need this
 # extra feature. See rong_jscore's App Store caveat.
 jscore-interrupt = ["jscore", "rong_jscore/interrupt-spi"]
+# Opt in when linking Apple's system framework to report unhandled promise
+# rejections; source builds always do. Same App Store caveat.
+jscore-rejection = ["jscore", "rong_jscore/rejection-spi"]
 jsvm = ["dep:rong_jsvm"]
 # Engine features are additive. The root aliases (`rong::JSContext`, ...),
 # `#[js_class]` and module crates bind one primary engine: jscore, else jsvm,

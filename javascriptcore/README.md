@@ -12,6 +12,9 @@ This crate provides the JavaScriptCore (JSC) backend for RongJS.
 - Interruption: source/JSCOnly builds always enable execution preemption;
   system-framework builds opt in with `jscore-interrupt` on `rong` (or
   `interrupt-spi` on this crate).
+- Unhandled rejections: source/JSCOnly builds always report them to
+  `JSContext::set_rejection_tracker`; system-framework builds opt in with
+  `jscore-rejection` on `rong` (or `rejection-spi` on this crate).
 - Memory statistics: source/JSCOnly builds report `Some(MemoryUsage)` from
   `JSRuntime::memory_usage` via `JSGetMemoryUsageStatistics` (heap size,
   capacity, extra memory, and object count); Apple's system
