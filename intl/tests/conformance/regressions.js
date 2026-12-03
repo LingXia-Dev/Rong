@@ -144,7 +144,8 @@ const COMPONENT_STYLES = [
   ['en-US', { weekday: 'narrow', year: 'numeric', month: '2-digit', day: '2-digit' }, JAN5,
     'M, 01/05/2026', 'weekday=M month=01 day=05 year=2026', 'narrow,,numeric,2-digit,2-digit'],
   ['en-US', { weekday: 'short', month: 'numeric', day: 'numeric' }, JAN5, 'Mon, 1/5', 'weekday=Mon month=1 day=5', 'short,,,numeric,numeric'],
-  ['en-US', { year: '2-digit', month: 'short', day: 'numeric' }, JAN5, 'Jan 5, 26', 'month=Jan day=5 year=26', ',,2-digit,short,numeric'],
+  ['en-US', { year: '2-digit', month: 'short', day: 'numeric' }, JAN5, 'Jan 5, 26', 'month=Jan day=5 year=26', ',,2-digit,short,numeric',
+    undefined, [{ cldrAtLeast: 49 }, ['Jan 5, \u201926', 'month=Jan day=5 year=26'], 'CLDR 49 gave en yyMMMd an apostrophe: MMM d, \u2019yy']],
   ['en-US', { year: 'numeric', month: 'narrow', day: 'numeric' }, JAN5, 'J 5, 2026', 'month=J day=5 year=2026', ',,numeric,narrow,numeric'],
   ['en-US', { weekday: 'short', year: 'numeric', month: 'long', day: 'numeric' }, JAN5,
     'Mon, January 5, 2026', 'weekday=Mon month=January day=5 year=2026', 'short,,numeric,long,numeric'],
@@ -167,10 +168,11 @@ const COMPONENT_STYLES = [
   ['ja', { weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit' }, JAN5,
     '2026/01/05(月)', 'year=2026 month=01 day=05 weekday=月', 'short,,numeric,2-digit,2-digit'],
   ['ja', { year: 'numeric', month: 'short', day: 'numeric' }, JAN5, '2026年1月5日', 'year=2026 month=1 day=5', ',,numeric,numeric,numeric'],
-  ['ar', { weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric' }, JAN5,
+  // Older CLDR writes ar in Arabic-Indic digits by default.
+  ['ar-u-nu-latn', { weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric' }, JAN5,
     'الاثنين، 5\u200f/1\u200f/2026', 'weekday=الاثنين day=5 month=1 year=2026', 'short,,numeric,numeric,numeric',
     ['اثنين، 5\u200f/1\u200f/2026', 'weekday=اثنين day=5 month=1 year=2026']],
-  ['ar', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }, JAN5,
+  ['ar-u-nu-latn', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }, JAN5,
     'الاثنين، 5 يناير 2026', 'weekday=الاثنين day=5 month=يناير year=2026', 'long,,numeric,long,numeric',
     ['الاثنين، 5 يناير، 2026', 'weekday=الاثنين day=5 month=يناير year=2026']],
   ['ar-EG', { weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric' }, DEC3,
@@ -188,9 +190,9 @@ const COMPONENT_STYLES = [
     ['Пн, 5 января 2026 г.', 'weekday=Пн day=5 month=января year=2026']],
 ];
 const APPLE_DATA = 'Apple\'s ICU carries its own CLDR data: weekday abbreviations, separators';
-for (const [locale, options, t, want, fields, resolved, apple] of COMPONENT_STYLES) {
+for (const [locale, options, t, want, fields, resolved, apple, other] of COMPONENT_STYLES) {
   const name = 'component styles hold together: ' + locale + ' ' + JSON.stringify(options);
-  const variants = apple ? [[{ vendor: 'apple' }, apple, APPLE_DATA]] : [];
+  const variants = (apple ? [[{ vendor: 'apple' }, apple, APPLE_DATA]] : []).concat(other ? [other] : []);
   dataTest('regression', name, [want, fields], variants, ([want, fields]) => {
     const f = new Intl.DateTimeFormat(locale, Object.assign({ timeZone: 'Asia/Shanghai' }, options));
     assert.sameValue(f.format(t), want);

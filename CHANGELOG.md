@@ -73,6 +73,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   field padded the others. Now the month's kind picks the pattern, as in
   ICU's, and the weekday, era, month and 2-digit fields take their own
   widths, in `format`, the parts, the ranges and `resolvedOptions()`.
+- `Intl.DateTimeFormat` in the Gregorian calendar picks its pattern for a
+  set of components from CLDR's availableFormats, as ICU's pattern generator
+  does for V8 and JavaScriptCore: de `{year, month: '2-digit', day:
+  '2-digit'}` writes `05.01.2026` and `{year, month, day}` `5.1.2026`, a long
+  month with a time takes the locale's "at" glue, and a field the locale
+  lists no pattern for is appended as CLDR says. Before, ICU4X sized its own
+  patterns by length (de wrote `05.01.26` for both).
 
 ### JSVM
 

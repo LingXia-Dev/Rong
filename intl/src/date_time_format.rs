@@ -8,6 +8,7 @@ use crate::cldr_dates::{
     HOUR_CYCLES,
 };
 use crate::data::IntlData;
+use crate::date_pattern::{self, Generator};
 use crate::date_range::{self, Watch};
 use icu::calendar::types::RataDie;
 use icu::calendar::{Date, Gregorian, Iso};
@@ -76,6 +77,18 @@ pub(crate) struct Format {
     pub fields: Vec<(&'static str, String)>,
     /// What the parts need that ICU4X cannot write.
     fixups: Fixups,
+    /// The Gregorian pattern ICU's generator picks for components, which
+    /// formats in place of `formatter` (ranges stay on ICU4X's).
+    picked: Option<Picked>,
+}
+
+/// A pattern picked from CLDR's availableFormats and the names it writes.
+struct Picked {
+    names: FixedCalendarDateTimeNames<Gregorian, CompositeFieldSet>,
+    pattern: DateTimePattern,
+    fixups: Fixups,
+    /// The pattern has a zone, which `Format::formatter` writes.
+    zone: bool,
 }
 
 /// A range formatter, built on first use.
@@ -95,6 +108,8 @@ struct Fixups {
     /// The hour ICU4X adds to minutes, seconds or a lone day period, which
     /// the request did not ask for: taken out of the parts.
     strip_hour: bool,
+    /// The seconds written only to carry a fraction asked without them.
+    strip_second: bool,
     /// A lone minute or second asked as numeric, which ICU4X writes
     /// 2-digit.
     numeric_alone: Option<&'static str>,
@@ -537,6 +552,18 @@ fn build(data: &IntlData, request: &Request) -> Result<Format, String> {
             }
         }
     }
+    let zero = crate::number_format::SIMPLE_DIGITS
+        .binary_search_by(|(n, _)| (*n).cmp(request.numbering_system.as_str()))
+        .map_or('0', |at| crate::number_format::SIMPLE_DIGITS[at].1.digit(0));
+    let picked = if components && request.calendar == "gregory" {
+        pick(data, request, prefs, &formatter, zero)
+    } else {
+        None
+    };
+    let fields = match &picked {
+        Some((_, pattern)) => pattern_fields(pattern),
+        None => fields,
+    };
     Ok(Format {
         formatter,
         prefs,
@@ -546,15 +573,151 @@ fn build(data: &IntlData, request: &Request) -> Result<Format, String> {
         fixups: Fixups {
             hour_24,
             strip_hour,
+            strip_second: false,
             numeric_alone,
-            zero: crate::number_format::SIMPLE_DIGITS
-                .binary_search_by(|(n, _)| (*n).cmp(request.numbering_system.as_str()))
-                .map_or('0', |at| crate::number_format::SIMPLE_DIGITS[at].1.digit(0)),
+            zero,
             day_period,
             two_digit,
             names,
         },
+        picked: picked.map(|(picked, _)| picked),
     })
+}
+
+/// The pattern ICU's generator picks for the components, V8's way, and the
+/// names to write it; None where ICU4X cannot write it.
+fn pick(
+    data: &IntlData,
+    request: &Request,
+    prefs: DateTimeFormatterPreferences,
+    formatter: &DateTimeFormatter<CompositeFieldSet>,
+    zero: char,
+) -> Option<(Picked, String)> {
+    let symbol = |hc: &str| match hc {
+        "h11" => 'K',
+        "h12" => 'h',
+        "h24" => 'k',
+        _ => 'H',
+    };
+    let [default, ..] = hour_cycles(data, &request.data_locale);
+    let default = symbol(default.as_str());
+    // V8 asks for `j` unless an hour cycle was chosen, then for h or H and
+    // moves the pattern to the cycle.
+    let chosen = request
+        .hour_cycle
+        .as_deref()
+        .map(symbol)
+        .filter(|s| *s != default);
+    let hour = match chosen {
+        Some('h' | 'K') => 'h',
+        Some(_) => 'H',
+        None => default,
+    };
+    let locale = request.data_locale.parse::<icu::locale::Locale>().ok()?;
+    let generator = Generator::new(&data.fallback_chain(&locale))?;
+    let fields = date_pattern::skeleton(&request.components, hour);
+    let mut pattern = generator.best(&fields, default);
+    if let Some(chosen) = chosen {
+        pattern = date_pattern::with_hour_cycle(&pattern, chosen);
+    }
+    let written = date_pattern::for_icu4x(&pattern);
+    let parsed = written.pattern.parse::<DateTimePattern>().ok()?;
+    let mut names =
+        FixedCalendarDateTimeNames::<Gregorian, CompositeFieldSet>::new_without_number_formatting(
+            prefs,
+        );
+    let provider = data.provider();
+    names.load_for_pattern(&provider, &parsed).ok()?;
+    let day_period = written
+        .day_period
+        .and_then(|width| DayPeriods::for_locale(data, &request.data_locale, width));
+    let picked = Picked {
+        names,
+        pattern: parsed,
+        fixups: Fixups {
+            hour_24: written.hour_24,
+            strip_hour: false,
+            strip_second: written.lone_fraction,
+            numeric_alone: None,
+            zero,
+            day_period,
+            two_digit: Vec::new(),
+            names: Vec::new(),
+        },
+        zone: written.zone,
+    };
+    // A field the names cannot write: ICU4X's own pattern instead.
+    let (sample, _) = local_time(data, "UTC", 1_767_225_600_000.0).ok()?;
+    if let Err(e) = picked.parts(&sample, formatter) {
+        log::debug!("rong_intl: {e}; using ICU4X's own pattern");
+        return None;
+    }
+    Some((picked, pattern))
+}
+
+impl Picked {
+    /// The parts; the zone's name is `formatter`'s.
+    fn parts(
+        &self,
+        input: &Input,
+        formatter: &DateTimeFormatter<CompositeFieldSet>,
+    ) -> Result<Vec<Part>, String> {
+        let mut sink = Collector::default();
+        let written = self
+            .names
+            .with_pattern_unchecked(&self.pattern)
+            .format(&gregorian(input))
+            .try_write_to_parts(&mut sink)
+            .map_err(|_| String::from("formatting failed"))?;
+        if written.is_err() || sink.has_error() {
+            return Err(format!(
+                "the data blob cannot write every field of {:?}",
+                self.pattern.to_string()
+            ));
+        }
+        let parts = adjust(&self.fixups, sink.parts(), input.time, input.time);
+        if !self.zone {
+            return Ok(parts);
+        }
+        let mut sink = Collector::default();
+        formatter
+            .format(input)
+            .write_to_parts(&mut sink)
+            .map_err(|_| String::from("formatting failed"))?;
+        let zone: String = sink
+            .parts()
+            .into_iter()
+            .filter(|(kind, ..)| *kind == "timeZoneName")
+            .map(|(_, text, _)| text)
+            .collect();
+        let mut out = Vec::with_capacity(parts.len() + 2);
+        for (kind, text, source) in parts {
+            if kind != "literal" || !text.contains(date_pattern::ZONE_MARK) {
+                out.push((kind, text, source));
+                continue;
+            }
+            for (i, piece) in text.split(date_pattern::ZONE_MARK).enumerate() {
+                if i > 0 {
+                    out.push(("timeZoneName", zone.clone(), source));
+                }
+                if !piece.is_empty() {
+                    out.push(("literal", piece.to_string(), source));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The input in the Gregorian calendar.
+fn gregorian(
+    input: &Input,
+) -> ZonedDateTime<Gregorian, icu::time::TimeZoneInfo<icu::time::zone::models::AtTime>> {
+    ZonedDateTime {
+        date: input.date.to_calendar(Gregorian),
+        time: input.time,
+        zone: input.zone,
+    }
 }
 
 /// A formatter for the request and the pattern it writes.
@@ -892,6 +1055,10 @@ fn adjust(format: &Fixups, parts: Vec<Part>, start: Time, end: Time) -> Vec<Part
                 dropped = true;
                 continue;
             }
+            "second" if format.strip_second => {
+                dropped = true;
+                continue;
+            }
             "dayPeriod" if format.strip_hour && format.day_period.is_none() => {
                 dropped = true;
                 continue;
@@ -960,6 +1127,9 @@ pub(crate) fn format_to_parts(
     epoch_ms: f64,
 ) -> Result<Vec<Part>, String> {
     let (input, _) = local_time(data, zone, epoch_ms)?;
+    if let Some(picked) = &format.picked {
+        return picked.parts(&input, &format.formatter);
+    }
     let mut sink = Collector::default();
     let formatted = format.formatter.format(&input);
     formatted
@@ -997,6 +1167,13 @@ pub(crate) fn format_range_to_parts(
     };
     let (start, start_offset) = local_time(data, zone, x)?;
     let (mut end, end_offset) = local_time(data, zone, y)?;
+    // Two dates the format writes alike are one date, as the format writes it.
+    if let Some(picked) = &format.picked {
+        let left = picked.parts(&start, &format.formatter)?;
+        if left == picked.parts(&end, &format.formatter)? {
+            return Ok(left.into_iter().map(|(k, v, _)| (k, v, "shared")).collect());
+        }
+    }
     // ICU4X compares the zone with its name timestamp, so two instants in
     // one zone never share a range pattern; at the same offset the names are
     // the same.
@@ -1418,6 +1595,7 @@ mod tests {
         let fixups = Fixups {
             hour_24: false,
             strip_hour: true,
+            strip_second: false,
             numeric_alone: None,
             zero: '0',
             day_period: None,
