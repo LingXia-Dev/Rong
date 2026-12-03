@@ -140,7 +140,7 @@ pub(crate) fn report_rejection(
 }
 
 pub(crate) fn clear_unhandled_rejections(env: jsvm::JSVM_Env) {
-    UNHANDLED_REJECTIONS.with(|v| {
+    let _ = UNHANDLED_REJECTIONS.try_with(|v| {
         let mut rejections = v.borrow_mut();
         let mut idx = 0;
         while idx < rejections.len() {
@@ -358,6 +358,7 @@ impl JSRuntimeImpl for JSVMRuntime {
     }
 
     fn run_pending_jobs(&self) -> i32 {
+        let _busy = crate::scope::Busy::enter();
         unsafe {
             let _ = jsvm::OH_JSVM_PerformMicrotaskCheckpoint(self.inner.raw);
         }
@@ -367,6 +368,7 @@ impl JSRuntimeImpl for JSVMRuntime {
     fn run_gc(&self) {
         // JSVM has no collect call; critical memory pressure runs a full GC.
         if let Some(env) = crate::context::any_env_of_vm(self.inner.raw) {
+            let _busy = crate::scope::Busy::enter();
             unsafe {
                 let _ = jsvm::OH_JSVM_MemoryPressureNotification(
                     env,

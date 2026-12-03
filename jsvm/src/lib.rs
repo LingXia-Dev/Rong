@@ -10,6 +10,10 @@
 //! the running one, and its handles stay until that native call returns. A
 //! native function doing a large batch of work should run each step in
 //! `JSContext::handle_scope`, which always opens its own scope.
+//!
+//! The outermost operation also enters its context and leaves it on return:
+//! no context stays entered, so contexts can be dropped in any order. Raw
+//! JSVM-API calls outside an operation belong in `JSContext::handle_scope`.
 
 #[cfg(target_env = "ohos")]
 mod class;

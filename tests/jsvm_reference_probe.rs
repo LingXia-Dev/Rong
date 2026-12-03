@@ -203,27 +203,30 @@ fn a_reference_holds_every_primitive_past_its_native_call() -> Result<(), String
     let mut report = format!("JSVM {info}");
     let mut ok = true;
     let made = made.borrow();
-    for (kind, (status, r)) in kinds().iter().zip(made.iter()) {
-        let read = match r {
-            Some(r) => unsafe {
-                let mut v: sys::JSVM_Value = ptr::null_mut();
-                let s = sys::OH_JSVM_GetReferenceValue(env, *r, &mut v);
-                let read = if s == sys::JSVM_Status_JSVM_OK && !v.is_null() {
-                    (kind.check)(env, v)
-                } else {
-                    format!("unreadable (status {s})")
-                };
-                sys::OH_JSVM_DeleteReference(env, *r);
-                read
-            },
-            None => "no reference".to_string(),
-        };
-        ok &= read == expected(kind.name);
-        report.push_str(&format!(
-            "; {}: reference status {status}, read back {read}",
-            kind.name
-        ));
-    }
+    // Raw reads outside any rong operation: enter the env and scope their handles.
+    ctx.handle_scope(|| {
+        for (kind, (status, r)) in kinds().iter().zip(made.iter()) {
+            let read = match r {
+                Some(r) => unsafe {
+                    let mut v: sys::JSVM_Value = ptr::null_mut();
+                    let s = sys::OH_JSVM_GetReferenceValue(env, *r, &mut v);
+                    let read = if s == sys::JSVM_Status_JSVM_OK && !v.is_null() {
+                        (kind.check)(env, v)
+                    } else {
+                        format!("unreadable (status {s})")
+                    };
+                    sys::OH_JSVM_DeleteReference(env, *r);
+                    read
+                },
+                None => "no reference".to_string(),
+            };
+            ok &= read == expected(kind.name);
+            report.push_str(&format!(
+                "; {}: reference status {status}, read back {read}",
+                kind.name
+            ));
+        }
+    });
     if made.len() != kinds().len() {
         ok = false;
         report.push_str("; probe did not run");
@@ -241,7 +244,8 @@ fn closing_a_scope_keeps_its_pending_exception() -> Result<(), String> {
     let rt = RongJS::runtime();
     let ctx = rt.context();
     let env: sys::JSVM_Env = *ctx.as_ref().as_raw();
-    unsafe {
+    // The probe opens its own inner scope; the outer one enters the env.
+    ctx.handle_scope(|| unsafe {
         let mut scope: sys::JSVM_HandleScope = ptr::null_mut();
         let open = sys::OH_JSVM_OpenHandleScope(env, &mut scope);
         if open != sys::JSVM_Status_JSVM_OK || scope.is_null() {
@@ -274,5 +278,5 @@ fn closing_a_scope_keeps_its_pending_exception() -> Result<(), String> {
         let ok =
             close == sys::JSVM_Status_JSVM_OK && pending && text.as_deref() == Some(THROWN_TEXT);
         if ok { Ok(()) } else { Err(report) }
-    }
+    })
 }

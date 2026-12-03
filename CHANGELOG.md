@@ -132,6 +132,14 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   stayed in the context's base scope for the context's life and kept what
   they named alive, so a loop of Rust-driven calls grew the heap without
   bound.
+- Contexts of one runtime can end in any order, and a context can end while
+  the engine runs. Each context stayed entered, with a handle scope open, for
+  its whole life; V8 keeps both as a stack, so a context dropped while a later
+  one lived aborted the process (`v8::Context::Exit(): Cannot exit non-entered
+  context`). The outermost operation on a context now enters it and leaves it
+  again. A context whose last value goes inside a finalizer or a call is
+  destroyed once the thread leaves the engine: destroying it inside a
+  collection freed what the collection still walked.
 - `JSRuntime::run_gc` runs a full collection.
 - Fatal, out-of-memory and refused-reference reports go to HiLog under the
   tag `Rong` instead of stderr, which a device does not collect.
