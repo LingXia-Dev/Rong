@@ -218,11 +218,18 @@ where
     /// Check if the object is an instance of the specified class
     pub fn instance_of<JC: JSClass<V>>(object: &JSObject<V>) -> bool {
         let context = object.context();
-        if let Ok(class) = Class::<V>::lookup::<JC>(&context) {
-            object.as_value().instance_of(class.0.into_value())
-        } else {
-            false
+        if let Ok(class) = Class::<V>::lookup::<JC>(&context)
+            && object.as_value().instance_of(class.0.into_value())
+        {
+            return true;
         }
+        // Each context registers its own class: an object made in another
+        // context of the runtime, such as a native function a promise job
+        // there calls, reaches here with the calling context.
+        context
+            .classes_elsewhere_in_runtime(TypeId::of::<JC>())
+            .into_iter()
+            .any(|constructor| object.as_value().instance_of(constructor))
     }
 
     /// Free resources of a class instance
