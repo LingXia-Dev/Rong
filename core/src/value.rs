@@ -30,7 +30,7 @@ pub use bytes::*;
 mod typed_array;
 pub use typed_array::*;
 
-mod function;
+pub(crate) mod function;
 pub use function::*;
 
 mod symbol;
@@ -49,6 +49,13 @@ pub trait JSValueImpl: Clone + PartialEq + Hash {
     /// Associates with a type that implements JSContextImpl
     /// This represents the context wrapper type (e.g. QJSContext)
     type Context: JSContextImpl<Value = Self>;
+
+    /// Whether `self` and `other` are the same JavaScript value, whichever
+    /// context of the runtime each was taken in (`==` also compares the
+    /// context on some engines).
+    fn same_in_runtime(&self, other: &Self) -> bool {
+        self == other
+    }
 
     /// Create a JSValue from borrowed raw parts, increasing reference count to ensure safety.
     /// Used for values received from JS engine callbacks or external sources.

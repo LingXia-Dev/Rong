@@ -58,6 +58,20 @@ impl<V: JSObjectOps> JSFunc<V> {
         result
     }
 
+    /// [`Self::call_with_argv`] for a caller that awaits the result: the
+    /// call's jobs run, but rejections are delivered only by
+    /// [`settle_call`], once its handlers are attached.
+    fn call_with_argv_undelivered(&self, this: Option<JSObject<V>>, argv: &[V]) -> V {
+        let ctx = &self.context();
+        let this = match this {
+            Some(obj) => obj.into_value(),
+            None => V::create_undefined(ctx.as_ref()),
+        };
+        let result = ctx.as_ref().call(self.as_value(), this, argv);
+        crate::runtime::run_jobs_undelivered(ctx);
+        result
+    }
+
     fn call_raw<Args>(&self, this: Option<JSObject<V>>, args: Args) -> V
     where
         Args: IntoJSArgs<V>,
@@ -188,17 +202,10 @@ impl<V: JSObjectOps> JSFunc<V> {
         R: FromJSValue<V> + 'static,
         V: JSObjectOps + JSTypeOf + 'static,
     {
-        let result = self.call_raw(this, args);
-
-        if result.is_promise() {
-            let promise = {
-                let ctx = self.context();
-                Promise::from_js_value(&ctx, JSValue::from_raw(&ctx, result))?
-            };
-            promise.into_future::<R>().await
-        } else {
-            result.try_convert::<R>()
-        }
+        let ctx = self.context();
+        let argv = args.into_js_args(&ctx);
+        let result = self.call_with_argv_undelivered(this, &argv);
+        settle_call(&ctx, result).await
     }
 
     /// set name of JS Function
@@ -220,8 +227,44 @@ impl<V: JSObjectOps> JSFunc<V> {
         self.0.into_value()
     }
 
-    pub(crate) fn invoke_with_argv(&self, this: Option<JSObject<V>>, argv: &[V]) -> V {
-        self.call_with_argv(this, argv)
+    pub(crate) fn invoke_with_argv_undelivered(&self, this: Option<JSObject<V>>, argv: &[V]) -> V {
+        self.call_with_argv_undelivered(this, argv)
+    }
+}
+
+/// The outcome of a call whose jobs ran undelivered: a promise has its
+/// handlers attached before the pending rejections are delivered, so one the
+/// call returned already rejected reaches the caller alone, not the rejection
+/// tracker too.
+pub(crate) fn settle_call_future<V, R>(
+    ctx: &JSContext<V::Context>,
+    result: V,
+) -> JSResult<Result<crate::promise::PromiseFuture<V, R>, R>>
+where
+    V: JSObjectOps + JSTypeOf + 'static,
+    R: FromJSValue<V> + 'static,
+{
+    if result.is_promise() {
+        let attached = Promise::from_js_value(ctx, JSValue::from_raw(ctx, result))
+            .and_then(Promise::<V>::into_attached_future::<R>);
+        if attached.is_err() {
+            crate::runtime::microtask_checkpoint(ctx);
+        }
+        attached.map(Ok)
+    } else {
+        crate::runtime::microtask_checkpoint(ctx);
+        result.try_convert::<R>().map(Err)
+    }
+}
+
+pub(crate) async fn settle_call<V, R>(ctx: &JSContext<V::Context>, result: V) -> JSResult<R>
+where
+    V: JSObjectOps + JSTypeOf + 'static,
+    R: FromJSValue<V> + 'static,
+{
+    match settle_call_future::<V, R>(ctx, result)? {
+        Ok(future) => future.await,
+        Err(value) => Ok(value),
     }
 }
 

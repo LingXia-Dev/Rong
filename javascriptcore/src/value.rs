@@ -495,6 +495,12 @@ impl JSRawContext for JSCValue {
 }
 
 impl JSValueImpl for JSCValue {
+    fn same_in_runtime(&self, other: &Self) -> bool {
+        // One VM per runtime: a value reference is the same object from any
+        // of its contexts.
+        self.value == other.value
+    }
+
     type RawValue = *const jsc::OpaqueJSValue;
     type Context = JSCContext;
 

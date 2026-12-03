@@ -1,7 +1,6 @@
 use crate::{
-    FromJSValue, HostError, JSContext, JSContextImpl, JSContextService, JSFunc, JSObject,
-    JSObjectOps, JSResult, JSRuntimeService, JSTypeOf, JSValue, JSValueImpl, JSValueMapper,
-    Promise,
+    HostError, JSContext, JSContextImpl, JSContextService, JSFunc, JSObject, JSObjectOps, JSResult,
+    JSRuntimeService, JSTypeOf, JSValueImpl,
 };
 use futures::Future;
 use std::{
@@ -205,16 +204,16 @@ where
                 return;
             }
 
+            let task_ctx = func.context();
             match js_invoke_start::<C>(func, this_obj, args_obj).await {
-                Ok(Some(promise)) => {
-                    let task_ctx = promise.context();
+                Ok(Some(settled)) => {
                     if let Some(tx) = reply_tx {
                         task_ctx.spawn_task(async move {
-                            let _ = tx.send(promise.into_future::<()>().await);
+                            let _ = tx.send(settled.await);
                         });
                     } else {
                         task_ctx.spawn_task(async move {
-                            if let Err(err) = promise.into_future::<()>().await {
+                            if let Err(err) = settled.await {
                                 error!(target: "rong", error = ?err, "background js invoke failed");
                             }
                         });
@@ -261,7 +260,7 @@ async fn js_invoke_start<C>(
     func: JSFunc<C::Value>,
     this_obj: Option<JSObject<C::Value>>,
     args_obj: Option<JSObject<C::Value>>,
-) -> JSResult<Option<Promise<C::Value>>>
+) -> JSResult<Option<crate::promise::PromiseFuture<C::Value, ()>>>
 where
     C: JSContextImpl,
     C::Value: JSValueImpl + JSObjectOps + JSTypeOf + 'static,
@@ -276,19 +275,16 @@ where
         match args_obj {
             Some(obj) => {
                 let argv = [obj.into_value()];
-                func.invoke_with_argv(this_obj, &argv)
+                func.invoke_with_argv_undelivered(this_obj, &argv)
             }
-            None => func.invoke_with_argv(this_obj, &[]),
+            None => func.invoke_with_argv_undelivered(this_obj, &[]),
         }
     };
 
-    if result.is_promise() {
-        let ctx = func.context();
-        Promise::from_js_value(&ctx, JSValue::from_raw(&ctx, result)).map(Some)
-    } else {
-        result.try_convert::<()>()?;
-        Ok(None)
-    }
+    // Attached now: the task that awaits it runs later, after a drain that
+    // would report a promise the call returned already rejected.
+    let ctx = func.context();
+    Ok(crate::value::function::settle_call_future::<C::Value, ()>(&ctx, result)?.ok())
 }
 
 /// Dispatch a JS invocation immediately with hard gate (async form).
@@ -313,21 +309,14 @@ where
         match args_obj {
             Some(obj) => {
                 let argv = [obj.into_value()];
-                func.invoke_with_argv(this_obj, &argv)
+                func.invoke_with_argv_undelivered(this_obj, &argv)
             }
-            None => func.invoke_with_argv(this_obj, &[]),
+            None => func.invoke_with_argv_undelivered(this_obj, &[]),
         }
     };
 
-    if result.is_promise() {
-        let promise = {
-            let ctx = func.context();
-            Promise::from_js_value(&ctx, JSValue::from_raw(&ctx, result))?
-        };
-        promise.into_future::<R>().await
-    } else {
-        result.try_convert::<R>()
-    }
+    let ctx = func.context();
+    crate::value::function::settle_call(&ctx, result).await
 }
 
 #[cfg(test)]

@@ -150,6 +150,18 @@ where
     }
 }
 
+/// The jobs half of [`microtask_checkpoint`]: rejections stay queued, for a
+/// caller that awaits the result to attach its handlers before they are
+/// delivered.
+pub(crate) fn run_jobs_undelivered<C: JSContextImpl>(ctx: &JSContext<C>)
+where
+    C::Value: JSObjectOps,
+{
+    if NATIVE_CALL_DEPTH.with(Cell::get) == 0 {
+        ctx.runtime().inner.run_pending_jobs();
+    }
+}
+
 pub trait JSRuntimeImpl {
     /// The raw runtime handle type associated with this runtime.
     type RawRuntime;
