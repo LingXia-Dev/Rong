@@ -80,7 +80,13 @@ fn compile_bytecode_bridge(include_dir: &Path, target_os: &str, target: &str) {
     let have_flat_private_headers = private_jsc.is_dir()
         && private_jsc.join("Completion.h").exists()
         && private_jsc.join("BytecodeCacheError.h").exists();
+    // The build's ENABLE_/USE_ settings (and HAVE_ outside Apple) live only in its
+    // cmakeconfig.h; private headers read without it lay types out differently
+    // from the library.
+    let apple = matches!(target_os, "macos" | "ios" | "tvos" | "watchos");
+    let have_build_config = private_jsc.join("cmakeconfig.h").exists();
     let have_private_headers = (have_nested_private_headers || have_flat_private_headers)
+        && have_build_config
         && wtf_dir.is_dir()
         && bmalloc_dir.is_dir();
 
@@ -129,6 +135,13 @@ fn compile_bytecode_bridge(include_dir: &Path, target_os: &str, target: &str) {
     if env::var("PROFILE").as_deref() != Ok("release") {
         build.define("RELEASE_WITHOUT_OPTIMIZATIONS", None);
     }
+    // The port the artifacts are built as (OptionsJSCOnly.cmake). Without it
+    // WTF picks PLATFORM(MAC) or PLATFORM(WIN), and on Apple the Cocoa feature
+    // set, none of which the library was built with.
+    build.define("BUILDING_JSCONLY__", None);
+    if apple {
+        build.define("U_DISABLE_RENAMING", Some("1"));
+    }
 
     // Match how WebKit compiles JSC (exceptions + RTTI off). `flag_if_supported`
     // probes each flag and drops it where the compiler rejects it, so the same
@@ -157,7 +170,7 @@ fn compile_bytecode_bridge(include_dir: &Path, target_os: &str, target: &str) {
     } else if env::var("RONG_JSC_REQUIRE_BYTECODE").as_deref() == Ok("1") {
         panic!(
             "source JavaScriptCore artifact is incomplete: expected private headers at {} \
-             (or legacy flat headers at {}) plus WTF and bmalloc headers under {}. Build or \
+             (or legacy flat headers at {}), the build's cmakeconfig.h beside them, plus WTF and              bmalloc headers under {}. Build or \
              download a full JSCOnly artifact with bytecode support.",
             nested_private_jsc.display(),
             private_jsc.display(),
@@ -346,6 +359,7 @@ struct SourceLayout {
 }
 
 enum SourceOrigin {
+    /// `RONG_JSC_ROOT`, or a tree installed into the per-target cache by hand.
     Env,
     PinnedArtifact,
 }
@@ -355,19 +369,21 @@ fn resolve_source_layout(target: &str) -> SourceLayout {
     //   1. RONG_JSC_ROOT — an install tree (`include/` + `lib/`) or a WebKit
     //      build tree (`WebKitBuild/JSCOnly/Release`). Per-target variants such
     //      as `RONG_JSC_ROOT_AARCH64_UNKNOWN_LINUX_GNU` are also honored.
-    //   2. The shared per-target cache (`~/.cache/rong/webkit/<target>`).
-    //   3. A pinned prebuilt artifact downloaded into that cache.
+    //   2. The pinned prebuilt artifact, from the cache or downloaded into it.
+    //   3. A tree installed into the per-target cache (`~/.cache/rong/webkit/<target>`),
+    //      when nothing is pinned for the target or the download is off or failed.
     let mut root = target_env_path("RONG_JSC_ROOT", target)
         .map(|root| (root, SourceOrigin::Env))
-        .or_else(|| {
-            default_cache_artifact(target).map(|root| (root, SourceOrigin::PinnedArtifact))
-        });
+        .or_else(|| pinned_cache_artifact(target).map(|root| (root, SourceOrigin::PinnedArtifact)));
 
-    // No artifact anywhere: try the pinned prebuilt artifact. This is the
+    // Not cached yet: download the pinned prebuilt artifact. This is the
     // cross-platform path for Windows/Linux and keeps Cargo builds lightweight.
     if root.is_none() {
         maybe_download(target);
-        root = default_cache_artifact(target).map(|root| (root, SourceOrigin::PinnedArtifact));
+        root = pinned_cache_artifact(target).map(|root| (root, SourceOrigin::PinnedArtifact));
+    }
+    if root.is_none() {
+        root = installed_cache_artifact(target).map(|root| (root, SourceOrigin::Env));
     }
 
     let Some((root, origin)) = root else {
@@ -441,13 +457,29 @@ fn cache_target_dir(target: &str) -> Option<PathBuf> {
     Some(base.join(target))
 }
 
-/// The per-target cache artifact, but only if it is actually populated.
-fn default_cache_artifact(target: &str) -> Option<PathBuf> {
-    let artifact = cache_target_dir(target)?;
-    artifact
-        .join("include/JavaScriptCore/JavaScript.h")
+/// Where the pinned artifact for `target` is extracted: a directory named by its
+/// sha256, so a pin change never reuses another artifact's files and two Rong
+/// versions with different pins share one cache.
+fn pinned_cache_dir(target: &str) -> Option<PathBuf> {
+    let artifact = artifact_for(target)?;
+    let key = artifact.sha256.get(..16)?.to_ascii_lowercase();
+    Some(cache_target_dir(target)?.join(key))
+}
+
+fn populated(dir: PathBuf) -> Option<PathBuf> {
+    dir.join("include/JavaScriptCore/JavaScript.h")
         .exists()
-        .then_some(artifact)
+        .then_some(dir)
+}
+
+/// The pinned artifact, if it is already extracted.
+fn pinned_cache_artifact(target: &str) -> Option<PathBuf> {
+    populated(pinned_cache_dir(target)?)
+}
+
+/// A tree installed straight into the per-target cache (`scripts/build_jsc_artifact.sh`).
+fn installed_cache_artifact(target: &str) -> Option<PathBuf> {
+    populated(cache_target_dir(target)?)
 }
 
 /// Default host for prebuilt artifacts (GitHub release assets of this repo).
@@ -509,7 +541,7 @@ fn maybe_download(target: &str) {
         // No prebuilt artifact pinned for this target yet — fall through.
         return;
     };
-    let Some(dest) = cache_target_dir(target) else {
+    let Some(dest) = pinned_cache_dir(target) else {
         return;
     };
 
@@ -557,7 +589,7 @@ fn maybe_download(target: &str) {
         }
     }
 
-    // Extract `include/` and `lib/` into <cache>/<target>/.
+    // Extract `include/` and `lib/` into <cache>/<target>/<sha256 prefix>/.
     if let Err(e) = std::fs::create_dir_all(&dest) {
         println!(
             "cargo:warning=rong_jscore: could not create cache dir {} ({e})",
@@ -572,7 +604,7 @@ fn maybe_download(target: &str) {
         );
         // A partial extraction can leave `dest` with just enough (e.g.
         // JavaScript.h) to satisfy the cache-hit check in
-        // `default_cache_artifact`, which would then feed a truncated artifact
+        // `pinned_cache_artifact`, which would then feed a truncated artifact
         // to a later build and fail with obscure missing-header/linker errors.
         // Remove it so the next build re-downloads cleanly.
         let _ = std::fs::remove_dir_all(&dest);

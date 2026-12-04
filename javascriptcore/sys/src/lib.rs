@@ -25,6 +25,23 @@ unsafe extern "C" {
     pub fn JSContextGroupClearExecutionTimeLimit(group: JSContextGroupRef);
 }
 
+// Unhandled-rejection callback from JSContextRefPrivate.h. Private on the
+// system framework, so it is used there only with `rejection-spi`.
+unsafe extern "C" {
+    pub fn JSGlobalContextSetUnhandledRejectionCallback(
+        ctx: JSGlobalContextRef,
+        function: JSObjectRef,
+        exception: *mut JSValueRef,
+    );
+}
+
+// Heap memory statistics from JSBasePrivate.h. Private on the system
+// framework, so only the source backend links or exposes it.
+#[cfg(jsc_source)]
+unsafe extern "C" {
+    pub fn JSGetMemoryUsageStatistics(ctx: JSContextRef) -> JSObjectRef;
+}
+
 // JavaScriptCore's full one-time global initialization (WTF, option parsing,
 // Gigacage, the executable allocator, signal handlers, Structure tables). The
 // system framework runs this from the dylib's static initializers before
@@ -151,6 +168,53 @@ pub mod bytecode_bridge {
             bytes: *const u8,
             size: usize,
         ) -> RongJSCRunBytecodeResult;
+    }
+}
+
+/// The VM's API lock, held across a batch of C API calls (source backend).
+///
+/// Each C API call takes this lock; inside a held one, the calls nest and skip
+/// the outermost acquire and release, which on Windows touches every stack page
+/// down to the VM's soft stack limit. Releasing the outermost hold drains the
+/// microtask queue, as the return of an outermost call does.
+#[cfg(jsc_source)]
+pub mod api_lock {
+    unsafe extern "C" {
+        /// # Safety
+        /// `ctx` must be a valid context, used on the thread that calls this.
+        ///
+        /// Inside another VM's hold, that VM's locks are dropped until this
+        /// hold is released, as a native call drops them. Returns whether the
+        /// lock was taken (`false` only without the private headers).
+        pub fn rong_jsc_api_lock(ctx: *mut crate::OpaqueJSContext) -> bool;
+        /// # Safety
+        /// Balances one [`rong_jsc_api_lock`] that returned `true`, on the same
+        /// thread.
+        pub fn rong_jsc_api_unlock(ctx: *mut crate::OpaqueJSContext);
+    }
+}
+
+/// The VM's garbage collector, which the C API leaves to timers on WTF's run
+/// loop that only these calls drive on the source backend. Both do nothing
+/// without the private headers.
+#[cfg(jsc_source)]
+pub mod heap {
+    unsafe extern "C" {
+        /// Runs what is due on this thread's WTF run loop, for every VM created
+        /// on it: collection timers, the incremental sweeper, deferred work.
+        /// Returns the seconds until `group`'s soonest heap timer, or a negative
+        /// value when none is armed.
+        ///
+        /// # Safety
+        /// `group` must be valid and its VM created on this thread, with no
+        /// JavaScript on the stack and no [`crate::api_lock`] hold: the timers
+        /// take their VMs' locks themselves.
+        pub fn rong_jsc_run_timers(group: crate::JSContextGroupRef) -> f64;
+        /// A synchronous full collection and sweep of `group`'s VM.
+        ///
+        /// # Safety
+        /// `group` must be valid, used on the thread that uses its VM.
+        pub fn rong_jsc_collect_garbage(group: crate::JSContextGroupRef);
     }
 }
 

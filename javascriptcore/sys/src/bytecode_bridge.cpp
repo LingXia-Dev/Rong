@@ -13,11 +13,20 @@
 /// the stub at the bottom of this file is compiled and bytecode is reported as
 /// unsupported at runtime.
 
+// The build's HAVE_/ENABLE_/USE_ settings, before any header can pull in WTF's
+// Platform.h, which would otherwise fill in its own defaults: types shared with
+// the library are laid out by them.
+#if __has_include("cmakeconfig.h")
+#include "cmakeconfig.h"
+#endif
+
 #include <JavaScriptCore/JavaScript.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
+#include <vector>
 
 #if __has_include(<expected>)
 #include <expected>
@@ -132,9 +141,11 @@ extern "C" void rong_jsc_initialize(void)
 #include <JavaScriptCore/CachedBytecode.h>
 #include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/Exception.h>
+#include <JavaScriptCore/GCActivityCallback.h>
+#include <JavaScriptCore/IncrementalSweeper.h>
 #include <JavaScriptCore/SourceCode.h>
 #include <JavaScriptCore/SourceProvider.h>
-#include <JavaScriptCore/SourceTaintedOrigin.h>
+#include <JavaScriptCore/SourceTaintedness.h>
 #include <JavaScriptCore/ThrowScope.h>
 #include <JavaScriptCore/VM.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -144,9 +155,11 @@ extern "C" void rong_jsc_initialize(void)
 #include "CachedBytecode.h"
 #include "Completion.h"
 #include "Exception.h"
+#include "GCActivityCallback.h"
+#include "IncrementalSweeper.h"
 #include "SourceCode.h"
 #include "SourceProvider.h"
-#include "SourceTaintedOrigin.h"
+#include "SourceTaintedness.h"
 #include "ThrowScope.h"
 #include "VM.h"
 #include "JSCInlines.h"
@@ -157,6 +170,7 @@ extern "C" void rong_jsc_initialize(void)
 #include <span>
 #include <wtf/FileHandle.h>
 #include <wtf/MallocSpan.h>
+#include <wtf/RunLoop.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/CString.h>
 
@@ -203,7 +217,8 @@ char* copyCString(const char* message)
 char* copyString(const String& message)
 {
     auto utf8 = message.utf8();
-    return copyCString(utf8.data());
+    // `String::utf8()` yields `char8_t` text.
+    return copyCString(reinterpret_cast<const char*>(utf8.data()));
 }
 
 RongJSCBytecodeResult compileError(const char* message)
@@ -549,6 +564,99 @@ RongJSCRunBytecodeResult rong_jsc_run_bytecode(
     return runValue(toRef(globalObject, result));
 }
 
+// Every C API call takes the VM's API lock, and on Windows each outermost
+// acquire and release moves the soft stack limit, so JSC touches every stack
+// page down to that limit (`preCommitStackMemory`): megabytes per call. Held
+// around a batch of calls, they nest and pay for it once.
+//
+// A thread holds one VM's lock at a time, as JavaScriptCore's own callbacks
+// keep it: taking a lock makes its VM the thread's current one (its atom table
+// among others), and a lock already held is only counted again, so re-entering
+// an outer VM through its held lock would run it with the inner VM's state. A
+// scope of another VM therefore drops the outer VM's locks, as a native call
+// does, and takes them back when it closes.
+namespace {
+struct HeldScope {
+    JSC::VM* vm;
+    unsigned depth;
+    std::unique_ptr<JSC::JSLock::DropAllLocks> outer;
+};
+thread_local std::vector<HeldScope> heldScopes;
+}
+
+static void lockVM(JSC::VM& vm)
+{
+    if (!heldScopes.empty() && heldScopes.back().vm == &vm) {
+        vm.apiLock().lock();
+        ++heldScopes.back().depth;
+        return;
+    }
+    std::unique_ptr<JSC::JSLock::DropAllLocks> outer;
+    if (!heldScopes.empty())
+        outer = std::make_unique<JSC::JSLock::DropAllLocks>(*heldScopes.back().vm);
+    vm.apiLock().lock();
+    heldScopes.push_back({ &vm, 1, std::move(outer) });
+}
+
+static void unlockVM(JSC::VM& vm)
+{
+    vm.apiLock().unlock();
+    if (heldScopes.empty() || --heldScopes.back().depth)
+        return;
+    // Retaking the outer VM's locks may run code: pop first.
+    auto outer = std::move(heldScopes.back().outer);
+    heldScopes.pop_back();
+}
+
+bool rong_jsc_api_lock(JSContextRef ctx)
+{
+    lockVM(toJS(ctx)->vm());
+    return true;
+}
+
+void rong_jsc_api_unlock(JSContextRef ctx)
+{
+    unlockVM(toJS(ctx)->vm());
+}
+
+// JSCOnly runs the VM's collection timers and incremental sweeper on WTF's
+// run loop of the thread that created it, which nothing else drives. A cycle
+// fires what is due for every VM of this thread without waiting; their timers
+// take their own locks, so no rong scope may be held. Returns the seconds until
+// the group's soonest heap timer, or a negative value when none is armed.
+double rong_jsc_run_timers(JSContextGroupRef group)
+{
+    WTF::RunLoop::cycle();
+    JSC::VM& vm = *toJS(group);
+    double soonest = -1;
+    auto consider = [&](JSC::JSRunLoopTimer* timer) {
+        if (!timer)
+            return;
+        if (auto left = timer->timeUntilFire()) {
+            // Overdue timers report a negative delay.
+            double seconds = std::max(left->seconds(), 0.0);
+            if (soonest < 0 || seconds < soonest)
+                soonest = seconds;
+        }
+    };
+    consider(vm.heap.fullActivityCallback());
+    consider(vm.heap.edenActivityCallback());
+    consider(&vm.heap.sweeper());
+    return soonest;
+}
+
+// A synchronous full collection and sweep. Stale words below the stack pointer
+// would keep whatever a just-returned frame held alive, so they are cleared
+// first, as JSC's own footprint shrinking does.
+void rong_jsc_collect_garbage(JSContextGroupRef group)
+{
+    JSC::VM& vm = *toJS(group);
+    lockVM(vm);
+    JSC::sanitizeStackForVM(vm);
+    vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+    unlockVM(vm);
+}
+
 } // extern "C"
 
 #else  // !RONG_JSC_HAVE_PRIVATE_HEADERS
@@ -593,6 +701,14 @@ RongJSCRunBytecodeResult rong_jsc_run_bytecode(
     // effectively unreachable. Return NULL; the Rust layer maps that to an error.
     return { nullptr, 0, nullptr };
 }
+
+// Without the private headers each C API call locks for itself.
+bool rong_jsc_api_lock(JSContextRef /*ctx*/) { return false; }
+void rong_jsc_api_unlock(JSContextRef /*ctx*/) { }
+
+// Without them the run loop and the heap are out of reach.
+double rong_jsc_run_timers(JSContextGroupRef /*group*/) { return -1; }
+void rong_jsc_collect_garbage(JSContextGroupRef /*group*/) { }
 
 } // extern "C"
 
