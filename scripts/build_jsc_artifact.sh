@@ -960,6 +960,19 @@ fi
 copy_windows_icu_headers
 copy_static_icu_headers
 
+# The build's HAVE_/ENABLE_/USE_ settings. WebKit headers take them from this
+# generated file, otherwise from Platform.h's defaults, and they decide the layout
+# of types the bytecode bridge shares with the library (MappedFileData sizes on
+# HAVE(MMAP)); without it the bridge and the library disagree.
+CMAKECONFIG="$(find "$BUILD_DIR" -maxdepth 4 -name cmakeconfig.h -not -path '*/DerivedSources/*' 2>/dev/null | head -1)"
+if [[ -z "$CMAKECONFIG" ]]; then
+    echo "Missing cmakeconfig.h under $BUILD_DIR" >&2
+    exit 1
+fi
+echo "    build config: $CMAKECONFIG"
+mkdir -p "$OUT_DIR/include/JavaScriptCore/private"
+cp "$CMAKECONFIG" "$OUT_DIR/include/JavaScriptCore/private/cmakeconfig.h"
+
 normalize_forwarding_headers "$OUT_DIR/include"
 
 require_file() {
