@@ -306,7 +306,7 @@ EOF
             COMMAND ${CMAKE_COMMAND} "-Dsrc_file=${src_file}" "-Ddst_file=${dst_file}" -P "${CMAKE_SOURCE_DIR}/Source/cmake/RongWriteForwardingHeader.cmake"
             MAIN_DEPENDENCY ${src_file}
             VERBATIM
-        )~; } s/(function\(WEBKIT_SYMLINK_FILES target_name\).*?)add_custom_command\(OUTPUT \$\{dst_file\}\s*\n\s*(?:# RONG_JSC_WINDOWS_[^\n]*\n\s*)?COMMAND \$\{CMAKE_COMMAND\} -E (?:create_symlink|copy_if_different|create_hardlink) \$\{src_file\} \$\{dst_file\}\s*\n\s*MAIN_DEPENDENCY \$\{file\}\s*\n\s*VERBATIM\s*\)/$1$r/s' "$macros"
+        )~; } s/(function\(WEBKIT_SYMLINK_FILES target_name\).*?)add_custom_command\(OUTPUT \$\{dst_file\}\s*\n\s*(?:# RONG_JSC_WINDOWS_[^\n]*\n\s*)?COMMAND (?:\$\{CMAKE_COMMAND\} -E (?:create_symlink|copy_if_different|create_hardlink)|\$\{command\}) \$\{src_file\} \$\{dst_file\}\s*\n\s*MAIN_DEPENDENCY \$\{(?:src_)?file\}\s*\n\s*VERBATIM\s*\)/$1$r/s' "$macros"
     if ! grep -q 'RONG_JSC_WINDOWS_WRAPPER_RULE_HEADERS' "$macros"; then
         die "failed to patch WebKit forwarding headers in $macros"
     fi
