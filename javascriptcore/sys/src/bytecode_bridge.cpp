@@ -136,7 +136,7 @@ extern "C" void rong_jsc_initialize(void)
 #include <JavaScriptCore/Exception.h>
 #include <JavaScriptCore/SourceCode.h>
 #include <JavaScriptCore/SourceProvider.h>
-#include <JavaScriptCore/SourceTaintedOrigin.h>
+#include <JavaScriptCore/SourceTaintedness.h>
 #include <JavaScriptCore/ThrowScope.h>
 #include <JavaScriptCore/VM.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -148,7 +148,7 @@ extern "C" void rong_jsc_initialize(void)
 #include "Exception.h"
 #include "SourceCode.h"
 #include "SourceProvider.h"
-#include "SourceTaintedOrigin.h"
+#include "SourceTaintedness.h"
 #include "ThrowScope.h"
 #include "VM.h"
 #include "JSCInlines.h"
@@ -205,7 +205,8 @@ char* copyCString(const char* message)
 char* copyString(const String& message)
 {
     auto utf8 = message.utf8();
-    return copyCString(utf8.data());
+    // `String::utf8()` yields `char8_t` text.
+    return copyCString(reinterpret_cast<const char*>(utf8.data()));
 }
 
 RongJSCBytecodeResult compileError(const char* message)
