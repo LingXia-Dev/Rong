@@ -80,7 +80,13 @@ fn compile_bytecode_bridge(include_dir: &Path, target_os: &str, target: &str) {
     let have_flat_private_headers = private_jsc.is_dir()
         && private_jsc.join("Completion.h").exists()
         && private_jsc.join("BytecodeCacheError.h").exists();
+    // The build's ENABLE_/USE_ settings (and HAVE_ outside Apple) live only in its
+    // cmakeconfig.h; private headers read without it lay types out differently
+    // from the library.
+    let apple = matches!(target_os, "macos" | "ios" | "tvos" | "watchos");
+    let have_build_config = private_jsc.join("cmakeconfig.h").exists();
     let have_private_headers = (have_nested_private_headers || have_flat_private_headers)
+        && have_build_config
         && wtf_dir.is_dir()
         && bmalloc_dir.is_dir();
 
@@ -129,6 +135,13 @@ fn compile_bytecode_bridge(include_dir: &Path, target_os: &str, target: &str) {
     if env::var("PROFILE").as_deref() != Ok("release") {
         build.define("RELEASE_WITHOUT_OPTIMIZATIONS", None);
     }
+    // The port the artifacts are built as (OptionsJSCOnly.cmake). Without it
+    // WTF picks PLATFORM(MAC) or PLATFORM(WIN), and on Apple the Cocoa feature
+    // set, none of which the library was built with.
+    build.define("BUILDING_JSCONLY__", None);
+    if apple {
+        build.define("U_DISABLE_RENAMING", Some("1"));
+    }
 
     // Match how WebKit compiles JSC (exceptions + RTTI off). `flag_if_supported`
     // probes each flag and drops it where the compiler rejects it, so the same
@@ -157,7 +170,7 @@ fn compile_bytecode_bridge(include_dir: &Path, target_os: &str, target: &str) {
     } else if env::var("RONG_JSC_REQUIRE_BYTECODE").as_deref() == Ok("1") {
         panic!(
             "source JavaScriptCore artifact is incomplete: expected private headers at {} \
-             (or legacy flat headers at {}) plus WTF and bmalloc headers under {}. Build or \
+             (or legacy flat headers at {}), the build's cmakeconfig.h beside them, plus WTF and              bmalloc headers under {}. Build or \
              download a full JSCOnly artifact with bytecode support.",
             nested_private_jsc.display(),
             private_jsc.display(),

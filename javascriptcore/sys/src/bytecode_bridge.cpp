@@ -13,6 +13,13 @@
 /// the stub at the bottom of this file is compiled and bytecode is reported as
 /// unsupported at runtime.
 
+// The build's HAVE_/ENABLE_/USE_ settings, before any header can pull in WTF's
+// Platform.h, which would otherwise fill in its own defaults: types shared with
+// the library are laid out by them.
+#if __has_include("cmakeconfig.h")
+#include "cmakeconfig.h"
+#endif
+
 #include <JavaScriptCore/JavaScript.h>
 
 #include <cstddef>

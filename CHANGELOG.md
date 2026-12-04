@@ -13,6 +13,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `webkit-artifacts.tsv` downloads the new artifact instead of building against
   the one already cached. A tree installed straight into `<cache>/<target>/` is
   used when nothing is pinned or `RONG_JSC_DOWNLOAD=0`.
+- The bytecode bridge is compiled the way WebKit compiled the library: as the
+  JSCOnly port, with the build's `cmakeconfig.h` read first, which source JSC
+  artifacts now ship. It used to see WebKit's defaults instead (the Mac or
+  Windows port, the JIT on a C-loop Linux library, no `HAVE(MMAP)`); on Linux
+  that laid `CachePayload` out 8 bytes smaller than the library, and running
+  bytecode smashed the stack. An artifact without `cmakeconfig.h` builds the
+  bytecode stub (or fails under `RONG_JSC_REQUIRE_BYTECODE=1`).
 - Source-built JavaScriptCore holds the VM's API lock for a
   `JSContext::handle_scope`, so the engine calls Rust makes inside one are a
   single VM entry. On Windows each outermost entry and exit touches every
