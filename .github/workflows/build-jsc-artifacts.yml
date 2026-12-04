@@ -181,6 +181,11 @@ jobs:
           Copy-Item $winFlex.FullName (Join-Path $shim "flex.exe")
           Copy-Item $winBison.FullName (Join-Path $shim "bison.exe")
           $shim | Out-File -FilePath $env:GITHUB_PATH -Append
+          # The image's MSVC STL requires a newer clang than the image's LLVM
+          # (STL1000); install the current release over it.
+          choco upgrade llvm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "C:\Program Files\LLVM\bin\clang-cl.exe" --version
           "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: Prefetch vcpkg downloads (Windows)
