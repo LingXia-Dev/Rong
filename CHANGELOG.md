@@ -13,6 +13,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `webkit-artifacts.tsv` downloads the new artifact instead of building against
   the one already cached. A tree installed straight into `<cache>/<target>/` is
   used when nothing is pinned or `RONG_JSC_DOWNLOAD=0`.
+- JavaScriptCore artifacts move to WebKit a6331649580b. JSC no longer detects
+  cycles when converting arrays to strings: an array that contains itself throws
+  a RangeError from `toString`, `join` and `toLocaleString` instead of printing
+  the cycle as empty.
 - The bytecode bridge is compiled the way WebKit compiled the library: as the
   JSCOnly port, with the build's `cmakeconfig.h` read first, which source JSC
   artifacts now ship. It used to see WebKit's defaults instead (the Mac or

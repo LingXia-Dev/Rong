@@ -639,25 +639,10 @@ fn a_scope_per_iteration_on_a_big_stack_is_bounded() -> Result<(), String> {
 /// A native function called from script reads its argument in a scope of its
 /// own: each call is bounded however large the thread's stack is.
 ///
-/// Ignored on Windows JavaScriptCore until its artifact is built from WebKit
-/// a6331649580b or later ("[Win] VM::updateStackLimits cache committed pages"):
-/// JavaScriptCore drops the API lock around every native call, and before that
-/// commit each drop and re-acquire on Windows touched the whole stack again.
+/// JavaScriptCore drops the API lock around every native call; on Windows each
+/// drop and re-acquire touched the whole stack again until WebKit a6331649580b
+/// ("[Win] VM::updateStackLimits cache committed pages").
 #[test]
-#[cfg_attr(
-    all(
-        windows,
-        any(
-            feature = "primary-jscore",
-            all(
-                feature = "jscore",
-                not(feature = "primary-quickjs"),
-                not(feature = "primary-jsvm")
-            )
-        )
-    ),
-    ignore = "needs the Windows JSC artifact from WebKit a6331649580b or later"
-)]
 fn scoped_reads_in_native_calls_on_a_big_stack_are_fast() -> Result<(), String> {
     const CALLS: i32 = 2_000;
     let elapsed = on_a_big_stack(|| {
