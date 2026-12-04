@@ -8,6 +8,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### JavaScriptCore
 
+- The source backend keeps each downloaded JSC artifact under
+  `<cache>/<target>/<sha256 prefix>/`, so changing the pin in
+  `webkit-artifacts.tsv` downloads the new artifact instead of building against
+  the one already cached. A tree installed straight into `<cache>/<target>/` is
+  used when nothing is pinned or `RONG_JSC_DOWNLOAD=0`.
 - Source-built JavaScriptCore holds the VM's API lock for a
   `JSContext::handle_scope`, so the engine calls Rust makes inside one are a
   single VM entry. On Windows each outermost entry and exit touches every
