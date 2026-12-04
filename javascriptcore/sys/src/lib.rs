@@ -182,9 +182,14 @@ pub mod api_lock {
     unsafe extern "C" {
         /// # Safety
         /// `ctx` must be a valid context, used on the thread that calls this.
-        pub fn rong_jsc_api_lock(ctx: *mut crate::OpaqueJSContext);
+        ///
+        /// Inside another VM's hold, that VM's locks are dropped until this
+        /// hold is released, as a native call drops them. Returns whether the
+        /// lock was taken (`false` only without the private headers).
+        pub fn rong_jsc_api_lock(ctx: *mut crate::OpaqueJSContext) -> bool;
         /// # Safety
-        /// Balances one [`rong_jsc_api_lock`] on the same thread.
+        /// Balances one [`rong_jsc_api_lock`] that returned `true`, on the same
+        /// thread.
         pub fn rong_jsc_api_unlock(ctx: *mut crate::OpaqueJSContext);
     }
 }

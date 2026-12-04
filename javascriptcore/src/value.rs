@@ -853,8 +853,7 @@ impl ApiLock {
         if ctx.is_null() {
             return None;
         }
-        unsafe { jsc::api_lock::rong_jsc_api_lock(ctx) };
-        Some(Self(ctx))
+        unsafe { jsc::api_lock::rong_jsc_api_lock(ctx) }.then_some(Self(ctx))
     }
 }
 

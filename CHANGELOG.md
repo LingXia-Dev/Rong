@@ -15,6 +15,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   read thousands of values back after a call spent seconds there: 40,000
   values on an 8 MiB thread took 2.6 s, and take 50 ms in a scope. Promise
   jobs queued inside a scope run when it closes, as after an outermost call.
+- A `handle_scope` of one runtime opened inside a scope of another, on one
+  thread, no longer aborts the process when the outer runtime is used inside
+  it: the inner scope now releases the outer runtime's lock until it closes,
+  as a native call does, so only one VM's lock is held at a time.
 - `jscore-rejection` on `rong` (`rejection-spi` on `rong_jscore`) reports
   unhandled promise rejections on Apple's system framework too, through the
   private `JSGlobalContextSetUnhandledRejectionCallback`. Off by default: App
