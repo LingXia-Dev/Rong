@@ -365,6 +365,19 @@ impl JSRuntimeImpl for JSVMRuntime {
         0
     }
 
+    /// V8 posts part of its heap work to the VM's task queue for the embedder
+    /// to run: the memory reducer that shrinks an idle heap, finishing steps of
+    /// incremental marking, FinalizationRegistry callbacks. The queue reports
+    /// no deadline, so it is polled.
+    fn run_engine_timers(&self) -> Option<std::time::Duration> {
+        let _busy = crate::scope::Busy::enter();
+        let mut ran = false;
+        unsafe {
+            let _ = jsvm::OH_JSVM_PumpMessageLoop(self.inner.raw, &mut ran);
+        }
+        Some(std::time::Duration::from_secs(1))
+    }
+
     fn run_gc(&self) {
         // JSVM has no collect call; critical memory pressure runs a full GC.
         if let Some(env) = crate::context::any_env_of_vm(self.inner.raw) {

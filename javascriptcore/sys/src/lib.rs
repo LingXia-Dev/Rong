@@ -40,9 +40,6 @@ unsafe extern "C" {
 #[cfg(jsc_source)]
 unsafe extern "C" {
     pub fn JSGetMemoryUsageStatistics(ctx: JSContextRef) -> JSObjectRef;
-    /// A synchronous full collection of `ctx`'s VM (`Heap::collectNow`). Exported
-    /// C symbol of the JSCOnly build; private on the system framework.
-    pub fn JSSynchronousGarbageCollectForDebugging(ctx: JSContextRef);
 }
 
 // JavaScriptCore's full one-time global initialization (WTF, option parsing,
@@ -194,6 +191,30 @@ pub mod api_lock {
         /// Balances one [`rong_jsc_api_lock`] that returned `true`, on the same
         /// thread.
         pub fn rong_jsc_api_unlock(ctx: *mut crate::OpaqueJSContext);
+    }
+}
+
+/// The VM's garbage collector, which the C API leaves to timers on WTF's run
+/// loop that only these calls drive on the source backend. Both do nothing
+/// without the private headers.
+#[cfg(jsc_source)]
+pub mod heap {
+    unsafe extern "C" {
+        /// Runs what is due on this thread's WTF run loop, for every VM created
+        /// on it: collection timers, the incremental sweeper, deferred work.
+        /// Returns the seconds until `group`'s soonest heap timer, or a negative
+        /// value when none is armed.
+        ///
+        /// # Safety
+        /// `group` must be valid and its VM created on this thread, with no
+        /// JavaScript on the stack and no [`crate::api_lock`] hold: the timers
+        /// take their VMs' locks themselves.
+        pub fn rong_jsc_run_timers(group: crate::JSContextGroupRef) -> f64;
+        /// A synchronous full collection and sweep of `group`'s VM.
+        ///
+        /// # Safety
+        /// `group` must be valid, used on the thread that uses its VM.
+        pub fn rong_jsc_collect_garbage(group: crate::JSContextGroupRef);
     }
 }
 

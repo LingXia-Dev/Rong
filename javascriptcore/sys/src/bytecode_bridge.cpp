@@ -141,6 +141,8 @@ extern "C" void rong_jsc_initialize(void)
 #include <JavaScriptCore/CachedBytecode.h>
 #include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/Exception.h>
+#include <JavaScriptCore/GCActivityCallback.h>
+#include <JavaScriptCore/IncrementalSweeper.h>
 #include <JavaScriptCore/SourceCode.h>
 #include <JavaScriptCore/SourceProvider.h>
 #include <JavaScriptCore/SourceTaintedness.h>
@@ -153,6 +155,8 @@ extern "C" void rong_jsc_initialize(void)
 #include "CachedBytecode.h"
 #include "Completion.h"
 #include "Exception.h"
+#include "GCActivityCallback.h"
+#include "IncrementalSweeper.h"
 #include "SourceCode.h"
 #include "SourceProvider.h"
 #include "SourceTaintedness.h"
@@ -166,6 +170,7 @@ extern "C" void rong_jsc_initialize(void)
 #include <span>
 #include <wtf/FileHandle.h>
 #include <wtf/MallocSpan.h>
+#include <wtf/RunLoop.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/CString.h>
 
@@ -579,30 +584,77 @@ struct HeldScope {
 thread_local std::vector<HeldScope> heldScopes;
 }
 
-bool rong_jsc_api_lock(JSContextRef ctx)
+static void lockVM(JSC::VM& vm)
 {
-    JSC::VM& vm = toJS(ctx)->vm();
     if (!heldScopes.empty() && heldScopes.back().vm == &vm) {
         vm.apiLock().lock();
         ++heldScopes.back().depth;
-        return true;
+        return;
     }
     std::unique_ptr<JSC::JSLock::DropAllLocks> outer;
     if (!heldScopes.empty())
         outer = std::make_unique<JSC::JSLock::DropAllLocks>(*heldScopes.back().vm);
     vm.apiLock().lock();
     heldScopes.push_back({ &vm, 1, std::move(outer) });
-    return true;
 }
 
-void rong_jsc_api_unlock(JSContextRef ctx)
+static void unlockVM(JSC::VM& vm)
 {
-    toJS(ctx)->vm().apiLock().unlock();
+    vm.apiLock().unlock();
     if (heldScopes.empty() || --heldScopes.back().depth)
         return;
     // Retaking the outer VM's locks may run code: pop first.
     auto outer = std::move(heldScopes.back().outer);
     heldScopes.pop_back();
+}
+
+bool rong_jsc_api_lock(JSContextRef ctx)
+{
+    lockVM(toJS(ctx)->vm());
+    return true;
+}
+
+void rong_jsc_api_unlock(JSContextRef ctx)
+{
+    unlockVM(toJS(ctx)->vm());
+}
+
+// JSCOnly runs the VM's collection timers and incremental sweeper on WTF's
+// run loop of the thread that created it, which nothing else drives. A cycle
+// fires what is due for every VM of this thread without waiting; their timers
+// take their own locks, so no rong scope may be held. Returns the seconds until
+// the group's soonest heap timer, or a negative value when none is armed.
+double rong_jsc_run_timers(JSContextGroupRef group)
+{
+    WTF::RunLoop::cycle();
+    JSC::VM& vm = *toJS(group);
+    double soonest = -1;
+    auto consider = [&](JSC::JSRunLoopTimer* timer) {
+        if (!timer)
+            return;
+        if (auto left = timer->timeUntilFire()) {
+            // Overdue timers report a negative delay.
+            double seconds = std::max(left->seconds(), 0.0);
+            if (soonest < 0 || seconds < soonest)
+                soonest = seconds;
+        }
+    };
+    consider(vm.heap.fullActivityCallback());
+    consider(vm.heap.edenActivityCallback());
+    consider(&vm.heap.sweeper());
+    return soonest;
+}
+
+// A synchronous full collection and sweep. Stale words below the stack pointer
+// would keep whatever a just-returned frame held alive, so they are cleared
+// first, as JSC's own footprint shrinking does.
+void rong_jsc_collect_garbage(JSContextGroupRef group)
+{
+    JSC::VM& vm = *toJS(group);
+    lockVM(vm);
+    JSC::sanitizeStackForVM(vm);
+    vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+    unlockVM(vm);
 }
 
 } // extern "C"
@@ -653,6 +705,10 @@ RongJSCRunBytecodeResult rong_jsc_run_bytecode(
 // Without the private headers each C API call locks for itself.
 bool rong_jsc_api_lock(JSContextRef /*ctx*/) { return false; }
 void rong_jsc_api_unlock(JSContextRef /*ctx*/) { }
+
+// Without them the run loop and the heap are out of reach.
+double rong_jsc_run_timers(JSContextGroupRef /*group*/) { return -1; }
+void rong_jsc_collect_garbage(JSContextGroupRef /*group*/) { }
 
 } // extern "C"
 
