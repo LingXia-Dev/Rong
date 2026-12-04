@@ -6,6 +6,26 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+Crate releases: `rong_jscore` 0.6.2 and `rong_jscore_sys` 0.6.2, a backport
+for the 0.6 line. Dependents get them through their `^0.6` requirements; the
+timer driving needs `rong_core` 0.6.2 or later (`rong` 0.6.4 requires 0.6.5).
+
+### JavaScriptCore
+
+- Source-built JavaScriptCore (Windows, Linux) hands a dropped context's heap
+  back on its own: `run_engine_timers` cycles WTF's run loop of the VM's
+  thread, so JSC's collection timers and incremental sweeper run on Rong's
+  workers. Collections used to mark only, and the heap stayed until
+  allocation pressure forced a collection.
+- `run_gc` on source-built JavaScriptCore runs a synchronous full collection
+  and sweep; it did nothing.
+- JavaScriptCore artifacts move to WebKit a6331649580b and ship
+  `cmakeconfig.h`, which the bridge is compiled with. JSC no longer detects
+  cycles when converting arrays to strings: an array that contains itself
+  throws a RangeError from `toString`, `join` and `toLocaleString`.
+- `rong_jscore_sys` builds with bindgen 0.73; a lockfile that keeps
+  `prettyplease` 0.2 next to `syn` 3 needs `cargo update -p prettyplease`.
+
 ## [0.6.12] - 2026-10-29
 
 Crate releases: `rong_core` 0.6.5, `rong_rt` 0.6.4, `rong_quickjs` 0.6.3 and
