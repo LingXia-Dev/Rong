@@ -236,6 +236,65 @@ fn run_gc_reclaims_a_dropped_context() {
     );
 }
 
+// Source/JSCOnly JavaScriptCore collects and sweeps from timers on WTF's run
+// loop: an embedder that drives them gets a dropped context's heap back without
+// asking for a collection.
+#[cfg(all(
+    feature = "jscore-source",
+    not(feature = "primary-quickjs"),
+    not(feature = "primary-jsvm")
+))]
+#[test]
+fn engine_timers_reclaim_a_dropped_context() {
+    #[inline(never)]
+    fn open_and_close_a_page(runtime: &JSRuntime) {
+        let ctx = runtime.context();
+        ctx.eval::<()>(Source::from_bytes(
+            r#"
+            globalThis.__rongPage = [];
+            for (let i = 0; i < 20000; i++) {
+                globalThis.__rongPage.push({ index: i, payload: "page-" + i + "x".repeat(256) });
+            }
+            "#,
+        ))
+        .expect("page allocation must succeed");
+    }
+
+    let runtime = RongJS::runtime();
+    let baseline = runtime
+        .memory_usage()
+        .expect("memory_usage must be available");
+    open_and_close_a_page(&runtime);
+    let retired = runtime
+        .memory_usage()
+        .expect("memory_usage must remain available");
+    let grown = retired.used_bytes.saturating_sub(baseline.used_bytes);
+    assert!(
+        grown > 1024 * 1024,
+        "the page must have grown the heap: baseline={baseline:?}, retired={retired:?}"
+    );
+
+    // The full-collection timer waits in proportion to the last collection's
+    // length: bound the wait generously and poll at least every 50 ms.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut latest = retired;
+    while std::time::Instant::now() < deadline {
+        let next = runtime
+            .run_engine_timers()
+            .expect("source JavaScriptCore has engine timers");
+        latest = runtime
+            .memory_usage()
+            .expect("memory_usage must remain available");
+        if latest.used_bytes < baseline.used_bytes + grown / 2 {
+            return;
+        }
+        std::thread::sleep(next.min(std::time::Duration::from_millis(50)));
+    }
+    panic!(
+        "engine timers must return most of a dropped context's heap: baseline={baseline:?}, retired={retired:?}, latest={latest:?}"
+    );
+}
+
 #[test]
 fn shared_and_pinned_worker_pools_report_memory_usage() {
     let shared = Rong::<RongJS>::builder()

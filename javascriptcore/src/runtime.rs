@@ -45,9 +45,9 @@ pub struct JSCRuntime {
     /// null when no interrupt flag was installed.
     #[cfg(jsc_interrupt)]
     watchdog_state: Cell<*mut WatchdogState>,
-    /// A context created on the first `memory_usage` or `run_gc` call and kept
-    /// until the runtime drops: JSC reaches its VM through a context, and any
-    /// context of the group reaches the same VM.
+    /// A context created on the first `memory_usage` call and kept until the
+    /// runtime drops: JSC's statistics call reaches the VM through a context,
+    /// and any context of the group reaches the same VM.
     #[cfg(jsc_source)]
     stats_context: Cell<*mut jsc::OpaqueJSContext>,
 }
@@ -129,23 +129,15 @@ impl JSRuntimeImpl for JSCRuntime {
         self.raw
     }
 
-    /// Source/JSCOnly builds run a synchronous full collection of the VM.
+    /// Source/JSCOnly builds run a synchronous full collection and sweep of
+    /// the VM, under rong's API lock: it first drops another runtime's locks
+    /// this thread holds, whose thread state JSC's own lock holder would keep.
     /// Apple's system framework has no public synchronous collection; it
     /// collects from the timers `run_engine_timers` services.
     #[cfg(jsc_source)]
     fn run_gc(&self) {
-        let Some(ctx) = self.own_context() else {
-            return;
-        };
-        unsafe {
-            // Through rong's API lock, which first drops another runtime's
-            // locks this thread holds: JSC's own lock holder would run this VM
-            // under that runtime's thread state.
-            let locked = jsc::api_lock::rong_jsc_api_lock(ctx);
-            jsc::JSSynchronousGarbageCollectForDebugging(ctx);
-            if locked {
-                jsc::api_lock::rong_jsc_api_unlock(ctx);
-            }
+        if !self.raw.is_null() {
+            unsafe { jsc::heap::rong_jsc_collect_garbage(self.raw) };
         }
     }
 
@@ -185,13 +177,28 @@ impl JSRuntimeImpl for JSCRuntime {
     /// Apple's system framework runs JSC's collection timers, sweeper and
     /// deferred work on the VM thread's CFRunLoop. Always `Some`: timers get
     /// armed after the first call, so the caller must keep calling.
-    ///
-    /// Source/JSCOnly builds keep the default `None`: WebKit's JSCOnly port
-    /// runs these timers on WTF's run loop, which the C API cannot drive, so
-    /// retired contexts there wait for allocation-driven collections.
     #[cfg(all(target_vendor = "apple", not(jsc_source)))]
     fn run_engine_timers(&self) -> Option<std::time::Duration> {
         Some(crate::run_loop::run_due_timers())
+    }
+
+    /// Source/JSCOnly builds run them on WTF's run loop of the VM's thread,
+    /// through the bridge. Without it, collections only mark: the sweeper that
+    /// hands blocks back never runs, and neither do the collections a dropped
+    /// context schedules. Timers armed while JavaScript runs show up in the
+    /// next call, which rong's workers make after every task.
+    #[cfg(jsc_source)]
+    fn run_engine_timers(&self) -> Option<std::time::Duration> {
+        if self.raw.is_null() || unsafe { jsc::bytecode_bridge::rong_jsc_bytecode_supported() } == 0
+        {
+            return None;
+        }
+        let seconds = unsafe { jsc::heap::rong_jsc_run_timers(self.raw) };
+        Some(if seconds >= 0.0 {
+            std::time::Duration::from_secs_f64(seconds)
+        } else {
+            std::time::Duration::MAX
+        })
     }
 
     /// Source builds always install preemption. System-framework builds remain

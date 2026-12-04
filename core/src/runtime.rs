@@ -223,9 +223,10 @@ pub trait JSRuntimeImpl {
     ///
     /// # Key Notes
     /// - Some engines schedule work on the thread's event loop instead of
-    ///   doing it inline. JavaScriptCore on Apple platforms runs its timed
-    ///   garbage collection and heap sweeping from the thread's CFRunLoop,
-    ///   which Rong's workers never run otherwise.
+    ///   doing it inline. JavaScriptCore runs its timed garbage collection and
+    ///   heap sweeping from the thread's run loop (CFRunLoop on Apple's system
+    ///   framework, WTF's on source builds), which nothing else runs on a
+    ///   worker thread.
     /// - `None` (the default): the engine schedules no such work, and the
     ///   caller never needs to call this again.
     /// - `Some(delay)`: call again within `delay`. `Duration::MAX` means
@@ -330,10 +331,14 @@ impl<R: JSRuntimeImpl + 'static> JSRuntime<R> {
     /// - This method triggers a garbage collection cycle to reclaim unused memory.
     /// - The exact behavior depends on the underlying JavaScript engine implementation.
     /// - Use this judiciously as it may impact performance.
-    /// - QuickJS runs a full collection, including its cycle pass. On
-    ///   JavaScriptCore and JSVM this does nothing: JavaScriptCore has no
-    ///   public synchronous collection and collects on its own schedule, which
-    ///   Rong's workers drive (see [`JSRuntimeImpl::run_engine_timers`]).
+    /// - QuickJS runs a full collection, including its cycle pass;
+    ///   JavaScriptCore source builds a full collection and sweep; JSVM a full
+    ///   collection under critical memory pressure. Apple's system
+    ///   JavaScriptCore has no public synchronous collection: there this does
+    ///   nothing, and the engine collects on its own schedule (see
+    ///   [`JSRuntime::run_engine_timers`]).
+    /// - The engine scans the native stack conservatively: an object a
+    ///   just-returned frame held can survive one collection.
     pub fn run_gc(&self) {
         self.inner.run_gc();
     }
@@ -353,9 +358,18 @@ impl<R: JSRuntimeImpl + 'static> JSRuntime<R> {
         self.inner.memory_usage()
     }
 
-    /// Runs the engine's deferred work that is due on this thread. See
-    /// [`JSRuntimeImpl::run_engine_timers`].
-    pub(crate) fn run_engine_timers(&self) -> Option<Duration> {
+    /// Runs the engine's own deferred work that is due on this thread, such as
+    /// JavaScriptCore's timed collections and heap sweeping, and returns how
+    /// long until it should run again (see [`JSRuntimeImpl::run_engine_timers`]).
+    ///
+    /// Rong's workers call this themselves. A thread that owns a runtime
+    /// otherwise must call it to have that work done at all:
+    /// - on the thread that created the runtime, never while JavaScript runs
+    ///   on it, and outside any `JSContext` call;
+    /// - again within the returned delay, or at a bounded interval when it is
+    ///   `Duration::MAX`, and after running JavaScript, which can schedule work;
+    /// - `None` means the engine has no such work and the call is not needed.
+    pub fn run_engine_timers(&self) -> Option<Duration> {
         self.inner.run_engine_timers()
     }
 

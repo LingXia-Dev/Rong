@@ -25,9 +25,14 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   bytecode smashed the stack. An artifact without `cmakeconfig.h` builds the
   bytecode stub (or fails under `RONG_JSC_REQUIRE_BYTECODE=1`).
 - `JSRuntime::run_gc` on source-built JavaScriptCore (Windows, Linux) runs a
-  synchronous full collection; it did nothing. JSCOnly never fires JSC's own
-  collection timers, so a dropped context's heap stayed until allocation
-  pressure forced a collection.
+  synchronous full collection and sweep; it did nothing. It clears stale stack
+  words first, so a context dropped just before the call is not kept alive by
+  them.
+- Source-built JavaScriptCore runs JSC's collection timers and incremental
+  sweeper: `run_engine_timers` cycles WTF's run loop of the VM's thread, which
+  nothing drove before. Collections there used to mark only, never handing
+  blocks back, and a dropped context waited for allocation pressure; Rong's
+  workers now reclaim it on their own.
 - Source-built JavaScriptCore holds the VM's API lock for a
   `JSContext::handle_scope`, so the engine calls Rust makes inside one are a
   single VM entry. On Windows each outermost entry and exit touches every
@@ -142,6 +147,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### JSVM
 
+- `run_engine_timers` pumps the VM's task queue (`OH_JSVM_PumpMessageLoop`),
+  running the heap work V8 posts there: the memory reducer, incremental
+  marking steps and FinalizationRegistry callbacks. It is polled every second.
 - **Breaking:** the HarmonyOS backend is named for what it binds, the
   `OH_JSVM_*` API (`libjsvm`, a V8), not ArkJS, ArkTS's own runtime, whose
   name stays free for real bindings. No aliases are kept:
@@ -205,6 +213,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Runtime
 
+- `JSRuntime::run_engine_timers` is public, for a thread that owns a runtime
+  outside Rong's workers: call it on that thread, outside any `JSContext` call,
+  and again within the delay it returns. Without it, JavaScriptCore never
+  collects on its own schedule there.
 - `rong_rt` HTTP: a connection reset or aborted while it is being opened (TCP
   or the TLS handshake) is tried again, twice, after 150 ms and 400 ms. No
   request byte has been sent then, so every method retries. A refusal, a
