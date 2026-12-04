@@ -70,6 +70,7 @@ tls-ring = ["rong_rt/tls-ring"]
 network-observer = ["rong_rt/network-observer"]
 
 [dev-dependencies]
+rong_event = { workspace = true }
 rong_test = { path = "../../testing/rong_test", features = ["http"] }
 rong_encoding = { workspace = true }
 rong_console = { workspace = true }
