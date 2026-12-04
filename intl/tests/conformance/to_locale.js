@@ -98,9 +98,18 @@ test('sup-array.prototype.tolocalestring', 'each element\'s own toLocaleString, 
   assert.sameValue(seen[0][0], 'fr');
   assert.sameValue(seen[0][1].a, 1);
   assert.throws(TypeError, () => [{ toLocaleString: 1 }].toLocaleString());
+  // The spec has no cycle detection: an engine may print a cycle as empty
+  // (V8, this implementation) or overflow the stack with a RangeError
+  // (JavaScriptCore since WebKit removed StringRecursionChecker).
   const cyclic = [1];
   cyclic.push(cyclic);
-  assert.sameValue(cyclic.toLocaleString('en'), '1,', 'a cycle is empty');
+  let printed;
+  try {
+    printed = cyclic.toLocaleString('en');
+  } catch (e) {
+    assert.ok(e instanceof RangeError, 'a cycle that is not printed empty overflows');
+  }
+  if (printed !== undefined) assert.sameValue(printed, '1,', 'a cycle is empty');
 });
 
 test('sup-number.prototype.tolocalestring', 'options and errors are NumberFormat\'s', () => {
