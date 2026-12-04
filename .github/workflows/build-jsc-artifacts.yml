@@ -13,9 +13,8 @@ on:
   workflow_dispatch:
     inputs:
       webkit_ref:
-        description: "WebKit tag/branch/sha to build (PIN a tag for reproducible artifacts)"
+        description: "WebKit commit sha (or tag) to build; a branch resolves to its tip at dispatch"
         required: true
-        default: "main"
       release_tag:
         description: "Single GitHub release tag for this artifact set (created if missing)"
         required: true
@@ -302,6 +301,7 @@ jobs:
           gh release create "${{ inputs.release_tag }}" \
             --title "${{ inputs.release_tag }}" \
             --notes-file "$notes" \
+            --latest=false \
             2>/dev/null || true
           gh release upload "${{ inputs.release_tag }}" "${{ runner.temp }}/$PKG" --clobber
 
