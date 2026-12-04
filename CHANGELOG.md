@@ -24,6 +24,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   that laid `CachePayload` out 8 bytes smaller than the library, and running
   bytecode smashed the stack. An artifact without `cmakeconfig.h` builds the
   bytecode stub (or fails under `RONG_JSC_REQUIRE_BYTECODE=1`).
+- `JSRuntime::run_gc` on source-built JavaScriptCore (Windows, Linux) runs a
+  synchronous full collection; it did nothing. JSCOnly never fires JSC's own
+  collection timers, so a dropped context's heap stayed until allocation
+  pressure forced a collection.
 - Source-built JavaScriptCore holds the VM's API lock for a
   `JSContext::handle_scope`, so the engine calls Rust makes inside one are a
   single VM entry. On Windows each outermost entry and exit touches every

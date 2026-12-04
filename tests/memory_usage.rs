@@ -122,6 +122,8 @@ fn memory_usage_grows_with_live_allocations() {
 }
 
 // QuickJS and HarmonyOS JSVM perform synchronous full collection in `run_gc()`.
+// (JavaScriptCore reports `heapSize` 0 until its first collection, so a peak
+// read here would not show the drop: `run_gc_reclaims_a_dropped_context` covers it.)
 #[cfg(any(
     feature = "primary-quickjs",
     all(feature = "quickjs", not(feature = "jscore"), not(feature = "jsvm")),
@@ -161,6 +163,76 @@ fn memory_usage_decreases_after_gc_reclaims_unreachable_heap() {
     assert!(
         after_gc.used_bytes < peak.used_bytes,
         "expected run_gc() to reclaim unreachable objects: peak={peak:?}, after_gc={after_gc:?}"
+    );
+}
+
+// A retired page's context: its objects are garbage once the context drops,
+// and only a collection returns them. Engines whose `run_gc()` collects
+// synchronously: QuickJS, HarmonyOS JSVM, source/JSCOnly JavaScriptCore.
+#[cfg(any(
+    feature = "primary-quickjs",
+    all(feature = "quickjs", not(feature = "jscore"), not(feature = "jsvm")),
+    all(
+        target_env = "ohos",
+        any(
+            feature = "primary-jsvm",
+            all(feature = "jsvm", not(feature = "jscore"))
+        )
+    ),
+    all(
+        any(
+            feature = "primary-jscore",
+            all(
+                feature = "jscore",
+                not(feature = "primary-quickjs"),
+                not(feature = "primary-jsvm")
+            )
+        ),
+        any(
+            feature = "jscore-source",
+            not(any(target_os = "macos", target_os = "ios"))
+        )
+    )
+))]
+#[test]
+fn run_gc_reclaims_a_dropped_context() {
+    // A page lives and dies in frames of its own, as in an embedder: JavaScriptCore
+    // scans the stack conservatively, and a context dropped in the collecting
+    // frame can leave its global object in a stale slot there.
+    #[inline(never)]
+    fn open_and_close_a_page(runtime: &JSRuntime) {
+        let ctx = runtime.context();
+        ctx.eval::<()>(Source::from_bytes(
+            r#"
+            globalThis.__rongPage = [];
+            for (let i = 0; i < 20000; i++) {
+                globalThis.__rongPage.push({ index: i, payload: "page-" + i + "x".repeat(256) });
+            }
+            "#,
+        ))
+        .expect("page allocation must succeed");
+    }
+
+    let runtime = RongJS::runtime();
+    let baseline = runtime
+        .memory_usage()
+        .expect("memory_usage must be available");
+    open_and_close_a_page(&runtime);
+    let retired = runtime
+        .memory_usage()
+        .expect("memory_usage must remain available");
+    runtime.run_gc();
+    let collected = runtime
+        .memory_usage()
+        .expect("memory_usage must remain available after GC");
+    let grown = retired.used_bytes.saturating_sub(baseline.used_bytes);
+    assert!(
+        grown > 1024 * 1024,
+        "the page must have grown the heap: baseline={baseline:?}, retired={retired:?}"
+    );
+    assert!(
+        collected.used_bytes < baseline.used_bytes + grown / 2,
+        "run_gc() must return most of a dropped context's heap: baseline={baseline:?}, retired={retired:?}, collected={collected:?}"
     );
 }
 

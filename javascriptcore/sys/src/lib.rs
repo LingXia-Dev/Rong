@@ -40,6 +40,9 @@ unsafe extern "C" {
 #[cfg(jsc_source)]
 unsafe extern "C" {
     pub fn JSGetMemoryUsageStatistics(ctx: JSContextRef) -> JSObjectRef;
+    /// A synchronous full collection of `ctx`'s VM (`Heap::collectNow`). Exported
+    /// C symbol of the JSCOnly build; private on the system framework.
+    pub fn JSSynchronousGarbageCollectForDebugging(ctx: JSContextRef);
 }
 
 // JavaScriptCore's full one-time global initialization (WTF, option parsing,

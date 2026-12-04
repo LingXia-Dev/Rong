@@ -45,11 +45,35 @@ pub struct JSCRuntime {
     /// null when no interrupt flag was installed.
     #[cfg(jsc_interrupt)]
     watchdog_state: Cell<*mut WatchdogState>,
-    /// A context created on the first `memory_usage` call and kept until the
-    /// runtime drops: JSC reports statistics through a context, and any context
-    /// of the group reads the same VM-wide heap.
+    /// A context created on the first `memory_usage` or `run_gc` call and kept
+    /// until the runtime drops: JSC reaches its VM through a context, and any
+    /// context of the group reaches the same VM.
     #[cfg(jsc_source)]
     stats_context: Cell<*mut jsc::OpaqueJSContext>,
+}
+
+#[cfg(jsc_source)]
+impl JSCRuntime {
+    /// The runtime's own context, created on first use instead of tracking the
+    /// group's live contexts: that bookkeeping would cost every context retain
+    /// and release, a hot path, to serve rare calls.
+    fn own_context(&self) -> Option<*mut jsc::OpaqueJSContext> {
+        if self.raw.is_null() {
+            return None;
+        }
+        match self.stats_context.get() {
+            cached if !cached.is_null() => Some(cached),
+            _ => {
+                let created =
+                    unsafe { jsc::JSGlobalContextCreateInGroup(self.raw, std::ptr::null_mut()) };
+                if created.is_null() {
+                    return None;
+                }
+                self.stats_context.set(created);
+                Some(created)
+            }
+        }
+    }
 }
 
 /// Invoked on the JS thread each time the execution time limit elapses.
@@ -105,9 +129,27 @@ impl JSRuntimeImpl for JSCRuntime {
         self.raw
     }
 
-    // JavaScriptCore has no public synchronous collection. It collects on
-    // its own schedule, from timers that `run_engine_timers` services on
-    // Apple's system framework.
+    /// Source/JSCOnly builds run a synchronous full collection of the VM.
+    /// Apple's system framework has no public synchronous collection; it
+    /// collects from the timers `run_engine_timers` services.
+    #[cfg(jsc_source)]
+    fn run_gc(&self) {
+        let Some(ctx) = self.own_context() else {
+            return;
+        };
+        unsafe {
+            // Through rong's API lock, which first drops another runtime's
+            // locks this thread holds: JSC's own lock holder would run this VM
+            // under that runtime's thread state.
+            let locked = jsc::api_lock::rong_jsc_api_lock(ctx);
+            jsc::JSSynchronousGarbageCollectForDebugging(ctx);
+            if locked {
+                jsc::api_lock::rong_jsc_api_unlock(ctx);
+            }
+        }
+    }
+
+    #[cfg(not(jsc_source))]
     fn run_gc(&self) {}
 
     /// Source/JSCOnly builds query `JSGetMemoryUsageStatistics` (C ABI from
@@ -118,25 +160,7 @@ impl JSRuntimeImpl for JSCRuntime {
     /// the default `None`. Gathers VM-wide statistics: sample, not per call.
     #[cfg(jsc_source)]
     fn memory_usage(&self) -> Option<rong_core::MemoryUsage> {
-        if self.raw.is_null() {
-            return None;
-        }
-        // Created on first use instead of tracking the group's live contexts:
-        // that bookkeeping would cost every context retain and release, a hot
-        // path, to serve a rare sampling call.
-        let ctx = match self.stats_context.get() {
-            cached if !cached.is_null() => cached,
-            _ => {
-                let created =
-                    unsafe { jsc::JSGlobalContextCreateInGroup(self.raw, std::ptr::null_mut()) };
-                if created.is_null() {
-                    return None;
-                }
-                self.stats_context.set(created);
-                created
-            }
-        };
-
+        let ctx = self.own_context()?;
         unsafe {
             let stats_obj = jsc::JSGetMemoryUsageStatistics(ctx);
             if stats_obj.is_null() {
