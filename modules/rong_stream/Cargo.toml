@@ -30,6 +30,8 @@ tokio-stream = { workspace = true }
 flate2 = { workspace = true }
 
 [dev-dependencies]
+rong_event = { workspace = true }
+rong_exception = { workspace = true }
 rong_test = { path = "../../testing/rong_test" }
 rong_console = { workspace = true }
 rong_assert = { workspace = true }

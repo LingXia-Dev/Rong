@@ -157,3 +157,167 @@ impl<'a> UnitJSRunner<'a> {
         Ok(result)
     }
 }
+
+/// Checks that a context is released once nothing outside the engine holds it.
+///
+/// A probe object on the global reports when it is finalized, which happens
+/// only when the global itself is collected: a host object that keeps a JS
+/// value of its own context alive from Rust pins the global, and the probe
+/// never goes.
+pub mod context_release {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Generous: Apple's system JavaScriptCore collects only from its timers.
+    const DEADLINE: Duration = Duration::from_secs(30);
+    const POLL: Duration = Duration::from_millis(20);
+
+    #[js_class]
+    struct ReleaseProbe {
+        released: Arc<AtomicBool>,
+    }
+
+    impl Drop for ReleaseProbe {
+        fn drop(&mut self) {
+            self.released.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl JSClass<JSEngineValue> for ReleaseProbe {
+        const NAME: &'static str = "ReleaseProbe";
+
+        fn data_constructor() -> Constructor<JSEngineValue> {
+            Constructor::new(|| -> JSResult<ReleaseProbe> {
+                Err(HostError::new(rong::error::E_INTERNAL, "ReleaseProbe is host-made").into())
+            })
+        }
+
+        fn class_setup(_class: &ClassSetup<JSEngineValue>) -> JSResult<()> {
+            Ok(())
+        }
+    }
+
+    /// Opens a context, runs `setup` (typically module `init`s) and `script`
+    /// in it, drops it, then collects until its global is gone.
+    ///
+    /// Panics with `label` when the global outlives the deadline. `script`
+    /// should keep what it tests reachable from the global, as module-scope
+    /// code does.
+    pub fn assert_released<S>(label: &str, setup: S, script: &str)
+    where
+        S: FnOnce(&JSContext) -> JSResult<()> + 'static,
+    {
+        on_local_set(async {
+            let runtime = RongJS::runtime();
+            let released = Arc::new(AtomicBool::new(false));
+            // A task of its own, so the context's handles live in a future on
+            // the heap, freed when it ends: JavaScriptCore scans the stack
+            // conservatively, and this loop's frame would otherwise keep
+            // stale copies of them.
+            let task_runtime = runtime.clone();
+            let task_released = released.clone();
+            let script = script.to_owned();
+            tokio::task::spawn_local(async move {
+                open_and_drop(&task_runtime, task_released, setup, &script).await;
+            })
+            .await
+            .expect("the context task completes");
+
+            // Tasks the context started run meanwhile: one that keeps a value
+            // of the context alive keeps the context too.
+            let started = Instant::now();
+            while !released.load(Ordering::SeqCst) {
+                assert!(
+                    started.elapsed() < DEADLINE,
+                    "{label}: the context was never released"
+                );
+                collect(&runtime);
+                tokio::time::sleep(POLL).await;
+            }
+        });
+    }
+
+    /// Module code spawns tasks on the thread's local set, as on Rong's workers.
+    fn on_local_set<F: std::future::Future<Output = ()>>(future: F) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime starts");
+        tokio::task::LocalSet::new().block_on(&runtime, future);
+    }
+
+    /// Runs `script` `rounds` times in one context, then checks the heap stays
+    /// within `bound_bytes` of what one round leaves. Skipped where the engine
+    /// has no heap statistics.
+    pub fn assert_bounded<S>(label: &str, setup: S, script: &str, rounds: usize, bound_bytes: u64)
+    where
+        S: FnOnce(&JSContext) -> JSResult<()>,
+    {
+        on_local_set(async {
+            let runtime = RongJS::runtime();
+            let ctx = runtime.context();
+            setup(&ctx).expect("setup must succeed");
+            run_rounds(&ctx, script, 1);
+            collect(&runtime);
+            let Some(first) = runtime.memory_usage() else {
+                return;
+            };
+            run_rounds(&ctx, script, rounds);
+            collect(&runtime);
+            let after = runtime
+                .memory_usage()
+                .expect("memory_usage stays available");
+            assert!(
+                after.used_bytes <= first.used_bytes + bound_bytes,
+                "{label}: {rounds} rounds kept {} bytes past one round (bound {bound_bytes})",
+                after.used_bytes.saturating_sub(first.used_bytes)
+            );
+        });
+    }
+
+    #[inline(never)]
+    fn run_rounds(ctx: &JSContext, script: &str, rounds: usize) {
+        for _ in 0..rounds {
+            ctx.eval::<()>(Source::from_bytes(script))
+                .expect("script must succeed");
+        }
+    }
+
+    fn collect(runtime: &JSRuntime) {
+        runtime.run_gc();
+        let _ = runtime.run_engine_timers();
+    }
+
+    /// A script's promise is awaited, so it can hold what it made
+    /// asynchronously.
+    async fn open_and_drop<S>(
+        runtime: &JSRuntime,
+        released: Arc<AtomicBool>,
+        setup: S,
+        script: &str,
+    ) where
+        S: FnOnce(&JSContext) -> JSResult<()>,
+    {
+        let ctx = runtime.context();
+        ctx.register_class::<ReleaseProbe>()
+            .expect("probe class registers");
+        setup(&ctx).expect("setup must succeed");
+        let probe = Class::lookup::<ReleaseProbe>(&ctx)
+            .expect("probe class is registered")
+            .instance(ReleaseProbe { released });
+        ctx.global()
+            .set("__releaseProbe", probe)
+            .expect("probe installs");
+        // Scripts may await; what they keep goes on `globalThis`.
+        let script = format!(
+            "(async () => {{
+{script}
+}})()"
+        );
+        ctx.eval_async::<()>(Source::from_bytes(script))
+            .await
+            .expect("script must succeed");
+    }
+}
