@@ -18,13 +18,16 @@ as tvOS/watchOS have no system JSC here, so they use the source backend too.)
 For a source build, `build.rs` resolves the artifact in this order:
 
 1. **`RONG_JSC_ROOT`** — the single manual override (see *Manual configuration*).
-2. **Per-target cache** — `~/.cache/rong/webkit/<target>/` (overridable with
-   `RONG_JSC_CACHE_DIR`), if already populated.
-3. **Download a prebuilt artifact** — the common, cross-platform path once
-   artifacts are published. If a row for the target is pinned in
-   `webkit-artifacts.tsv`, the build downloads it (a quick `curl` + `tar`,
-   sha256-verified) into the cache. Disable with `RONG_JSC_DOWNLOAD=0`; point at
-   a mirror with `RONG_JSC_ARTIFACT_BASE_URL`.
+2. **The pinned prebuilt artifact** — the common, cross-platform path. If a row
+   for the target is pinned in `webkit-artifacts.tsv`, the build uses it from
+   `~/.cache/rong/webkit/<target>/<sha256 prefix>/` (base overridable with
+   `RONG_JSC_CACHE_DIR`), downloading it there first (a quick `curl` + `tar`,
+   sha256-verified). Keyed by checksum, so a pin change downloads the new
+   artifact. Disable with `RONG_JSC_DOWNLOAD=0`; point at a mirror with
+   `RONG_JSC_ARTIFACT_BASE_URL`.
+3. **Per-target cache** — a tree installed into `~/.cache/rong/webkit/<target>/`,
+   used when no artifact is pinned for the target or the download is off or
+   failed.
 
 So once a release publishes prebuilt artifacts, a normal `cargo build` needs no
 env var on any supported platform. Until then (or offline), either build an
@@ -67,9 +70,9 @@ The repo ships a helper that does this end to end:
 ./scripts/build_jsc_artifact.sh
 ```
 
-By default it installs into `~/.cache/rong/webkit/<target>/{include,lib}`, so a
-later `RONG_JSC_SOURCE=1 cargo build` (or `./test.sh -e jscore`) needs no env
-var. Useful flags:
+By default it installs into `~/.cache/rong/webkit/<target>/{include,lib}`. A
+pinned artifact takes precedence over it, so build against your own with
+`RONG_JSC_DOWNLOAD=0` or `RONG_JSC_ROOT`. Useful flags:
 
 - `--check` - validate the host tools/environment before cloning WebKit.
 
@@ -138,7 +141,7 @@ intentionally producing a new artifact. The update flow is:
 
    Once rows exist, the corresponding `jscore-source-test` jobs stop skipping.
    They exercise the production path: `build.rs` downloads the pinned prebuilt
-   artifact, verifies the SHA-256, extracts it into `RONG_JSC_CACHE_DIR`, and
+   artifact, verifies the SHA-256, extracts it under `RONG_JSC_CACHE_DIR`, and
    runs `ENGINE=jscore RONG_JSC_SOURCE=1 RONG_JSC_REQUIRE_BYTECODE=1 cargo make
    ci-verify`.
 

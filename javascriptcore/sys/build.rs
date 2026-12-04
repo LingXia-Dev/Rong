@@ -346,6 +346,7 @@ struct SourceLayout {
 }
 
 enum SourceOrigin {
+    /// `RONG_JSC_ROOT`, or a tree installed into the per-target cache by hand.
     Env,
     PinnedArtifact,
 }
@@ -355,19 +356,21 @@ fn resolve_source_layout(target: &str) -> SourceLayout {
     //   1. RONG_JSC_ROOT — an install tree (`include/` + `lib/`) or a WebKit
     //      build tree (`WebKitBuild/JSCOnly/Release`). Per-target variants such
     //      as `RONG_JSC_ROOT_AARCH64_UNKNOWN_LINUX_GNU` are also honored.
-    //   2. The shared per-target cache (`~/.cache/rong/webkit/<target>`).
-    //   3. A pinned prebuilt artifact downloaded into that cache.
+    //   2. The pinned prebuilt artifact, from the cache or downloaded into it.
+    //   3. A tree installed into the per-target cache (`~/.cache/rong/webkit/<target>`),
+    //      when nothing is pinned for the target or the download is off or failed.
     let mut root = target_env_path("RONG_JSC_ROOT", target)
         .map(|root| (root, SourceOrigin::Env))
-        .or_else(|| {
-            default_cache_artifact(target).map(|root| (root, SourceOrigin::PinnedArtifact))
-        });
+        .or_else(|| pinned_cache_artifact(target).map(|root| (root, SourceOrigin::PinnedArtifact)));
 
-    // No artifact anywhere: try the pinned prebuilt artifact. This is the
+    // Not cached yet: download the pinned prebuilt artifact. This is the
     // cross-platform path for Windows/Linux and keeps Cargo builds lightweight.
     if root.is_none() {
         maybe_download(target);
-        root = default_cache_artifact(target).map(|root| (root, SourceOrigin::PinnedArtifact));
+        root = pinned_cache_artifact(target).map(|root| (root, SourceOrigin::PinnedArtifact));
+    }
+    if root.is_none() {
+        root = installed_cache_artifact(target).map(|root| (root, SourceOrigin::Env));
     }
 
     let Some((root, origin)) = root else {
@@ -441,13 +444,29 @@ fn cache_target_dir(target: &str) -> Option<PathBuf> {
     Some(base.join(target))
 }
 
-/// The per-target cache artifact, but only if it is actually populated.
-fn default_cache_artifact(target: &str) -> Option<PathBuf> {
-    let artifact = cache_target_dir(target)?;
-    artifact
-        .join("include/JavaScriptCore/JavaScript.h")
+/// Where the pinned artifact for `target` is extracted: a directory named by its
+/// sha256, so a pin change never reuses another artifact's files and two Rong
+/// versions with different pins share one cache.
+fn pinned_cache_dir(target: &str) -> Option<PathBuf> {
+    let artifact = artifact_for(target)?;
+    let key = artifact.sha256.get(..16)?.to_ascii_lowercase();
+    Some(cache_target_dir(target)?.join(key))
+}
+
+fn populated(dir: PathBuf) -> Option<PathBuf> {
+    dir.join("include/JavaScriptCore/JavaScript.h")
         .exists()
-        .then_some(artifact)
+        .then_some(dir)
+}
+
+/// The pinned artifact, if it is already extracted.
+fn pinned_cache_artifact(target: &str) -> Option<PathBuf> {
+    populated(pinned_cache_dir(target)?)
+}
+
+/// A tree installed straight into the per-target cache (`scripts/build_jsc_artifact.sh`).
+fn installed_cache_artifact(target: &str) -> Option<PathBuf> {
+    populated(cache_target_dir(target)?)
 }
 
 /// Default host for prebuilt artifacts (GitHub release assets of this repo).
@@ -509,7 +528,7 @@ fn maybe_download(target: &str) {
         // No prebuilt artifact pinned for this target yet — fall through.
         return;
     };
-    let Some(dest) = cache_target_dir(target) else {
+    let Some(dest) = pinned_cache_dir(target) else {
         return;
     };
 
@@ -557,7 +576,7 @@ fn maybe_download(target: &str) {
         }
     }
 
-    // Extract `include/` and `lib/` into <cache>/<target>/.
+    // Extract `include/` and `lib/` into <cache>/<target>/<sha256 prefix>/.
     if let Err(e) = std::fs::create_dir_all(&dest) {
         println!(
             "cargo:warning=rong_jscore: could not create cache dir {} ({e})",
@@ -572,7 +591,7 @@ fn maybe_download(target: &str) {
         );
         // A partial extraction can leave `dest` with just enough (e.g.
         // JavaScript.h) to satisfy the cache-hit check in
-        // `default_cache_artifact`, which would then feed a truncated artifact
+        // `pinned_cache_artifact`, which would then feed a truncated artifact
         // to a later build and fail with obscure missing-header/linker errors.
         // Remove it so the next build re-downloads cleanly.
         let _ = std::fs::remove_dir_all(&dest);

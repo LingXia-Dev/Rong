@@ -348,7 +348,8 @@ jobs:
           cargo test --release --test eval --no-default-features \
             --features jscore-source,tls-aws-lc --quiet
 
-          artifact_dir="$RONG_JSC_CACHE_DIR/${{ matrix.target }}"
+          sha="$(awk '{print $4}' "$row_file")"
+          artifact_dir="$RONG_JSC_CACHE_DIR/${{ matrix.target }}/${sha:0:16}"
           test -f "$artifact_dir/include/JavaScriptCore/JavaScript.h"
           test -d "$artifact_dir/lib"
 
