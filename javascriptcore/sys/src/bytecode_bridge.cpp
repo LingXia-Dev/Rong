@@ -17,7 +17,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
+#include <vector>
 
 #if __has_include(<expected>)
 #include <expected>
@@ -553,14 +555,46 @@ RongJSCRunBytecodeResult rong_jsc_run_bytecode(
 // acquire and release moves the soft stack limit, so JSC touches every stack
 // page down to that limit (`preCommitStackMemory`): megabytes per call. Held
 // around a batch of calls, they nest and pay for it once.
-void rong_jsc_api_lock(JSContextRef ctx)
+//
+// A thread holds one VM's lock at a time, as JavaScriptCore's own callbacks
+// keep it: taking a lock makes its VM the thread's current one (its atom table
+// among others), and a lock already held is only counted again, so re-entering
+// an outer VM through its held lock would run it with the inner VM's state. A
+// scope of another VM therefore drops the outer VM's locks, as a native call
+// does, and takes them back when it closes.
+namespace {
+struct HeldScope {
+    JSC::VM* vm;
+    unsigned depth;
+    std::unique_ptr<JSC::JSLock::DropAllLocks> outer;
+};
+thread_local std::vector<HeldScope> heldScopes;
+}
+
+bool rong_jsc_api_lock(JSContextRef ctx)
 {
-    toJS(ctx)->vm().apiLock().lock();
+    JSC::VM& vm = toJS(ctx)->vm();
+    if (!heldScopes.empty() && heldScopes.back().vm == &vm) {
+        vm.apiLock().lock();
+        ++heldScopes.back().depth;
+        return true;
+    }
+    std::unique_ptr<JSC::JSLock::DropAllLocks> outer;
+    if (!heldScopes.empty())
+        outer = std::make_unique<JSC::JSLock::DropAllLocks>(*heldScopes.back().vm);
+    vm.apiLock().lock();
+    heldScopes.push_back({ &vm, 1, std::move(outer) });
+    return true;
 }
 
 void rong_jsc_api_unlock(JSContextRef ctx)
 {
     toJS(ctx)->vm().apiLock().unlock();
+    if (heldScopes.empty() || --heldScopes.back().depth)
+        return;
+    // Retaking the outer VM's locks may run code: pop first.
+    auto outer = std::move(heldScopes.back().outer);
+    heldScopes.pop_back();
 }
 
 } // extern "C"
@@ -609,7 +643,7 @@ RongJSCRunBytecodeResult rong_jsc_run_bytecode(
 }
 
 // Without the private headers each C API call locks for itself.
-void rong_jsc_api_lock(JSContextRef /*ctx*/) { }
+bool rong_jsc_api_lock(JSContextRef /*ctx*/) { return false; }
 void rong_jsc_api_unlock(JSContextRef /*ctx*/) { }
 
 } // extern "C"
