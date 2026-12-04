@@ -609,6 +609,9 @@ if [[ "$IS_DARWIN" -eq 0 ]]; then
         export CXX="${CXX:-clang++}"
         build_static_icu
         BUILD_CMD+=("--cmakeargs=-DICU_ROOT=$ICU_PREFIX")
+        # WebKit lists libicudata.a before libicuuc.a, which references its data
+        # symbol; ld.bfd resolves archives in one pass, so name it last again.
+        BUILD_CMD+=("--cmakeargs=-DCMAKE_CXX_STANDARD_LIBRARIES=$ICU_PREFIX/lib/libicudata.a")
     else
         export CC="${CC:-clang-cl}"
         export CXX="${CXX:-clang-cl}"
@@ -642,12 +645,19 @@ echo "==> Building: ${BUILD_CMD[*]}"
 # --- Locate build outputs ---------------------------------------------------
 # Apple build-jsc → WebKitBuild/Release/JavaScriptCore.framework
 # CMake/JSCOnly   → WebKitBuild/JSCOnly/Release/{lib,...}
+# Newer WebKit stages headers in a headers-only JSCOnly/Release/JavaScriptCore.framework
+# and links the binary into lib/: ship the one with the binary, headers from both.
 FRAMEWORK=""
+FRAMEWORK_DIRS=()
 for c in "$BUILD_DIR/Release/JavaScriptCore.framework" \
          "$BUILD_DIR/Release/lib/JavaScriptCore.framework" \
          "$BUILD_DIR/JSCOnly/Release/JavaScriptCore.framework" \
          "$BUILD_DIR/JSCOnly/Release/lib/JavaScriptCore.framework"; do
-    [[ -d "$c" ]] && { FRAMEWORK="$c"; break; }
+    [[ -d "$c" ]] || continue
+    FRAMEWORK_DIRS+=("$c")
+    if [[ -z "$FRAMEWORK" ]] && compgen -G "$c/Versions/*/JavaScriptCore" >/dev/null; then
+        FRAMEWORK="$c"
+    fi
 done
 
 LIB_SRC=""
@@ -818,6 +828,29 @@ copy_static_icu_headers() {
     cp -RL "$ICU_PREFIX/include/unicode/." "$OUT_DIR/include/unicode/"
 }
 
+# Where WebKit stages JavaScriptCore's private headers moves between revisions;
+# when none of the known trees supplied them, take the build tree's own copy.
+copy_private_headers_fallback() {
+    local dest="$OUT_DIR/include/JavaScriptCore/private/JavaScriptCore"
+    [[ -f "$dest/Completion.h" ]] && return 0
+    # A framework's flat PrivateHeaders/ lands in private/ itself.
+    if [[ -f "$OUT_DIR/include/JavaScriptCore/private/Completion.h" ]]; then
+        echo "    private headers: framework PrivateHeaders"
+        mkdir -p "$dest"
+        find "$OUT_DIR/include/JavaScriptCore/private" -maxdepth 1 -type f -name '*.h' -exec cp {} "$dest/" \;
+        return 0
+    fi
+    local found
+    found="$(find "$BUILD_DIR" -path '*/JavaScriptCore/Completion.h' -not -path '*/DerivedSources/*' 2>/dev/null | head -1)"
+    if [[ -z "$found" ]]; then
+        echo "    no staged Completion.h under $BUILD_DIR; framework private headers:" >&2
+        find "$FRAMEWORK" -name 'Completion.h' >&2 || true
+        return 0
+    fi
+    echo "    private headers: $(dirname "$found")"
+    copy_headers "$(dirname "$found")" "$dest"
+}
+
 copy_nonframework_headers() {
     # Public + private headers from the JSCOnly forwarding-header trees.
     # NOTE: the exact non-Apple header locations vary by WebKit revision; adjust
@@ -857,9 +890,12 @@ if [[ -n "$FRAMEWORK" ]]; then
     # Keep the artifact relocatable and let build.rs stamp the real binary at
     # the final extracted path.
     find "$OUT_DIR/lib/JavaScriptCore.framework" -type f -name "*.tbd" -delete 2>/dev/null || true
-    copy_headers "$FRAMEWORK/Headers"        "$OUT_DIR/include/JavaScriptCore"
-    copy_headers "$FRAMEWORK/PrivateHeaders"  "$OUT_DIR/include/JavaScriptCore/private"
+    for fw in "${FRAMEWORK_DIRS[@]}"; do
+        copy_headers "$fw/Headers"        "$OUT_DIR/include/JavaScriptCore"
+        copy_headers "$fw/PrivateHeaders"  "$OUT_DIR/include/JavaScriptCore/private"
+    done
     copy_nonframework_headers
+    copy_private_headers_fallback
 elif [[ -n "$LIB_SRC" || "$IS_WINDOWS" -eq 1 ]]; then
     ARTIFACT_KIND="static"
     if [[ "$IS_WINDOWS" -eq 1 ]]; then
