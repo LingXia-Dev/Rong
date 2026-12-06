@@ -27,6 +27,7 @@ QuickJS and none of this code or data.
 | (`toLocale*`) | `toLocale{String,DateString,TimeString}` on `Number`, `BigInt`, `Date`, `Array`, `%TypedArray%`; `String.prototype.toLocale{Upper,Lower}Case` (`CaseMapper`) | to be measured | | | | |
 | (`NumberFormat`, currency, unit, notation & range) | `style: "currency"` and `"unit"`, `scientific`/`engineering`/`compact` notation, `formatRange`/`formatRangeToParts`, CLDR unit table (`src/cldr_units.rs`) | to be measured | | | | |
 | (`RelativeTimeFormat`, `ListFormat`) | `Intl.RelativeTimeFormat` and `Intl.ListFormat` (`format`, `formatToParts`, `resolvedOptions`, `supportedLocalesOf`) | to be measured | | | | |
+| (`Segmenter`) | `Intl.Segmenter` (`segment`, `containing`, the segment iterator, `resolvedOptions`, `supportedLocalesOf`) over ICU4X's grapheme, word and sentence segmenters | to be measured | | | | |
 | `intl-collator` (planned, with `Collator`) | `Collator` code; its data is a separate optional blob (about 585 KB at root) | to be measured | | | | |
 
 Sizes are added to a stripped release `cdylib` (`opt-level = "s"`, LTO, one
@@ -59,6 +60,23 @@ How the tag list maps to what is exported:
   collation data it compares in code-point order after NFC normalization and
   says so once in the log, and cannot honour `sensitivity: "base"` or
   `"accent"`.
+- `Intl.Segmenter` reads `SegmenterBreakGraphemeClusterV1`, `SegmenterBreakWordV1`,
+  `SegmenterBreakWordOverrideV1`, `SegmenterBreakSentenceV1` and
+  `SegmenterBreakSentenceOverrideV1`: 42 KB (11 KB gzipped) on a `full` blob. Without them it
+  still answers, and says so once per granularity: graphemes and words split by code point,
+  and a string is one sentence.
+- Words in Chinese and Japanese need the `cjdict` dictionary (`SegmenterDictionaryAutoV2`,
+  1,960 KB, 1,521 KB gzipped); Thai, Lao, Khmer and Burmese their dictionaries
+  (`SegmenterDictionaryExtendedV2`, 1,012 KB together). Without a script's dictionary its text
+  splits by grapheme cluster, each segment word-like, as UAX #29's rules split ideographs
+  (katakana still joins by rule); ideographs outside the BMP split that way even with `cjdict`,
+  which ICU4X consults only for BMP text. The LSTM models (`SegmenterLstmAutoV1`) are not used. An app
+  that wants the dictionaries without growing its main blob can ship them in a second blob,
+  `IntlData::with_supplement`, read for the markers the first lacks:
+
+      icu4x-datagen --markers SegmenterDictionaryAutoV2 --locales und \
+        --format blob --out cjdict.postcard
+
 - `LocaleLikelySubtagsExtendedV1` (73 KB, 26 KB gzipped) is optional:
   `--markers-for-bin` keeps it, and a blob made with an explicit `--markers`
   list may leave it out. Without it, languages and scripts the common likely

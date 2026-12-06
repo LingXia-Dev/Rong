@@ -27,6 +27,7 @@ mod number;
 mod number_format;
 mod plural;
 mod relative_time;
+mod segmenter;
 mod settings;
 mod value_aliases;
 
@@ -75,6 +76,7 @@ struct IntlState {
     date_times: date_time_format::Cache,
     relative_times: relative_time::Cache,
     lists: list_format::Cache,
+    segmenters: segmenter::Cache,
     /// ICU4X's case mapper, loaded on the first tailored case mapping.
     case_mapper: std::cell::OnceCell<Option<icu::casemap::CaseMapper>>,
     /// Services whose default already reported a host locale missing from
@@ -132,6 +134,7 @@ pub fn configure<C: JSContextImpl>(ctx: &JSContext<C>, data: IntlData, settings:
         date_times: Default::default(),
         relative_times: Default::default(),
         lists: Default::default(),
+        segmenters: Default::default(),
         case_mapper: Default::default(),
         reported_defaults: Default::default(),
     });
@@ -438,6 +441,28 @@ where
         )?,
     )?;
     natives.set(
+        "segmentBoundaries",
+        JSFunc::<E::Value>::new(
+            ctx,
+            move |own: JSContext<E::Context>,
+                  locale: String,
+                  granularity: String,
+                  text: String|
+                  -> JSResult<Vec<f64>> {
+                let state = state(&own)?;
+                // The script passes no lone surrogate, so these are its own code units.
+                let text: Vec<u16> = text.encode_utf16().collect();
+                Ok(segmenter::segment(
+                    &state.segmenters,
+                    &state.data,
+                    &locale,
+                    &granularity,
+                    &text,
+                ))
+            },
+        )?,
+    )?;
+    natives.set(
         "numberFormatRangeParts",
         JSFunc::<E::Value>::new(
             ctx,
@@ -708,6 +733,11 @@ fn available(data: &IntlData, service: &str, tag: &str) -> bool {
             data.falls_back_into(&locale, &data.locales_any::<icu::list::provider::ListAndV1>())
         }
         "DateTimeFormat" => data.falls_back_into(&locale, &date_time_locales(data)),
+        // Break rules are the root's but for a few tailorings: any locale the blob knows.
+        "Segmenter" => {
+            data.has_locale::<icu::plurals::provider::PluralsCardinalV1>(&locale)
+                || data.has_locale::<icu::decimal::provider::DecimalSymbolsV1>(&locale)
+        }
         _ => false,
     }
 }
@@ -905,6 +935,7 @@ fn service_locales(data: &IntlData, service: &str) -> std::rc::Rc<[String]> {
         }
         "ListFormat" => data.locales_any::<icu::list::provider::ListAndV1>(),
         "DateTimeFormat" => date_time_locales(data),
+        "Segmenter" => data.locales::<icu::plurals::provider::PluralsCardinalV1>(),
         _ => std::rc::Rc::from([]),
     }
 }
