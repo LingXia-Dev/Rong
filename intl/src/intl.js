@@ -1378,9 +1378,10 @@
     return slots;
   }
 
-  // The string with each lone surrogate as U+FFFD: one code unit for one, so the natives' indices
-  // are the script's.
-  function ToWellFormed(s) {
+  // The string with each lone surrogate as U+0001, which breaks as a surrogate does in all three
+  // granularities (Control for graphemes, Other for words and sentences); U+FFFD would join a
+  // following mark. One code unit for one, so the natives' indices are the script's.
+  function WithoutLoneSurrogates(s) {
     let out = '';
     let from = 0;
     for (let i = 0; i < s.length; i++) {
@@ -1393,20 +1394,26 @@
           continue;
         }
       }
-      out += call($slice, s, from, i) + '�';
+      out += call($slice, s, from, i) + '\u0001';
       from = i + 1;
     }
     return from === 0 ? s : out + call($slice, s, from);
   }
 
   // The segments' ends, each followed by 1 when the segment is word-like, computed on first use.
+  // The segmenter keeps the last string's, so segment(text).containing(i) per caret move costs
+  // one pass per text, not one per call.
   function boundariesOf(s) {
     if (s.ends === undefined) {
-      const { locale, granularity } = s.segmenter;
+      const segmenter = s.segmenter;
       const text = s.string;
-      // null when a lone surrogate did not reach the natives as one code unit.
-      s.ends = segmentBoundaries(locale, granularity, text, text.length) ??
-        segmentBoundaries(locale, granularity, ToWellFormed(text), text.length);
+      if (segmenter.lastString === text) {
+        s.ends = segmenter.lastEnds;
+      } else {
+        s.ends = segmentBoundaries(segmenter.locale, segmenter.granularity, WithoutLoneSurrogates(text));
+        segmenter.lastString = text;
+        segmenter.lastEnds = s.ends;
+      }
     }
     return s.ends;
   }

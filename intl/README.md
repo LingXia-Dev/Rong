@@ -69,7 +69,8 @@ How the tag list maps to what is exported:
   1,960 KB, 1,521 KB gzipped); Thai, Lao, Khmer and Burmese their dictionaries
   (`SegmenterDictionaryExtendedV2`, 1,012 KB together). Without a script's dictionary its text
   splits by grapheme cluster, each segment word-like, as UAX #29's rules split ideographs
-  (katakana still joins by rule). The LSTM models (`SegmenterLstmAutoV1`) are not used. An app
+  (katakana still joins by rule); ideographs outside the BMP split that way even with `cjdict`,
+  which ICU4X consults only for BMP text. The LSTM models (`SegmenterLstmAutoV1`) are not used. An app
   that wants the dictionaries without growing its main blob can ship them in a second blob,
   `IntlData::with_supplement`, read for the markers the first lacks:
 

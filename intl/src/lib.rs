@@ -447,21 +447,18 @@ where
             move |own: JSContext<E::Context>,
                   locale: String,
                   granularity: String,
-                  text: String,
-                  length: f64|
-                  -> JSResult<Option<Vec<f64>>> {
+                  text: String|
+                  -> JSResult<Vec<f64>> {
                 let state = state(&own)?;
+                // The script passes no lone surrogate, so these are its own code units.
                 let text: Vec<u16> = text.encode_utf16().collect();
-                if text.len() as f64 != length {
-                    return Ok(None);
-                }
-                Ok(Some(segmenter::segment(
+                Ok(segmenter::segment(
                     &state.segmenters,
                     &state.data,
                     &locale,
                     &granularity,
                     &text,
-                )))
+                ))
             },
         )?,
     )?;

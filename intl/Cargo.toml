@@ -12,6 +12,8 @@ keywords.workspace = true
 categories.workspace = true
 documentation = "https://docs.rs/rong"
 readme = "README.md"
+# The test blobs (2 MB of dictionaries among them) are read only by the tests.
+exclude = ["tests/data"]
 
 [dependencies]
 rong_core = { workspace = true }

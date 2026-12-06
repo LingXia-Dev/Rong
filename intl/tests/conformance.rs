@@ -10,7 +10,7 @@ use std::io::Write;
 
 const BLOB: &[u8] = include_bytes!("data/intl-test.postcard");
 /// The Chinese and Japanese word dictionary, as a supplement to the blob.
-const CJDICT: &[u8] = include_bytes!("data/cjdict.postcard");
+const DICTIONARIES: &[u8] = include_bytes!("data/dictionaries.postcard");
 const HARNESS: &str = include_str!("conformance/harness.js");
 const FILES: &[(&str, &str)] = &[
     ("intl_object.js", include_str!("conformance/intl_object.js")),
@@ -57,7 +57,7 @@ fn install_intl(ctx: &JSContext, locale: Option<&str>) -> Result<bool, String> {
         return Ok(false);
     }
     let data = rong_intl::IntlData::try_from_static_blob(BLOB)
-        .and_then(|data| data.with_supplement(CJDICT))
+        .and_then(|data| data.with_supplement(DICTIONARIES))
         .map_err(|e| e.to_string())?;
     let settings = rong_intl::IntlSettings {
         locale: locale.map(str::to_string),

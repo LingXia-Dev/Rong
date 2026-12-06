@@ -4,7 +4,8 @@
 //! the `cjdict` dictionary (`SegmenterDictionaryAutoV2`), and in Thai, Lao, Khmer and Burmese the
 //! `SegmenterDictionaryExtendedV2` dictionaries. Where the blob has no dictionary for a script,
 //! its text splits by grapheme cluster, each a word, as UAX #29's own rules split ideographs:
-//! ICU4X alone would make the whole run one segment and log a warning on every call.
+//! ICU4X alone would make the whole run one segment and log a warning on every call. Ideographs
+//! outside the BMP split that way too, since ICU4X sends them to the rules.
 
 use crate::data::IntlData;
 use icu::locale::LanguageIdentifier;
@@ -123,7 +124,15 @@ impl Words {
         grapheme: Option<&GraphemeClusterSegmenter>,
         push: &mut impl FnMut(usize, bool),
     ) {
-        let by_grapheme = |unit: u16| Complex::of(unit).is_some_and(|s| self.missing[s as usize]);
+        // ICU4X picks its dictionary by code unit, so a supplementary ideograph reaches the rules,
+        // which join a run of them: it splits by grapheme cluster with or without a dictionary.
+        let by_grapheme = |at: usize| match code_point(text, at) {
+            0x20000..=0x3FFFD => true,
+            point => u16::try_from(point)
+                .ok()
+                .and_then(Complex::of)
+                .is_some_and(|s| self.missing[s as usize]),
+        };
         let by_rule = |from: usize, to: usize, push: &mut dyn FnMut(usize, bool)| {
             let mut breaks = self.segmenter.as_borrowed().segment_utf16(&text[from..to]);
             // The first boundary is the start of the text.
@@ -132,12 +141,16 @@ impl Words {
                 push(from + end, breaks.is_word_like());
             }
         };
-        if !text.iter().any(|&unit| by_grapheme(unit)) {
+        if !(0..text.len()).any(&by_grapheme) {
             return by_rule(0, text.len(), push);
         }
         let boundaries: Vec<usize> = match grapheme {
             Some(segmenter) => segmenter.as_borrowed().segment_utf16(text).collect(),
-            None => (0..=text.len()).collect(),
+            None => {
+                let mut ends = vec![0];
+                code_points(text, |end, _| ends.push(end));
+                ends
+            }
         };
         let mut start = 0;
         let mut k = 0;
@@ -145,13 +158,13 @@ impl Words {
             while boundaries[k] <= start {
                 k += 1;
             }
-            if by_grapheme(text[start]) {
+            if by_grapheme(start) {
                 push(boundaries[k], true);
                 start = boundaries[k];
             } else {
                 // Rules up to the next grapheme cluster in a script without its dictionary;
                 // ICU4X breaks before a complex run anyway.
-                while boundaries[k] < text.len() && !by_grapheme(text[boundaries[k]]) {
+                while boundaries[k] < text.len() && !by_grapheme(boundaries[k]) {
                     k += 1;
                 }
                 by_rule(start, boundaries[k], push);
@@ -162,7 +175,7 @@ impl Words {
 }
 
 /// The scripts ICU4X segments by dictionary (or model), as its own UTF-16 iterator classifies
-/// them: by code unit, so supplementary ideographs follow the rules.
+/// them: by code unit.
 #[derive(Clone, Copy)]
 enum Complex {
     ChineseOrJapanese,
@@ -294,6 +307,14 @@ pub(crate) fn segment(
         },
     }
     out
+}
+
+/// The code point starting at `at`; a lone surrogate is its own.
+fn code_point(text: &[u16], at: usize) -> u32 {
+    match char::decode_utf16(text[at..].iter().copied()).next() {
+        Some(Ok(c)) => c as u32,
+        _ => u32::from(text[at]),
+    }
 }
 
 /// Calls `f` with the end of each code point and the code point; a lone surrogate is its own.

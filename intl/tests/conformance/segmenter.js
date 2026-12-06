@@ -172,6 +172,43 @@ test('sec-intl-segmenter-grapheme', 'lone surrogates are segments of their own, 
   assert.deepEqual(words.map((d) => d.index), [0, 1, 2, 3]);
 });
 
+only('rong', 'JavaScriptCore joins a mark or ZWJ to a lone surrogate before it, against UAX #29 GB4',
+  'sec-intl-segmenter-grapheme', 'a lone surrogate breaks as a control: a following mark is its own cluster', () => {
+  assert.deepEqual(segments('grapheme', '\uD800\u0301'), ['\uD800', '\u0301']);
+  assert.deepEqual(segments('grapheme', '\uDC00\u200D'), ['\uDC00', '\u200D']);
+  assert.deepEqual(segments('grapheme', 'e\u0301\uD800'), ['e\u0301', '\uD800']);
+});
+
+test('sec-%intlsegmentsprototype%.containing', 'segments of one string agree across segment() calls', () => {
+  const segmenter = new S('en', { granularity: 'word' });
+  const text = 'one two three';
+  assert.deepEqual(segmenter.segment(text).containing(5), { segment: 'two', index: 4, input: text, isWordLike: true });
+  assert.deepEqual(segmenter.segment(text).containing(9), { segment: 'three', index: 8, input: text, isWordLike: true });
+  assert.sameValue(segmenter.segment('four').containing(1).segment, 'four', 'another string is segmented afresh');
+  assert.sameValue(segmenter.segment(text).containing(0).segment, 'one');
+});
+
+only('rong', 'ICU joins supplementary ideographs by its dictionary; rong splits them one per word',
+  'sec-intl-segmenter-word', 'ideographs outside the BMP split one per word', () => {
+  assert.deepEqual(segments('word', '\u{20BB7}\u{20000}', 'zh'), ['\u{20BB7}', '\u{20000}']);
+  assert.deepEqual(segments('word', '\u{20BB7}\u{20000}', 'en'), ['\u{20BB7}', '\u{20000}']);
+  const mixed = [...new S('zh', { granularity: 'word' }).segment('\u{20BB7}北京')];
+  assert.deepEqual(mixed.map((d) => [d.segment, d.isWordLike]), [['\u{20BB7}', true], ['北京', true]]);
+});
+
+test('sec-intl-segmenter-word', 'Thai words from the dictionary', () => {
+  const th = [...new S('th', { granularity: 'word' }).segment('ภาษาไทยง่ายนิดเดียว')];
+  assert.deepEqual(th.map((d) => d.segment), ['ภาษา', 'ไทย', 'ง่าย', 'นิด', 'เดียว']);
+  assert.deepEqual(th.map((d) => d.isWordLike), [true, true, true, true, true]);
+});
+
+only('rong', 'the reference engine ships every dictionary; the suite leaves Lao\'s out',
+  'sec-intl-segmenter-word', 'a script without its dictionary splits by grapheme cluster beside one with it', () => {
+  const words = [...new S('en', { granularity: 'word' }).segment('ສະບາຍ ไทย')];
+  assert.deepEqual(words.map((d) => d.segment), ['ສ', 'ະ', 'ບ', 'າ', 'ຍ', ' ', 'ไทย']);
+  assert.deepEqual(words.map((d) => d.isWordLike), [true, true, true, true, true, false, true]);
+});
+
 test('sec-intl-segmenter-word', 'words: punctuation, numbers, apostrophes, whitespace runs', () => {
   assert.deepEqual(segments('word', "It's 3.14,  isn't it?"),
     ["It's", ' ', '3.14', ',', '  ', "isn't", ' ', 'it', '?']);
