@@ -9,7 +9,7 @@
     resolveNumberFormat, numberFormatParts, numberFormatRangeParts, currencyDigits,
     resolveDateTimeFormat, primaryTimeZone, systemTimeZone, dateTimeFormatFields,
     dateTimeFormatParts, dateTimeFormatRangeParts, transformCase,
-    relativeTimeParts, listParts,
+    relativeTimeParts, listParts, segmentBoundaries,
   } = natives;
   const $Object = Object;
   const $String = String;
@@ -1364,6 +1364,176 @@
     __proto__: null, value: 'Intl.ListFormat', writable: false, enumerable: false, configurable: true,
   });
 
+  // Intl.Segmenter
+  const segmenterSlots = new $WeakMap();
+  const segmentsSlots = new $WeakMap();
+  const segmentIteratorSlots = new $WeakMap();
+  const IteratorPrototype = $getPrototypeOf($getPrototypeOf([][$iterator]()));
+
+  function segmenterOf(segmenter, method) {
+    const slots = isObject(segmenter) ? call($weakGet, segmenterSlots, segmenter) : undefined;
+    if (slots === undefined) {
+      throw new $TypeError('Intl.Segmenter.prototype.' + method + ' called on an incompatible receiver');
+    }
+    return slots;
+  }
+
+  // The string with each lone surrogate as U+FFFD: one code unit for one, so the natives' indices
+  // are the script's.
+  function ToWellFormed(s) {
+    let out = '';
+    let from = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = call($charCodeAt, s, i);
+      if (c < 0xd800 || c > 0xdfff) continue;
+      if (c <= 0xdbff && i + 1 < s.length) {
+        const d = call($charCodeAt, s, i + 1);
+        if (d >= 0xdc00 && d <= 0xdfff) {
+          i++;
+          continue;
+        }
+      }
+      out += call($slice, s, from, i) + '�';
+      from = i + 1;
+    }
+    return from === 0 ? s : out + call($slice, s, from);
+  }
+
+  // The segments' ends, each followed by 1 when the segment is word-like, computed on first use.
+  function boundariesOf(s) {
+    if (s.ends === undefined) {
+      const { locale, granularity } = s.segmenter;
+      const text = s.string;
+      // null when a lone surrogate did not reach the natives as one code unit.
+      s.ends = segmentBoundaries(locale, granularity, text, text.length) ??
+        segmentBoundaries(locale, granularity, ToWellFormed(text), text.length);
+    }
+    return s.ends;
+  }
+
+  // CreateSegmentDataObject for the segment ending at ends[k].
+  function SegmentData(s, ends, k) {
+    const start = k === 0 ? 0 : ends[k - 2];
+    const end = ends[k];
+    const result = {};
+    define(result, 'segment', call($slice, s.string, start, end), true, true);
+    define(result, 'index', start, true, true);
+    define(result, 'input', s.string, true, true);
+    if (s.segmenter.granularity === 'word') define(result, 'isWordLike', ends[k + 1] === 1, true, true);
+    return result;
+  }
+
+  // Derived and never calling super, as PluralRules.
+  class Segmenter extends $Object {
+    constructor() {
+      let proto = new.target.prototype;
+      if (!isObject(proto)) proto = SegmenterPrototype;
+      const segmenter = $create(proto);
+      const requested = CanonicalizeLocaleList(arguments[0]);
+      const options = GetOptionsObject(arguments[1]);
+      GetOption(options, 'localeMatcher', 'string', ['lookup', 'best fit'], 'best fit');
+      const slots = $create(null);
+      slots.locale = resolveLocale('Segmenter', requested);
+      slots.granularity = GetOption(options, 'granularity', 'string', ['grapheme', 'word', 'sentence'], 'grapheme');
+      call($weakSet, segmenterSlots, segmenter, slots);
+      return segmenter;
+    }
+
+    static supportedLocalesOf(locales) {
+      return SupportedLocales('Segmenter', locales, arguments[1]);
+    }
+
+    segment(string) {
+      const segmenter = segmenterOf(this, 'segment');
+      const s = $create(null);
+      s.segmenter = segmenter;
+      s.string = ToString(string);
+      s.ends = undefined;
+      const segments = $create(SegmentsPrototype);
+      call($weakSet, segmentsSlots, segments, s);
+      return segments;
+    }
+
+    resolvedOptions() {
+      const s = segmenterOf(this, 'resolvedOptions');
+      const options = {};
+      define(options, 'locale', s.locale, true, true);
+      define(options, 'granularity', s.granularity, true, true);
+      return options;
+    }
+  }
+  $setPrototypeOf(Segmenter, $FunctionPrototype);
+  const SegmenterPrototype = Segmenter.prototype;
+  $defineProperty(SegmenterPrototype, $toStringTag, {
+    __proto__: null, value: 'Intl.Segmenter', writable: false, enumerable: false, configurable: true,
+  });
+
+  function segmentsOf(segments, method) {
+    const s = isObject(segments) ? call($weakGet, segmentsSlots, segments) : undefined;
+    if (s === undefined) throw new $TypeError('%Segments.prototype%.' + method + ' called on an incompatible receiver');
+    return s;
+  }
+
+  // %IntlSegmentsPrototype%
+  const segmentsMethods = {
+    containing(index) {
+      const s = segmentsOf(this, 'containing');
+      let n = +index; // ToIntegerOrInfinity
+      n = n !== n ? 0 : $trunc(n);
+      if (n < 0 || n >= s.string.length) return undefined;
+      const ends = boundariesOf(s);
+      // The first segment ending after n.
+      let lo = 0;
+      let hi = ends.length / 2 - 1;
+      while (lo < hi) {
+        const mid = $floor((lo + hi) / 2);
+        if (ends[mid * 2] > n) hi = mid;
+        else lo = mid + 1;
+      }
+      return SegmentData(s, ends, lo * 2);
+    },
+    [$iterator]() {
+      const s = segmentsOf(this, '[Symbol.iterator]');
+      const iterator = $create(SegmentIteratorPrototype);
+      const state = $create(null);
+      state.segments = s;
+      state.next = 0;
+      call($weakSet, segmentIteratorSlots, iterator, state);
+      return iterator;
+    },
+  };
+  const SegmentsPrototype = $create($Object.prototype);
+  define(SegmentsPrototype, 'containing', segmentsMethods.containing, false, true);
+  define(SegmentsPrototype, $iterator, segmentsMethods[$iterator], false, true);
+
+  // %IntlSegmentIteratorPrototype%
+  const segmentIteratorMethods = {
+    next() {
+      const state = isObject(this) ? call($weakGet, segmentIteratorSlots, this) : undefined;
+      if (state === undefined) {
+        throw new $TypeError('%SegmentIterator.prototype%.next called on an incompatible receiver');
+      }
+      const s = state.segments;
+      const ends = boundariesOf(s);
+      const result = {};
+      if (state.next >= ends.length) {
+        define(result, 'value', undefined, true, true);
+        define(result, 'done', true, true, true);
+        return result;
+      }
+      const value = SegmentData(s, ends, state.next);
+      state.next += 2;
+      define(result, 'value', value, true, true);
+      define(result, 'done', false, true, true);
+      return result;
+    },
+  };
+  const SegmentIteratorPrototype = $create(IteratorPrototype);
+  define(SegmentIteratorPrototype, 'next', segmentIteratorMethods.next, false, true);
+  $defineProperty(SegmentIteratorPrototype, $toStringTag, {
+    __proto__: null, value: 'Segmenter String Iterator', writable: false, enumerable: false, configurable: true,
+  });
+
   const Intl = {};
   $defineProperty(Intl, Symbol.toStringTag, {
     value: 'Intl', writable: false, enumerable: false, configurable: true,
@@ -1379,6 +1549,7 @@
   define(Intl, 'PluralRules', PluralRules, false, true);
   define(Intl, 'RelativeTimeFormat', RelativeTimeFormat, false, true);
   define(Intl, 'ListFormat', ListFormat, false, true);
+  define(Intl, 'Segmenter', Segmenter, false, true);
   $defineProperty(globalThis, 'Intl', {
     value: Intl, writable: true, enumerable: false, configurable: true,
   });

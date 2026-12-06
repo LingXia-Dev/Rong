@@ -24,6 +24,8 @@ struct Inner {
     expander: LocaleExpander,
     fallbacker: LocaleFallbacker,
     fallback_locale: std::cell::OnceCell<String>,
+    /// A second blob, for markers the first leaves out (`with_supplement`).
+    supplement: std::cell::OnceCell<BlobDataProvider>,
     /// [`IntlData::locales`] and [`IntlData::locales_any`] by marker. Listing walks every id
     /// the blob holds for the marker (thousands for the date patterns of a full blob), and
     /// every constructor and `supportedLocalesOf` asks again.
@@ -70,6 +72,7 @@ impl IntlData {
             expander,
             fallbacker,
             fallback_locale: std::cell::OnceCell::new(),
+            supplement: std::cell::OnceCell::new(),
             locale_lists: RefCell::default(),
         })))
     }
@@ -94,6 +97,19 @@ impl IntlData {
                 let _ = self.0.fallback_locale.set(canonical);
             }
         }
+        Ok(self)
+    }
+
+    /// Adds a second blob that answers for the data markers this one lacks, such as the word
+    /// break dictionaries an app ships only when it needs them (see `Intl.Segmenter`). A marker
+    /// is read from one blob or the other, never merged, and the supported locales of each
+    /// service still come from the first blob. Set once.
+    pub fn with_supplement(self, blob: &'static [u8]) -> JSResult<Self> {
+        let provider = BlobDataProvider::try_new_from_static_blob(blob).map_err(invalid)?;
+        self.0
+            .supplement
+            .set(provider)
+            .map_err(|_| invalid("it already has a supplement"))?;
         Ok(self)
     }
 
@@ -190,6 +206,7 @@ impl IntlData {
     pub(crate) fn provider(&self) -> Provider<'_> {
         Provider {
             blob: &self.0.blob,
+            supplement: self.0.supplement.get(),
             fallbacker: &self.0.fallbacker,
         }
     }
@@ -212,9 +229,10 @@ impl IntlData {
 
 /// The blob behind locale fallback: a request for `en-GB` is answered from
 /// `en` when the blob holds no `en-GB` of its own. The response's metadata
-/// names the locale that answered.
+/// names the locale that answered. A marker the blob lacks is read from the supplement.
 pub(crate) struct Provider<'a> {
     blob: &'a BlobDataProvider,
+    supplement: Option<&'a BlobDataProvider>,
     fallbacker: &'a LocaleFallbacker,
 }
 
@@ -223,7 +241,25 @@ where
     for<'a> DeserializingBufferProvider<'a, BlobDataProvider>: DataProvider<M>,
 {
     fn load(&self, req: DataRequest) -> Result<DataResponse<M>, DataError> {
-        let blob = self.blob.as_deserializing();
+        match (self.load_from(self.blob, req), self.supplement) {
+            (Err(e), Some(supplement)) if e.kind == DataErrorKind::MarkerNotFound => {
+                self.load_from(supplement, req)
+            }
+            (result, _) => result,
+        }
+    }
+}
+
+impl Provider<'_> {
+    fn load_from<M: DataMarker>(
+        &self,
+        blob: &BlobDataProvider,
+        req: DataRequest,
+    ) -> Result<DataResponse<M>, DataError>
+    where
+        for<'a> DeserializingBufferProvider<'a, BlobDataProvider>: DataProvider<M>,
+    {
+        let blob = blob.as_deserializing();
         if M::INFO.is_singleton {
             return DataProvider::<M>::load(&blob, req);
         }

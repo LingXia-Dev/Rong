@@ -157,3 +157,50 @@ fn missing_number_data_throws_and_is_reported() -> Result<(), String> {
     assert_eq!(after, "en-US");
     Ok(())
 }
+
+/// Without the dictionaries, Han, hiragana and Thai split by grapheme cluster, each a word, as
+/// UAX #29's rules split ideographs; katakana joins by rule. Constructing never throws.
+#[test]
+fn words_without_the_dictionary_break_by_rule() -> Result<(), String> {
+    let rt = RongJS::runtime();
+    let data = rong_intl::IntlData::try_from_static_blob(TEST_BLOB).map_err(|e| e.to_string())?;
+    let Some(ctx) = context(&rt, data, "zh")? else {
+        return Ok(());
+    };
+    let got = eval(
+        &ctx,
+        "const words = (t) => [...new Intl.Segmenter('zh', { granularity: 'word' }).segment(t)] \
+           .map((d) => d.segment + (d.isWordLike ? '*' : '')).join('|'); \
+         [words('我们今天去北京。'), words('abc中文 x'), words('こんにちは世界カタカナ'), \
+          words('ภาษาไทย ok'), words('漢\\u0301字')].join(' / ')",
+    )?;
+    assert_eq!(
+        got,
+        "我*|们*|今*|天*|去*|北*|京*|。 / abc*|中*|文*| |x* / こ*|ん*|に*|ち*|は*|世*|界*|カタカナ* \
+         / ภ*|า*|ษ*|า*|ไ*|ท*|ย*| |ok* / 漢\u{301}*|字*"
+    );
+    Ok(())
+}
+
+/// A blob with no break rules at all: graphemes and words split by code point, sentences not at
+/// all, reported once per granularity; nothing throws.
+#[test]
+fn missing_break_rules_fall_back_and_are_reported_once() -> Result<(), String> {
+    let rt = RongJS::runtime();
+    let data = rong_intl::IntlData::try_from_static_blob(NO_PLURALS).map_err(|e| e.to_string())?;
+    let Some(ctx) = context(&rt, data, "en-US")? else {
+        return Ok(());
+    };
+    let got = eval(
+        &ctx,
+        "const split = (g, t) => [...new Intl.Segmenter('en', { granularity: g }).segment(t)] \
+           .map((d) => d.segment + (d.isWordLike ? '*' : '')).join('|'); \
+         [split('grapheme', 'a😀b'), split('grapheme', 'e\\u0301'), split('word', 'a b'), \
+          split('sentence', 'A. B.'), split('word', 'c'), split('sentence', '')].join(' / ')",
+    )?;
+    assert_eq!(got, "a|😀|b / e|\u{301} / a*| |b* / A. B. / c* / ");
+    assert_eq!(lines_with("no grapheme break rules").len(), 1);
+    assert_eq!(lines_with("no word break rules").len(), 1);
+    assert_eq!(lines_with("no sentence break rules").len(), 1);
+    Ok(())
+}

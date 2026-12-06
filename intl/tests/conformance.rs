@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 const BLOB: &[u8] = include_bytes!("data/intl-test.postcard");
+/// The Chinese and Japanese word dictionary, as a supplement to the blob.
+const CJDICT: &[u8] = include_bytes!("data/cjdict.postcard");
 const HARNESS: &str = include_str!("conformance/harness.js");
 const FILES: &[(&str, &str)] = &[
     ("intl_object.js", include_str!("conformance/intl_object.js")),
@@ -35,6 +37,7 @@ const FILES: &[(&str, &str)] = &[
     ),
     ("robustness.js", include_str!("conformance/robustness.js")),
     ("regressions.js", include_str!("conformance/regressions.js")),
+    ("segmenter.js", include_str!("conformance/segmenter.js")),
 ];
 
 fn log(line: &str) {
@@ -53,7 +56,9 @@ fn install_intl(ctx: &JSContext, locale: Option<&str>) -> Result<bool, String> {
     if native {
         return Ok(false);
     }
-    let data = rong_intl::IntlData::try_from_static_blob(BLOB).map_err(|e| e.to_string())?;
+    let data = rong_intl::IntlData::try_from_static_blob(BLOB)
+        .and_then(|data| data.with_supplement(CJDICT))
+        .map_err(|e| e.to_string())?;
     let settings = rong_intl::IntlSettings {
         locale: locale.map(str::to_string),
         ..Default::default()
