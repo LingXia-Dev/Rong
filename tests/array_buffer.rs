@@ -166,3 +166,25 @@ fn test_array_buffer_error_cases() {
         Ok(())
     });
 }
+
+#[test]
+fn data_view_bytes_reads_the_view_window() {
+    run(|ctx| {
+        install_data_view_access(ctx)?;
+        let view: JSObject = ctx.eval(Source::from_bytes(
+            r#"
+            const view = new DataView(new Uint8Array([1, 2, 3, 4, 5]).buffer, 1, 3);
+            // Captured getters ignore a shadowing property.
+            Object.defineProperty(view, "byteLength", { value: 99 });
+            view
+            "#,
+        ))?;
+        assert_eq!(data_view_bytes(&view)?, Some(vec![2, 3, 4]));
+
+        let typed: JSObject = ctx.eval(Source::from_bytes("new Uint8Array([1, 2])"))?;
+        assert_eq!(data_view_bytes(&typed)?, None);
+        let plain: JSObject = ctx.eval(Source::from_bytes("({ buffer: new ArrayBuffer(2) })"))?;
+        assert_eq!(data_view_bytes(&plain)?, None);
+        Ok(())
+    });
+}

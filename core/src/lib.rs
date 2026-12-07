@@ -53,7 +53,7 @@ pub use value::{
     AnyJSTypedArray, Coerced, FromJSValue, IntoJSValue, JSArray, JSArrayBuffer, JSBytes, JSDate,
     JSException, JSFunc, JSObject, JSProxy, JSSymbol, JSTypedArray, JSTypedArrayKind, JSValue,
     JSValueType, JsonToJSValue, PropertyAttributes, PropertyDescriptor, PropertyKey, SharedBytes,
-    TypedArrayElement, Uint8Clamped,
+    TypedArrayElement, Uint8Clamped, data_view_bytes, install_data_view_access,
 };
 
 #[doc(hidden)]

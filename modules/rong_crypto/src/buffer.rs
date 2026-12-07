@@ -6,31 +6,15 @@
 //! `rong_http` use for reading binary arguments.
 
 use rong::{
-    AnyJSTypedArray, JSArray, JSArrayBuffer, JSContext, JSFunc, JSObject, JSResult, JSValue, Source,
+    AnyJSTypedArray, JSArrayBuffer, JSContext, JSResult, JSValue, data_view_bytes,
+    install_data_view_access,
 };
 
 use crate::error;
 
-struct DataViewAccess {
-    buffer: JSFunc,
-    offset: JSFunc,
-    length: JSFunc,
-}
-
-/// Capture the engine's brand-checking accessors before application code runs.
-/// Calling them directly ignores shadowed properties and accepts subclasses.
+/// Capture the `DataView` getters before application code runs.
 pub(crate) fn init(ctx: &JSContext) -> JSResult<()> {
-    if ctx.get_state::<DataViewAccess>().is_none() {
-        let getters: JSArray = ctx.eval(Source::from_bytes(
-            "['buffer', 'byteOffset', 'byteLength'].map(name => Object.getOwnPropertyDescriptor(DataView.prototype, name).get)",
-        ))?;
-        ctx.set_state(DataViewAccess {
-            buffer: getters.get(0)?,
-            offset: getters.get(1)?,
-            length: getters.get(2)?,
-        });
-    }
-    Ok(())
+    install_data_view_access(ctx)
 }
 
 /// Copy the bytes out of an `ArrayBuffer` or any `ArrayBufferView`.
@@ -54,30 +38,6 @@ pub(crate) fn buffer_source(value: &JSValue, label: &str) -> JSResult<Vec<u8>> {
     }
 
     Err(not_buffer_source(label))
-}
-
-/// `BufferSource` includes `DataView`, which is an `ArrayBufferView` but not a
-/// typed array, so `AnyJSTypedArray` does not accept it.
-fn data_view_bytes(object: &JSObject) -> JSResult<Option<Vec<u8>>> {
-    let ctx = object.context();
-    let access = ctx
-        .get_state::<DataViewAccess>()
-        .ok_or_else(|| error::operation("DataView accessors are not initialized"))?;
-    let Ok(buffer_obj) = access.buffer.call::<_, JSObject>(Some(object.clone()), ()) else {
-        return Ok(None);
-    };
-    let buffer = JSArrayBuffer::from_object(buffer_obj)
-        .ok_or_else(|| error::type_error("DataView.buffer must be an ArrayBuffer"))?;
-    let byte_offset = access.offset.call::<_, f64>(Some(object.clone()), ())? as usize;
-    let byte_length = access.length.call::<_, f64>(Some(object.clone()), ())? as usize;
-    let end = byte_offset
-        .checked_add(byte_length)
-        .ok_or_else(|| error::operation("DataView range overflows its ArrayBuffer"))?;
-    let bytes = buffer
-        .as_slice()
-        .get(byte_offset..end)
-        .ok_or_else(|| error::operation("DataView exceeds its ArrayBuffer"))?;
-    Ok(Some(bytes.to_vec()))
 }
 
 /// Wrap owned bytes in a fresh `ArrayBuffer`, which is what every
