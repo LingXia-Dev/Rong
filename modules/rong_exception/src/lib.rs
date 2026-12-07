@@ -150,13 +150,6 @@ impl DOMException {
         "NotImplemented".to_string()
     }
 
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-    }
-
     /// Create a new DOMException instance
     ///
     /// # Arguments

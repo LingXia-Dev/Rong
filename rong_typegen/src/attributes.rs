@@ -16,7 +16,7 @@ pub struct JsMethodOptions {
     pub getter: bool,
     pub setter: bool,
     pub enumerable: bool,
-    pub gc_mark: bool,
+    pub adopt: bool,
     pub constructor: bool,
     pub private: bool,
     pub ts_return: Option<String>,
@@ -119,8 +119,8 @@ pub fn js_method_options(attrs: &[Attribute]) -> Result<Option<JsMethodOptions>>
                 Meta::Path(path) if path.is_ident("enumerable") => {
                     set_flag(&mut options.enumerable, &path, "enumerable")?
                 }
-                Meta::Path(path) if path.is_ident("gc_mark") => {
-                    set_flag(&mut options.gc_mark, &path, "gc_mark")?
+                Meta::Path(path) if path.is_ident("adopt") => {
+                    set_flag(&mut options.adopt, &path, "adopt")?
                 }
                 Meta::Path(path) if path.is_ident("constructor") => {
                     set_flag(&mut options.constructor, &path, "constructor")?
@@ -161,13 +161,13 @@ pub fn js_method_options(attrs: &[Attribute]) -> Result<Option<JsMethodOptions>>
         if options.constructor
             && (options.getter
                 || options.setter
-                || options.gc_mark
+                || options.adopt
                 || options.enumerable
                 || options.rename.is_some())
         {
             return Err(syn::Error::new_spanned(
                 attr,
-                "constructor cannot be combined with getter, setter, gc_mark, enumerable, or rename",
+                "constructor cannot be combined with getter, setter, adopt, enumerable, or rename",
             ));
         }
         if options.constructor && options.ts_return.is_some() {
@@ -194,7 +194,7 @@ pub fn js_method_options(attrs: &[Attribute]) -> Result<Option<JsMethodOptions>>
                 "enumerable is only valid on a getter or setter",
             ));
         }
-        if options.gc_mark
+        if options.adopt
             && (options.rename.is_some()
                 || options.getter
                 || options.setter
@@ -204,7 +204,7 @@ pub fn js_method_options(attrs: &[Attribute]) -> Result<Option<JsMethodOptions>>
         {
             return Err(syn::Error::new_spanned(
                 attr,
-                "gc_mark cannot be combined with getter, setter, rename, enumerable, ts_return, or ts_params",
+                "adopt cannot be combined with getter, setter, rename, enumerable, ts_return, or ts_params",
             ));
         }
         result = Some(options);
@@ -245,7 +245,7 @@ pub fn validate_js_method_signature(method: &ImplItemFn, options: &JsMethodOptio
             "a JavaScript setter must accept exactly one visible parameter",
         ));
     }
-    if options.gc_mark {
+    if options.adopt {
         let valid_receiver = receiver.is_some_and(|receiver| {
             matches!(receiver.kind, syn::ReceiverKind::Reference(_, _, None))
         });
@@ -258,7 +258,7 @@ pub fn validate_js_method_signature(method: &ImplItemFn, options: &JsMethodOptio
         if !valid_receiver || raw_params != 1 {
             return Err(syn::Error::new_spanned(
                 &method.sig.inputs,
-                "gc_mark requires an `&self` receiver and exactly one mark function parameter",
+                "adopt requires an `&self` receiver and exactly one owner parameter",
             ));
         }
     }

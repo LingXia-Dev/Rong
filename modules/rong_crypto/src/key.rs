@@ -1,6 +1,9 @@
 //! `CryptoKey` and the key-usage rules the operations enforce.
 
-use rong::{Class, JSArray, JSContext, JSFunc, JSObject, JSResult, JSValue, js_class, js_method};
+use rong::function::This;
+use rong::{
+    Class, Held, JSArray, JSContext, JSFunc, JSObject, JSResult, JSValue, js_class, js_method,
+};
 
 use crate::algorithm::Algorithm;
 use crate::error;
@@ -118,10 +121,11 @@ impl KeyAlgorithm {
     }
 }
 
+/// Held by the key's JS object.
 #[derive(Default)]
 struct JsKeyCache {
-    algorithm: Option<JSObject>,
-    usages: Option<JSArray>,
+    algorithm: Option<Held<JSObject>>,
+    usages: Option<Held<JSArray>>,
 }
 
 /// The Web Cryptography `CryptoKey` interface.
@@ -220,44 +224,33 @@ impl CryptoKey {
     }
 
     #[js_method(getter, enumerable)]
-    fn algorithm(&self, ctx: JSContext) -> JSResult<JSObject> {
+    fn algorithm(&self, ctx: JSContext, this: This<JSObject>) -> JSResult<JSObject> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(algorithm) = cache.algorithm.as_ref() {
-            return Ok(algorithm.clone());
+        if let Some(algorithm) = cache.algorithm.as_ref().map(|held| held.get(&ctx)) {
+            if let Some(algorithm) = algorithm? {
+                return Ok(algorithm);
+            }
         }
         let algorithm = self.algorithm.to_js_object(&ctx)?;
-        cache.algorithm = Some(algorithm.clone());
+        cache.algorithm = Some(Held::new(&this, algorithm.clone())?);
         Ok(algorithm)
     }
 
     #[js_method(getter, enumerable)]
-    fn usages(&self, ctx: JSContext) -> JSResult<JSArray> {
+    fn usages(&self, ctx: JSContext, this: This<JSObject>) -> JSResult<JSArray> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(usages) = cache.usages.as_ref() {
-            return Ok(usages.clone());
+        if let Some(usages) = cache.usages.as_ref().map(|held| held.get(&ctx)) {
+            if let Some(usages) = usages? {
+                return Ok(usages);
+            }
         }
         let array = JSArray::new(&ctx)?;
         for usage in &self.usages {
             array.push(usage.as_str())?;
         }
         freeze_js(&ctx, array.clone())?;
-        cache.usages = Some(array.clone());
+        cache.usages = Some(Held::new(&this, array.clone())?);
         Ok(array)
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        if let Ok(cache) = self.cache.lock() {
-            if let Some(algorithm) = cache.algorithm.as_ref() {
-                mark_fn(algorithm.as_js_value());
-            }
-            if let Some(usages) = cache.usages.as_ref() {
-                mark_fn(usages.as_js_value());
-            }
-        }
     }
 }
 

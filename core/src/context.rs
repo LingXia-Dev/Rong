@@ -46,7 +46,7 @@ pub trait JSContextImpl {
     /// The JavaScript engine's native context type.
     ///
     /// This represents the raw, engine-specific context handle that is used internally
-    type RawContext;
+    type RawContext: Copy;
 
     /// The runtime type associated with this context.
     ///
@@ -541,6 +541,10 @@ impl<C: JSContextImpl> JSContext<C> {
         unsafe { *(*data).thrown_reader.borrow_mut() = reader };
 
         ctx
+    }
+
+    pub(crate) fn raw(&self) -> &C::RawContext {
+        self.rc.inner.as_raw()
     }
 
     /// Returns the host namespace object injected into the JavaScript global scope.

@@ -16,6 +16,7 @@
 //! });
 //! ```
 
+use rong::function::This;
 use rong::{Source, *};
 use std::cell::RefCell;
 use std::ops::Deref;
@@ -344,10 +345,10 @@ pub struct Worker {
     lifecycle: WorkerLifecycle,
     /// Receive messages from the worker thread.
     from_worker: Arc<tokio::sync::Mutex<mpsc::Receiver<FromWorker>>>,
-    /// JS callback for incoming messages.
-    message_handler: Rc<RefCell<Option<JSFunc>>>,
-    /// JS callback for errors.
-    error_handler: Rc<RefCell<Option<JSFunc>>>,
+    /// JS callback for incoming messages, held by the worker's object.
+    message_handler: Rc<RefCell<Option<Held<JSFunc>>>>,
+    /// JS callback for errors, held by the worker's object.
+    error_handler: Rc<RefCell<Option<Held<JSFunc>>>>,
     /// Ensure the main-side polling loop starts only once.
     polling_started: Arc<AtomicBool>,
 }
@@ -468,16 +469,16 @@ impl Worker {
     /// Set the onmessage handler. Also starts the main-side polling loop
     /// that reads messages from the worker thread and dispatches to JS.
     #[js_method(setter, rename = "onmessage")]
-    fn set_onmessage(&self, ctx: JSContext, handler: JSFunc) -> JSResult<()> {
-        *self.message_handler.borrow_mut() = Some(handler);
+    fn set_onmessage(&self, ctx: JSContext, this: This<JSObject>, handler: JSFunc) -> JSResult<()> {
+        *self.message_handler.borrow_mut() = Some(Held::new(&this, handler)?);
 
         self.ensure_polling(ctx);
         Ok(())
     }
 
     #[js_method(setter, rename = "onerror")]
-    fn set_onerror(&self, ctx: JSContext, handler: JSFunc) -> JSResult<()> {
-        *self.error_handler.borrow_mut() = Some(handler);
+    fn set_onerror(&self, ctx: JSContext, this: This<JSObject>, handler: JSFunc) -> JSResult<()> {
+        *self.error_handler.borrow_mut() = Some(Held::new(&this, handler)?);
         self.ensure_polling(ctx);
         Ok(())
     }
@@ -514,12 +515,12 @@ impl Worker {
 
                         match deserialize_worker_value(&polling_ctx, data) {
                             Ok(value) => {
-                                let handler = message_handler.borrow().clone();
+                                let handler = handler_of(&message_handler, &polling_ctx);
                                 if let Some(func) = handler {
                                     let event = JSObject::new(&polling_ctx);
                                     event.set("data", value).ok();
                                     if let Err(e) = func.call_async::<_, ()>(None, (event,)).await {
-                                        let err_handler = error_handler.borrow().clone();
+                                        let err_handler = handler_of(&error_handler, &polling_ctx);
                                         if let Some(err_fn) = err_handler {
                                             let err_message = worker_error_message(&polling_ctx, e);
                                             let err_event =
@@ -539,7 +540,7 @@ impl Worker {
                         }
                     }
                     Some(FromWorker::Error(message)) => {
-                        let err_handler = error_handler.borrow().clone();
+                        let err_handler = handler_of(&error_handler, &polling_ctx);
                         if let Some(err_fn) = err_handler {
                             let err_event = worker_error_event(&polling_ctx, &message);
                             let _ = err_fn.call_async::<_, ()>(None, (err_event,)).await;
@@ -553,18 +554,11 @@ impl Worker {
         });
         *polling_handle_slot.borrow_mut() = polling_handle;
     }
+}
 
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        for slot in [&self.message_handler, &self.error_handler] {
-            if let Some(handler) = slot.borrow().clone() {
-                mark_fn(handler.as_js_value());
-            }
-        }
-    }
+fn handler_of(slot: &Rc<RefCell<Option<Held<JSFunc>>>>, ctx: &JSContext) -> Option<JSFunc> {
+    let held = slot.borrow().clone()?;
+    held.get(ctx).ok().flatten()
 }
 
 impl Drop for Worker {
@@ -875,16 +869,19 @@ mod tests {
             let callback_ctx = ctx.global().context();
             let worker = Worker::new(callback_ctx, script.to_string_lossy().into_owned())?;
             let lifecycle = worker.lifecycle.clone();
+            let worker = Class::lookup::<Worker>(&ctx)?.instance(worker);
             let messages = Arc::new(AtomicUsize::new(0));
             let messages_for_callback = messages.clone();
-            worker.set_onmessage(
+            worker.borrow::<Worker>()?.set_onmessage(
                 ctx.global().context(),
+                This(worker.clone()),
                 JSFunc::new(&ctx, move |_event: JSObject| {
                     messages_for_callback.fetch_add(1, Ordering::SeqCst);
                 })?,
             )?;
-            worker.post_message(ctx.global().context(), JSValue::from_rust(&ctx, "start"))?;
-            let worker = Class::lookup::<Worker>(&ctx)?.instance(worker);
+            worker
+                .borrow::<Worker>()?
+                .post_message(ctx.global().context(), JSValue::from_rust(&ctx, "start"))?;
             ctx.global().set("heldWorker", worker)?;
             tokio::time::timeout(Duration::from_secs(2), async {
                 while messages.load(Ordering::SeqCst) < 2 {
@@ -936,8 +933,11 @@ mod tests {
                     worker_fixture(fixture).to_string_lossy().into_owned(),
                 )?;
                 let lifecycle = worker.lifecycle.clone();
+                let worker_obj = Class::lookup::<Worker>(&ctx)?.instance(worker);
+                let worker = worker_obj.borrow::<Worker>()?;
                 worker.set_onerror(
                     ctx.global().context(),
+                    This(worker_obj.clone()),
                     JSFunc::new(&ctx, move |event: JSObject| {
                         let message = event
                             .get::<_, String>("message")

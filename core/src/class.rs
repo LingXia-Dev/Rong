@@ -37,21 +37,15 @@ pub trait JSClass<V: JSValueImpl>: Sized + 'static {
     /// Configures the class prototype and constructor with methods and properties
     fn class_setup(class: &ClassSetup<V>) -> JSResult<()>;
 
-    /// Marks JavaScript values held by this object to prevent garbage collection.
+    /// Hands this instance's [unowned](crate::Held::unowned) values to its JS
+    /// object, once that object exists; core calls it from [`Class::instance`].
     ///
-    /// Used primarily by the QuickJS engine. Some engines like JavaScriptCore
-    /// handle reference tracking automatically.
-    ///
-    /// IMPORTANT: Do NOT use clone() inside this method as it may break reference
-    /// counting in the garbage collector.
-    ///
-    /// Default implementation does nothing. Override this when you need to prevent
-    /// JS objects referenced by Rust from being garbage collected.
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue<V>),
-    {
-        // Default implementation does nothing
+    /// A JS value an instance keeps must be a [`crate::Held`] the instance's
+    /// object owns: a plain `JSValue` held from Rust is a root the collector
+    /// cannot see through, so a value leading back to the object (or, on
+    /// JavaScriptCore, any value of its context) keeps both alive forever.
+    fn adopt(&self, _owner: &JSObject<V>) -> JSResult<()> {
+        Ok(())
     }
 }
 
@@ -212,7 +206,12 @@ where
             .0
             .get::<_, JSObject<V>>("prototype")
             .map(|proto| instance.set_prototype(proto.into_value()));
-        JSObject::from_raw(&context, instance)
+        let instance = JSObject::from_raw(&context, instance);
+        // A value that stays unowned is still held, from Rust.
+        if let Ok(value) = instance.borrow::<JC>() {
+            let _ = value.adopt(&instance);
+        }
+        instance
     }
 
     /// Check if the object is an instance of the specified class

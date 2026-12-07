@@ -25,10 +25,8 @@ pub struct Request {
     pub(crate) headers: Headers,
     pub(crate) body: Option<HttpBody>,
     redirect: RequestRedirect,
-    /// The caller's AbortSignal object itself. Its reason and listeners live
-    /// in state every JS object of the signal marks; holding a Rust copy and
-    /// marking that too counted them twice in a GC cycle.
-    signal: Option<JSObject>,
+    /// The caller's AbortSignal object itself, held by this request's.
+    signal: Option<Held<JSObject>>,
     consumed: Rc<Cell<bool>>,
 }
 
@@ -45,8 +43,8 @@ impl Request {
         })
     }
 
-    pub(crate) fn abort_signal(&self) -> JSResult<Option<AbortSignal>> {
-        let Some(signal) = &self.signal else {
+    pub(crate) fn abort_signal(&self, ctx: &JSContext) -> JSResult<Option<AbortSignal>> {
+        let Some(signal) = self.signal_object(ctx)? else {
             return Ok(None);
         };
         // A failed borrow would otherwise run the fetch with no abort wiring.
@@ -57,15 +55,22 @@ impl Request {
         Ok(Some(signal.clone()))
     }
 
-    fn has_streaming_body(&self) -> bool {
+    fn signal_object(&self, ctx: &JSContext) -> JSResult<Option<JSObject>> {
+        Ok(match &self.signal {
+            Some(signal) => signal.get(ctx)?,
+            None => None,
+        })
+    }
+
+    fn has_streaming_body(&self, ctx: &JSContext) -> bool {
         self.body
             .as_ref()
-            .and_then(|body| body.0.clone().into_object())
+            .and_then(|body| body.object(ctx))
             .is_some_and(|obj| obj.borrow::<ReadableStream>().is_ok())
     }
 
-    fn try_clone(&self) -> JSResult<Self> {
-        if self.body_used() {
+    fn try_clone(&self, ctx: &JSContext) -> JSResult<Self> {
+        if self.body_used(ctx.clone()) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "Cannot clone a Request whose body is already used",
@@ -73,7 +78,7 @@ impl Request {
             .with_name("TypeError")
             .into());
         }
-        if self.has_streaming_body() {
+        if self.has_streaming_body(ctx) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "Request.clone() does not support streaming bodies; tee the stream before cloning",
@@ -86,9 +91,15 @@ impl Request {
             method: self.method.clone(),
             url: self.url.clone(),
             headers: self.headers.clone(),
-            body: self.body.clone(),
+            body: self
+                .body
+                .as_ref()
+                .map(|body| body.duplicate(ctx))
+                .transpose()?,
             redirect: self.redirect.clone(),
-            signal: self.signal.clone(),
+            signal: self
+                .signal_object(ctx)?
+                .map(|signal| Held::unowned(ctx, signal)),
             consumed: Rc::new(Cell::new(false)),
         })
     }
@@ -120,7 +131,7 @@ pub(crate) struct RequestInit {
 }
 
 impl RequestInit {
-    fn assign_request(self, request: &mut Request) {
+    fn assign_request(self, ctx: &JSContext, request: &mut Request) {
         if let Some(method) = self.method {
             request.method = method;
         }
@@ -128,13 +139,13 @@ impl RequestInit {
             request.headers = headers;
         }
         if let Some(body) = self.body {
-            request.body = Some(HttpBody(body));
+            request.body = Some(HttpBody::new(ctx, body));
         }
         if let Some(redirect) = self.redirect {
             request.redirect = redirect;
         }
         if let Some(signal) = self.signal {
-            request.signal = Some(signal);
+            request.signal = Some(Held::unowned(ctx, signal));
         }
     }
 }
@@ -232,11 +243,15 @@ impl TryFromJSValue for RequestInit {
 #[js_class]
 impl Request {
     #[js_method(constructor)]
-    pub(crate) fn new(input: JSValue, request_init: Optional<RequestInit>) -> JSResult<Self> {
+    pub(crate) fn new(
+        ctx: JSContext,
+        input: JSValue,
+        request_init: Optional<RequestInit>,
+    ) -> JSResult<Self> {
         // Parse input - can be a URL string or another Request object
         let mut request = if let Some(obj) = input.clone().into_object() {
             if let Ok(req) = obj.borrow::<Request>() {
-                req.try_clone()?
+                req.try_clone(&ctx)?
             } else if let Ok(url) = obj.borrow::<URL>() {
                 // Convert URL to string first, then parse as Uri
                 let url_str = url.to_string();
@@ -263,13 +278,13 @@ impl Request {
 
         // Process init object if provided
         if let Some(init) = request_init.0 {
-            init.assign_request(&mut request);
+            init.assign_request(&ctx, &mut request);
         }
 
         let has_body = request
             .body
             .as_ref()
-            .is_some_and(|body| !body.0.is_null() && !body.0.is_undefined());
+            .is_some_and(|body| !body.is_empty(&ctx));
         if matches!(request.method, Method::GET | Method::HEAD) && has_body {
             return Err(HostError::new(
                 rong::error::E_INVALID_ARG,
@@ -320,22 +335,22 @@ impl Request {
     }
 
     #[js_method(getter)]
-    fn signal(&self) -> Option<JSObject> {
-        self.signal.clone()
+    fn signal(&self, ctx: JSContext) -> JSResult<Option<JSObject>> {
+        self.signal_object(&ctx)
     }
 
     #[js_method(getter)]
-    fn body(&self) -> Option<JSValue> {
-        self.body.clone().map(|b| b.0)
+    fn body(&self, ctx: JSContext) -> JSResult<Option<JSValue>> {
+        self.body.as_ref().map(|body| body.value(&ctx)).transpose()
     }
 
     #[js_method(getter, rename = "bodyUsed")]
-    fn body_used(&self) -> bool {
+    fn body_used(&self, ctx: JSContext) -> bool {
         if self.consumed.get() {
             return true;
         }
         if let Some(body) = &self.body
-            && let Some(obj) = body.0.clone().into_object()
+            && let Some(obj) = body.object(&ctx)
             && let Ok(rs) = obj.borrow::<ReadableStream>()
         {
             return readable_stream_is_locked(&rs);
@@ -344,13 +359,24 @@ impl Request {
     }
 
     #[js_method]
-    fn clone(&self) -> JSResult<Self> {
-        self.try_clone()
+    fn clone(&self, ctx: JSContext) -> JSResult<Self> {
+        self.try_clone(&ctx)
+    }
+
+    #[js_method(adopt)]
+    fn adopt(&self, owner: &JSObject) -> JSResult<()> {
+        if let Some(body) = &self.body {
+            body.adopt(owner)?;
+        }
+        if let Some(signal) = &self.signal {
+            signal.adopt(owner)?;
+        }
+        Ok(())
     }
 
     #[js_method]
-    async fn text(&self) -> JSResult<String> {
-        if self.body_used() {
+    async fn text(&self, ctx: JSContext) -> JSResult<String> {
+        if self.body_used(ctx.clone()) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "body used already for: text",
@@ -360,7 +386,7 @@ impl Request {
         }
         self.consumed.set(true);
         if let Some(body) = &self.body {
-            body.text().await
+            body.text(&ctx).await
         } else {
             Ok(String::new())
         }
@@ -368,13 +394,13 @@ impl Request {
 
     #[js_method]
     async fn json(&self, ctx: JSContext) -> JSResult<JSValue> {
-        let text = self.text().await?;
+        let text = self.text(ctx.clone()).await?;
         text.as_str().json_to_js_value(&ctx)
     }
 
     #[js_method(rename = "arrayBuffer")]
     async fn array_buffer(&self, ctx: JSContext) -> JSResult<JSArrayBuffer> {
-        if self.body_used() {
+        if self.body_used(ctx.clone()) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "body used already for: arrayBuffer",
@@ -384,7 +410,7 @@ impl Request {
         }
         self.consumed.set(true);
         if let Some(body) = &self.body {
-            let bytes = body.bytes().await?;
+            let bytes = body.bytes(&ctx).await?;
             JSArrayBuffer::from_bytes(&ctx, &bytes)
         } else {
             JSArrayBuffer::from_bytes(&ctx, &[])
@@ -393,7 +419,7 @@ impl Request {
 
     #[js_method(rename = "formData")]
     async fn form_data(&self, ctx: JSContext) -> JSResult<JSObject> {
-        if self.body_used() {
+        if self.body_used(ctx.clone()) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "body used already for: formData",
@@ -405,14 +431,14 @@ impl Request {
         self.consumed.set(true);
 
         if let Some(body) = &self.body
-            && let Some(obj) = body.0.clone().into_object()
+            && let Some(obj) = body.object(&ctx)
             && let Ok(formdata) = obj.borrow::<FormData>()
         {
             return Ok(Class::lookup::<FormData>(&ctx)?.instance(formdata.clone()));
         }
 
         let bytes = if let Some(body) = &self.body {
-            body.bytes().await?
+            body.bytes(&ctx).await?
         } else {
             bytes::Bytes::new()
         };
@@ -423,16 +449,6 @@ impl Request {
             .unwrap_or_default();
         let form = FormData::from_bytes(&bytes, &content_type)?;
         Ok(Class::lookup::<FormData>(&ctx)?.instance(form))
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        if let Some(signal) = &self.signal {
-            mark_fn(signal.as_js_value());
-        }
     }
 }
 
@@ -472,7 +488,8 @@ impl Request {
 
         let http_body = match body {
             HostBody::Empty => None,
-            HostBody::Bytes(bytes) => Some(HttpBody(
+            HostBody::Bytes(bytes) => Some(HttpBody::new(
+                ctx,
                 JSArrayBuffer::from_bytes(ctx, bytes.as_ref())?.into_js_value(ctx),
             )),
             HostBody::Stream(slot) => {
@@ -486,7 +503,8 @@ impl Request {
                     .with_name("TypeError")
                     .into());
                 }
-                Some(HttpBody(
+                Some(HttpBody::new(
+                    ctx,
                     JSReadableStream::from_shared_receiver(ctx, slot.shared_slot())?
                         .into_object()
                         .into_js_value(),

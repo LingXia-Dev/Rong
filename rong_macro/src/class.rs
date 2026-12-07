@@ -77,7 +77,7 @@ pub fn class_impl(input: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStrea
     let mut instance_methods = Vec::new();
     let mut static_methods = Vec::new();
     let mut constructor = None;
-    let mut gc_mark_impl = None;
+    let mut adopt_impl = None;
 
     // Type alias for property definition tuple
     type PropertyDef = (Option<TokenStream>, Option<TokenStream>, bool);
@@ -109,21 +109,17 @@ pub fn class_impl(input: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStrea
             method_name.span(),
         );
 
-        // Check if this is a gc_mark method (special handling)
-        if opts.gc_mark {
-            if gc_mark_impl.is_some() {
+        // Check if this is a adopt method (special handling)
+        if opts.adopt {
+            if adopt_impl.is_some() {
                 return Err(syn::Error::new_spanned(
                     method,
-                    "a js_class cannot declare more than one gc_mark method",
+                    "a js_class cannot declare more than one adopt method",
                 ));
             }
-            // Generate direct JSClass::gc_mark_with implementation.
-            gc_mark_impl = Some(quote! {
-                fn gc_mark_with<F>(&self, mark_fn: F)
-                where
-                    F: FnMut(&rong::JSValue)
-                {
-                    Self::#method_name(self, mark_fn);
+            adopt_impl = Some(quote! {
+                fn adopt(&self, owner: &rong::JSObject) -> rong::JSResult<()> {
+                    Self::#method_name(self, owner)
                 }
             });
             continue;
@@ -481,7 +477,7 @@ pub fn class_impl(input: &ItemImpl, attr: TokenStream) -> syn::Result<TokenStrea
                 Ok(())
             }
 
-            #gc_mark_impl
+            #adopt_impl
         }
     };
 
@@ -520,8 +516,8 @@ mod tests {
         assert!(validate_js_method_signature(&setter, &options).is_ok());
 
         let gc: syn::ImplItemFn = syn::parse_quote! {
-            #[js_method(gc_mark)]
-            fn gc_mark(mark: F) {}
+            #[js_method(adopt)]
+            fn adopt(mark: F) {}
         };
         let options = rong_typegen::js_method_options(&gc.attrs).unwrap().unwrap();
         assert!(validate_js_method_signature(&gc, &options).is_err());

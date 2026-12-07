@@ -8,10 +8,9 @@ use tokio::sync::watch;
 // The AbortSignal interface represents a signal object that allows you to communicate
 // with an asynchronous operation (such as a fetch request) and abort it if required
 // via an AbortController object
-/// One JS object per signal: the reason and listeners in `inner` are marked by
-/// that object alone. Never make a second one from a clone of this value
-/// (`Class::instance(signal.clone())`) — two objects marking the same state
-/// make a QuickJS GC cycle free it early. Hold the `JSObject` instead.
+/// One JS object per signal: its reason and listeners are held by that object.
+/// Never make a second one from a clone of this value
+/// (`Class::instance(signal.clone())`); hold the `JSObject` instead.
 #[js_class(clone)]
 pub struct AbortSignal {
     inner: Rc<Mutex<AbortSignalInner>>,
@@ -20,12 +19,13 @@ pub struct AbortSignal {
 struct AbortSignalInner {
     aborted: bool,
 
-    // The reason why the operation was aborted, which can be any JavaScript value
-    // default value is UNDEFINED
-    reason: JSValue,
+    /// Why the operation was aborted, any JavaScript value; `None` is
+    /// `undefined`. Held by the signal's JS object.
+    reason: Option<Held<JSValue>>,
 
     emitter: EventEmitter,
-    sender: watch::Sender<JSValue>,
+    /// `Some(reason)` once aborted.
+    sender: watch::Sender<Option<Option<Held<JSValue>>>>,
 }
 
 /// A structure with one sender and multiple receivers
@@ -33,7 +33,13 @@ struct AbortSignalInner {
 /// multiple receivers can subscribe and receive the signal
 #[derive(Clone, Debug)]
 pub struct AbortReceiver {
-    inner: watch::Receiver<JSValue>,
+    inner: watch::Receiver<Option<Option<Held<JSValue>>>>,
+}
+
+impl Default for AbortSignal {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AbortSignal {
@@ -41,16 +47,21 @@ impl AbortSignal {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn new(ctx: &JSContext) -> Self {
-        let (sender, _) = watch::channel(JSValue::undefined(ctx));
+    pub fn new() -> Self {
+        let (sender, _) = watch::channel(None);
         Self {
             inner: Rc::new(Mutex::new(AbortSignalInner {
                 emitter: EventEmitter::new(),
                 aborted: false,
-                reason: JSValue::undefined(ctx),
+                reason: None,
                 sender,
             })),
         }
+    }
+
+    /// A new signal's JS object.
+    pub fn create(ctx: &JSContext) -> JSResult<JSObject> {
+        Ok(Class::lookup::<AbortSignal>(ctx)?.instance(AbortSignal::new()))
     }
 
     /// Creates a new receiver
@@ -58,37 +69,59 @@ impl AbortSignal {
     /// communication pattern
     #[must_use]
     pub fn subscribe(&self) -> AbortReceiver {
-        let inner = self.lock_inner();
-        let recv = inner.sender.subscribe();
-        if inner.aborted {
-            let reason = inner.reason.clone();
-            let _ = inner.sender.send(reason);
+        AbortReceiver {
+            inner: self.lock_inner().sender.subscribe(),
         }
-        AbortReceiver { inner: recv }
     }
 
-    /// Sends an abort signal
-    /// If the signal hasn't been sent yet, it will be sent to all subscribed receivers
-    /// Uses watch channel to ensure all receivers receive the same signal
-    pub fn notify_abort(&self, abort: JSValue) -> JSResult<()> {
-        let inner = self.lock_inner();
-        // Always try to send the signal if there are active receivers
-        if inner.sender.receiver_count() > 0 {
-            let _ = inner.sender.send(abort);
-        }
+    /// The abort reason, `undefined` if none was given.
+    pub fn reason(&self, ctx: &JSContext) -> JSResult<JSValue> {
+        let reason = self.lock_inner().reason.clone();
+        Ok(match reason {
+            Some(reason) => reason.get(ctx)?.unwrap_or_else(|| JSValue::undefined(ctx)),
+            None => JSValue::undefined(ctx),
+        })
+    }
+
+    /// Stores `reason`, held by `owner`: this signal's JS object.
+    pub(crate) fn store_reason(&self, owner: &JSObject, reason: JSValue) -> JSResult<()> {
+        let reason = if reason.is_undefined() {
+            None
+        } else {
+            Some(Held::new(owner, reason)?)
+        };
+        self.lock_inner().reason = reason;
         Ok(())
+    }
+
+    /// Marks the signal aborted with its current reason and wakes Rust
+    /// receivers.
+    fn mark_aborted(&self) {
+        let mut inner = self.lock_inner();
+        inner.aborted = true;
+        let reason = inner.reason.clone();
+        inner.sender.send_replace(Some(reason));
     }
 }
 
 impl AbortReceiver {
-    /// Receives an abort signal
-    pub async fn recv(&mut self) -> JSValue {
+    /// Waits for the abort and returns its reason.
+    pub async fn recv(&mut self, ctx: &JSContext) -> JSValue {
+        match self.wait().await.map(|reason| reason.get(ctx)) {
+            Some(Ok(Some(reason))) => reason,
+            _ => JSValue::undefined(ctx),
+        }
+    }
+
+    /// Waits for the abort, for a caller that needs no reason.
+    pub async fn aborted(&mut self) {
+        self.wait().await;
+    }
+
+    async fn wait(&mut self) -> Option<Held<JSValue>> {
         loop {
-            // get the current value in the channel. However, this value might still
-            // be the initial undefined value if no abort signal has been sent yet.
-            let value = self.inner.borrow().clone();
-            if !value.is_undefined() {
-                return value;
+            if let Some(reason) = self.inner.borrow().clone() {
+                return reason;
             }
             // waits for the next change to the value
             if self.inner.changed().await.is_err() {
@@ -98,26 +131,6 @@ impl AbortReceiver {
                 // keeps one alive for its response) at full CPU.
                 std::future::pending::<()>().await;
             }
-        }
-    }
-
-    /// Mark the current abort reason (if any) for the GC.
-    ///
-    /// The watch channel holds one reference to the reason, shared by every
-    /// receiver, so marking it per receiver makes a QuickJS GC cycle free it
-    /// early. The channel keeps the reason alive; no owner needs to mark it.
-    #[deprecated(
-        since = "0.6.2",
-        note = "the watch channel owns the reason; marking it per receiver frees it early"
-    )]
-    pub fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        let borrow = self.inner.borrow();
-        if !borrow.is_undefined() {
-            // Do not clone during GC marking; pass the borrowed JSValue reference
-            mark_fn(&borrow);
         }
     }
 }
@@ -135,9 +148,9 @@ impl AbortSignal {
     }
 
     #[js_method(getter, enumerable, rename = "onabort")]
-    fn get_on_abort(&self) -> Option<JSFunc> {
-        let inner = self.inner.lock().ok()?;
-        inner.emitter.get_listener(&EventKey::from("abort"))
+    fn get_on_abort(&self, ctx: JSContext) -> Option<JSFunc> {
+        let emitter = self.lock_inner().emitter.clone();
+        emitter.get_listener(&ctx, &EventKey::from("abort"))
     }
 
     #[js_method(setter, rename = "onabort")]
@@ -153,28 +166,26 @@ impl AbortSignal {
     }
 
     #[js_method(getter, enumerable, rename = "reason")]
-    pub fn get_reason(&self) -> JSValue {
-        let inner = self.lock_inner();
-        inner.reason.clone()
+    fn get_reason(&self, ctx: JSContext) -> JSResult<JSValue> {
+        self.reason(&ctx)
     }
 
     /// A setter always receives exactly one value, so this takes a plain
     /// `JSValue`: `signal.reason = undefined` stores `undefined` rather than
     /// being folded into "omitted" by `Optional`.
     #[js_method(setter, rename = "reason")]
-    pub(crate) fn set_reason(&self, reason: JSValue) {
-        let mut inner = self.lock_inner();
-        inner.reason = reason;
+    fn set_reason(&self, this: This<JSObject>, reason: JSValue) -> JSResult<()> {
+        self.store_reason(&this, reason)
     }
 
     #[js_method(rename = "throwIfAborted")]
-    fn throw_if_aborted(&self, ctx: JSContext) -> JSValue {
-        let inner = self.lock_inner();
-        if inner.aborted && !inner.reason.is_undefined() {
-            ctx.throw(inner.reason.clone())
+    fn throw_if_aborted(&self, ctx: JSContext) -> JSResult<JSValue> {
+        let reason = self.reason(&ctx)?;
+        Ok(if self.aborted() && !reason.is_undefined() {
+            ctx.throw(reason)
         } else {
             JSValue::undefined(&ctx)
-        }
+        })
     }
 
     /// static method takes an iterable of abort signals and returns an AbortSignal.
@@ -184,48 +195,37 @@ impl AbortSignal {
     /// then so will be the returned AbortSignal.
     #[js_method]
     fn any(ctx: JSContext, signals: JSArray) -> JSResult<JSObject> {
-        let new_signal = AbortSignal::new(&ctx);
-        let class = Class::lookup::<AbortSignal>(&ctx)?;
+        let new_signal = AbortSignal::create(&ctx)?;
         let mut unaborted_signals = Vec::with_capacity(signals.len()? as usize);
 
         for item in signals.iter::<JSObject>()? {
             let signal = item?;
-            let borrow = signal.borrow_mut::<AbortSignal>()?;
-
-            if borrow.aborted() {
-                {
-                    let mut inner = new_signal.lock_inner();
-                    inner.aborted = true;
-                    inner.reason = borrow.get_reason();
-                }
-                let new_signal = class.instance::<AbortSignal>(new_signal);
+            let source = signal.borrow::<AbortSignal>()?.clone();
+            if source.aborted() {
+                let target = new_signal.borrow::<AbortSignal>()?.clone();
+                target.store_reason(&new_signal, source.reason(&ctx)?)?;
+                target.lock_inner().aborted = true;
                 return Ok(new_signal);
-            } else {
-                drop(borrow);
-                unaborted_signals.push(signal);
             }
+            unaborted_signals.push(signal);
         }
 
-        let new_signal = class.instance::<AbortSignal>(new_signal);
-
         for signal in unaborted_signals {
-            let to_abort = new_signal.clone();
-
-            let notifier = JSFunc::new_once(&ctx, move |signal: This<JSObject>| -> JSResult<()> {
-                let signal_obj = signal.borrow::<AbortSignal>()?;
-                let reason = signal_obj.get_reason();
-                drop(signal_obj);
-
-                let to_abort_obj = to_abort.borrow_mut::<AbortSignal>()?;
-                {
-                    let mut inner = to_abort_obj.lock_inner();
-                    inner.aborted = true;
-                    inner.reason = reason;
+            // Held by the source signal, which holds the listener too: the
+            // dependent signal stays reachable while a source can abort it.
+            let to_abort = Held::new(&signal, new_signal.clone())?;
+            let notifier = JSFunc::new_once(&ctx, move |source: This<JSObject>| -> JSResult<()> {
+                let ctx = source.context();
+                let Some(to_abort) = to_abort.get(&ctx)? else {
+                    return Ok(());
+                };
+                let reason = source.borrow::<AbortSignal>()?.reason(&ctx)?;
+                let target = to_abort.borrow::<AbortSignal>()?.clone();
+                if target.aborted() {
+                    return Ok(());
                 }
-                drop(to_abort_obj);
-
-                let callback_ctx = to_abort.context();
-                Self::broadcast_abort(&callback_ctx, This(to_abort))
+                target.store_reason(&to_abort, reason)?;
+                Self::broadcast_abort(&ctx, This(to_abort))
             })?;
             Self::add_event_listener(This(signal), EventKey::from("abort"), notifier, false, true)?;
         }
@@ -235,17 +235,15 @@ impl AbortSignal {
     /// static method returns an AbortSignal that is already set as aborted, and
     /// which does not trigger an abort event
     #[js_method]
-    fn abort(ctx: JSContext, reason: Optional<JSValue>) -> JSResult<AbortSignal> {
-        let signal = Self::new(&ctx);
-        signal.set_reason(reason.0.unwrap_or_else(|| JSValue::undefined(&ctx)));
-        {
-            let mut inner = signal
-                .inner
-                .lock()
-                .map_err(|_| HostError::new(rong::error::E_INTERNAL, "AbortSignal is poisoned"))?;
-            inner.aborted = true;
-        }
-        Ok(signal)
+    fn abort(ctx: JSContext, reason: Optional<JSValue>) -> JSResult<JSObject> {
+        let instance = Self::create(&ctx)?;
+        let signal = instance.borrow::<AbortSignal>()?.clone();
+        signal.store_reason(
+            &instance,
+            reason.0.unwrap_or_else(|| JSValue::undefined(&ctx)),
+        )?;
+        signal.mark_aborted();
+        Ok(instance)
     }
 
     /// static method returns an AbortSignal that will automatically abort after a specified time
@@ -253,23 +251,17 @@ impl AbortSignal {
     /// The "active" time in milliseconds before the returned AbortSignal will abort
     #[js_method]
     fn timeout(ctx: JSContext, time: u64) -> JSResult<JSObject> {
-        let signal = Self::new(&ctx);
+        let instance = Self::create(&ctx)?;
         let timeout_error = get_reason_or_dom_exception(&ctx, None, DOMExceptionName::TIMEOUT_ERR)?;
-        {
-            let mut inner = signal.lock_inner();
-            inner.reason = timeout_error;
-        }
+        instance
+            .borrow::<AbortSignal>()?
+            .store_reason(&instance, timeout_error)?;
 
-        let instance = Class::lookup::<AbortSignal>(&ctx)?.instance(signal);
         let instance_clone = instance.clone();
-
         ctx.spawn_task(async move {
             tokio::time::sleep(tokio::time::Duration::from_millis(time)).await;
             // Route through broadcast_abort so Rust subscribers on the
-            // internal watch channel (via `signal.subscribe()`) are woken
-            // alongside JS event listeners. Setting `inner.aborted = true`
-            // without `notify_abort` leaves Rust receivers permanently
-            // pending.
+            // internal watch channel are woken alongside JS listeners.
             let task_ctx = instance_clone.context();
             let _ = Self::broadcast_abort(&task_ctx, This(instance_clone));
         });
@@ -279,40 +271,19 @@ impl AbortSignal {
 
     /// send abort signal to this
     pub(crate) fn broadcast_abort(ctx: &JSContext, this: This<JSObject>) -> JSResult<()> {
-        let borrow = this.borrow_mut::<AbortSignal>()?;
+        let signal = this.borrow::<AbortSignal>()?.clone();
         let reason = get_reason_or_dom_exception(
             ctx,
-            Some(borrow.lock_inner().reason.clone()),
+            Some(signal.reason(ctx)?),
             DOMExceptionName::ABORT_ERR,
         )?;
 
         // Update observable state before emitting the event so handlers see `aborted === true`.
-        {
-            let mut inner = borrow.lock_inner();
-            inner.aborted = true;
-            inner.reason = reason.clone();
-        }
-
-        borrow.notify_abort(reason)?;
-
-        // Drop borrow before emitting event to allow event handlers to access AbortSignal
-        drop(borrow);
+        signal.store_reason(&this, reason)?;
+        signal.mark_aborted();
 
         Self::do_emit(This(this.0.clone()), EventKey::from("abort"), Rest(vec![]))?;
         Ok(())
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        if let Ok(inner) = self.inner.lock() {
-            if !inner.reason.is_undefined() {
-                mark_fn(&inner.reason);
-            }
-            inner.emitter.gc_mark_with(mark_fn);
-        }
     }
 }
 
