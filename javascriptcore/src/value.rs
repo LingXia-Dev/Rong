@@ -483,9 +483,7 @@ impl Drop for JSCValue {
             }
         }
         if self.context_retained {
-            unsafe {
-                jsc::JSGlobalContextRelease(self.ctx);
-            }
+            unsafe { crate::context::release_context(self.ctx) }
         }
     }
 }
