@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-type Held = Rc<RefCell<Vec<JSFunc>>>;
+type HeldFns = Rc<RefCell<Vec<JSFunc>>>;
 
 const DECOYS: usize = 16;
 const CHURN_ROUNDS: usize = 64;
@@ -78,7 +78,7 @@ fn churn(ctx: &JSContext) -> JSResult<()> {
 
 /// Calls every held function, then checks that exactly `expected` calls ran
 /// the original function `A` and nothing else ran or threw.
-fn call_all_expecting_a(ctx: &JSContext, held: &Held, expected: usize) -> JSResult<()> {
+fn call_all_expecting_a(ctx: &JSContext, held: &HeldFns, expected: usize) -> JSResult<()> {
     let mut thrown = Vec::new();
     let funcs: Vec<JSFunc> = held.borrow().clone();
     for func in funcs {
@@ -106,7 +106,7 @@ fn expect_a(ctx: &JSContext, expected: usize, thrown: Vec<String>) -> JSResult<(
 #[test]
 fn a_native_closure_created_in_a_callback_calls_its_own_function() -> Result<(), String> {
     in_context(|ctx| {
-        let held: Held = Rc::default();
+        let held: HeldFns = Rc::default();
         let watch_held = held.clone();
         let watch_ctx = ctx.clone();
         ctx.global().set(
@@ -138,7 +138,7 @@ fn a_native_closure_created_in_a_callback_calls_its_own_function() -> Result<(),
 #[test]
 fn a_clone_of_a_clone_of_an_argument_calls_its_own_function() -> Result<(), String> {
     in_context(|ctx| {
-        let held: Held = Rc::default();
+        let held: HeldFns = Rc::default();
         let keep = held.clone();
         ctx.global().set(
             "keep",
@@ -159,7 +159,7 @@ fn a_clone_of_a_clone_of_an_argument_calls_its_own_function() -> Result<(), Stri
 #[test]
 fn a_function_created_in_a_callback_calls_itself_later() -> Result<(), String> {
     in_context(|ctx| {
-        let held: Held = Rc::default();
+        let held: HeldFns = Rc::default();
         let keep = held.clone();
         let keep_ctx = ctx.clone();
         ctx.global().set(
@@ -188,7 +188,7 @@ fn a_native_closure_kept_across_an_await_calls_its_own_function() -> Result<(), 
     let report = outcome.clone();
     async_run!(|ctx: JSContext| async move {
         let result: JSResult<()> = async {
-            let held: Held = Rc::default();
+            let held: HeldFns = Rc::default();
             let watch_held = held.clone();
             let watch_ctx = ctx.clone();
             ctx.global().set(
