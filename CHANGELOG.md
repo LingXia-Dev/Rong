@@ -58,6 +58,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### JavaScriptCore
 
+- JSC artifacts are moved by a pull request that changes
+  `javascriptcore/sys/webkit-ref` (WebKit commit and revision). "Build JSC
+  artifacts" then builds the stale targets, uploads them to the release
+  `jsc-artifacts-webkit-<commit[:12]>-<revision>` without ever replacing an
+  asset, commits the `webkit-artifacts.tsv` rows to the pull request and runs
+  CI on it. CI's `jsc-pins` job fails while the pins and `webkit-ref`
+  disagree. The manual inputs (`webkit_ref`, `release_tag`, `target`) are gone.
 - The source backend keeps each downloaded JSC artifact under
   `<cache>/<target>/<sha256 prefix>/`, so changing the pin in
   `webkit-artifacts.tsv` downloads the new artifact instead of building against

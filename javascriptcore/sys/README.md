@@ -102,58 +102,45 @@ headers, libraries, bytecode private headers, or the
 
 Normal source builds should use prebuilt source artifacts. They should not
 compile WebKit in regular CI or on developer machines unless someone is
-intentionally producing a new artifact. The update flow is:
+intentionally producing a new artifact.
 
-1. Pick and pin a WebKit revision.
-   Use a tag or exact commit SHA, not `main`, for artifacts that will be
-   published and consumed by others.
+`javascriptcore/sys/webkit-ref` names the WebKit commit (a full 40-hex SHA) and
+a `revision` label; together they name the release,
+`jsc-artifacts-webkit-<commit[:12]>-<revision>`. `webkit-artifacts.tsv` pins one
+asset of that release per target:
 
-2. Run the manual GitHub workflow:
+```text
+<target-triple> <release-tag> <filename> <sha256>
+```
 
-   ```text
-   .github/workflows/build-jsc-artifacts.yml
-   ```
+The checksum is what `build.rs` verifies before extracting the artifact into the
+per-target cache. `scripts/webkit_pins.sh` reads both files (`tag`, `stale`,
+`check`, `pin`).
 
-   Inputs:
+To move JSC, open a pull request that changes `webkit-ref`; nothing else.
 
-   - `webkit_ref`: the pinned WebKit tag/branch/SHA to build.
-   - `release_tag`: the GitHub Release tag that will hold the tarballs.
-   - `target`: `all`, or one supported target such as
-     `aarch64-apple-darwin`.
+1. `build-jsc-artifacts.yml` runs on the pull request. It builds every target
+   whose pin is stale, uploads `rong-webkit-<target>.tar.gz` to the release,
+   checks each downloads, verifies and runs, then commits the new TSV rows to
+   the pull request and dispatches `CI` on it.
+2. `CI`'s `jsc-pins` job fails until the rows match `webkit-ref`; then the
+   `jscore-source-test` jobs exercise the production path: `build.rs` downloads
+   the pinned artifact, verifies the SHA-256, extracts it under
+   `RONG_JSC_CACHE_DIR`, and runs `ENGINE=jscore RONG_JSC_SOURCE=1
+   RONG_JSC_REQUIRE_BYTECODE=1 cargo make ci-verify`.
+3. Review the pull request, including the bot's TSV commit, and merge once CI
+   passes.
 
-   The workflow builds the supported macOS Intel, macOS arm64, Linux, and Windows targets, uploads
-   `rong-webkit-<target>.tar.gz` assets to the release, and emits TSV rows in
-   its summary and `webkit-artifacts-additions` artifact.
+Release assets are never replaced, because a pinned SHA-256 must keep matching
+and WebKit builds are not bit-reproducible. A failed run is retried by
+re-running it (or dispatching the workflow on the branch); targets that already
+uploaded are reused. To rebuild the same commit with a changed build recipe,
+bump `revision`. Pull requests from forks cannot build artifacts: push the
+branch to this repository.
 
-3. Review the emitted rows and paste them into
-   `javascriptcore/sys/webkit-artifacts.tsv`.
-
-   Each row is:
-
-   ```text
-   <target-triple> <release-tag> <filename> <sha256>
-   ```
-
-   The checksum is what `build.rs` verifies before extracting the artifact into
-   the per-target cache.
-
-4. Run the normal `CI` workflow.
-
-   Once rows exist, the corresponding `jscore-source-test` jobs stop skipping.
-   They exercise the production path: `build.rs` downloads the pinned prebuilt
-   artifact, verifies the SHA-256, extracts it under `RONG_JSC_CACHE_DIR`, and
-   runs `ENGINE=jscore RONG_JSC_SOURCE=1 RONG_JSC_REQUIRE_BYTECODE=1 cargo make
-   ci-verify`.
-
-5. Merge only after both sides pass:
-
-   - `build-jsc-artifacts.yml` produced valid release assets and TSV rows.
-   - `ci.yml` consumed those rows and passed `jscore-source-test` for every
-     pinned target.
-
-If an artifact must be disabled temporarily, remove or comment out its row in
-`webkit-artifacts.tsv`. The corresponding CI job will explicitly skip and tell
-maintainers to rebuild/pin an artifact.
+Every supported target must be pinned. To add or drop a target, change
+`TARGETS` in `scripts/webkit_pins.sh` and the runner map in the workflow's
+`plan` job.
 
 ## Bytecode
 

@@ -44,11 +44,11 @@
 
 ## `build-jsc-artifacts.yml` (JSC source prebuilds)
 
-- **Trigger:** manual (`workflow_dispatch`)
-- **Runs:** builds WebKit/JSCOnly artifacts for supported macOS Intel, macOS arm64, Linux, and Windows targets and uploads tarballs to one GitHub Release.
-- **Outputs:** per-target release assets plus TSV rows for `javascriptcore/sys/webkit-artifacts.tsv`.
+- **Trigger:** a pull request that changes `javascriptcore/sys/webkit-ref`; `workflow_dispatch` on a branch to retry.
+- **Runs:** builds WebKit/JSCOnly for every target whose pin in `javascriptcore/sys/webkit-artifacts.tsv` is stale, reusing assets an earlier run uploaded, and uploads them to the release `scripts/webkit_pins.sh tag` names. Assets are never replaced.
+- **Outputs:** commits the new TSV rows to the pull request and dispatches `CI` on it, since a push made with `GITHUB_TOKEN` starts no workflow.
 - **Purpose:** produce the prebuilt source artifacts consumed by normal `jscore-source` builds. This keeps regular CI and local builds from compiling WebKit and keeps disk usage bounded to the downloaded artifact cache.
-- **Update flow:** run the workflow with one release tag and either a WebKit tag/SHA or a branch that the workflow resolves to a fixed commit, review the emitted TSV rows, paste them into `javascriptcore/sys/webkit-artifacts.tsv`, then run `CI` to verify prebuilt consumption from this repository's release assets.
+- **Guard:** `CI`'s `jsc-pins` job fails while the pins and `webkit-ref` disagree. See `javascriptcore/sys/README.md`.
 
 ## `harmony-self-hosted.yml` (Harmony self-hosted)
 
