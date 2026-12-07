@@ -8,7 +8,7 @@
 - [ ] `ENGINE=jscore cargo make ci-verify` (if macOS / JavaScriptCore behavior changed)
 - [ ] GitHub Actions `CI` passed, or only `scope` / `npm-package` ran for docs or npm-only changes
 - [ ] GitHub Actions `CI` `jscore-source-*` jobs passed on macOS/Linux/Windows (if JavaScriptCore source backend changed)
-- [ ] GitHub Actions `Build JSC artifacts` was run and `javascriptcore/sys/webkit-artifacts.tsv` updated (if pinned JSC artifact version changed)
+- [ ] JSC moved by changing `javascriptcore/sys/webkit-ref` only; `Build JSC artifacts` pinned the rows (if the WebKit version changed)
 - [ ] `npm --prefix packages/rong_types run build` (if Rong TypeScript package changed)
 - [ ] `npm --prefix packages/skill run check` (if `docs/skills`, `docs/api`, or the skill package changed)
 - [ ] `npm --prefix packages/test run check` (if the JavaScript test package changed)

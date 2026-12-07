@@ -185,7 +185,7 @@ packages.
 - When adding or removing published crates, update `scripts/publish.sh`.
 - When adding or removing repo-maintained npm packages, update
   `scripts/publish_npm.sh`, the release workflow, and the npm package CI scope.
-- When changing pinned JSC source artifacts, run `Build JSC artifacts`, review
-  the emitted TSV rows, update `javascriptcore/sys/webkit-artifacts.tsv`, then
-  rely on normal `CI` `jscore-source-*` jobs to verify consumption.
+- To move the pinned JSC source artifacts, change `javascriptcore/sys/webkit-ref`
+  in a pull request. `Build JSC artifacts` builds them and commits the
+  `webkit-artifacts.tsv` rows to it; `CI` then verifies consumption.
 - If a check is engine-specific, be explicit about which engine it applies to.

@@ -1,0 +1,11 @@
+# The WebKit commit that the pinned JSC artifacts in webkit-artifacts.tsv are
+# built from. To move JSC, change this file in a pull request: the "Build JSC
+# artifacts" workflow builds every target whose pin is stale, uploads them to
+# release jsc-artifacts-webkit-<commit[:12]>-<revision>, and commits the new
+# webkit-artifacts.tsv rows to the pull request. CI fails while the two disagree.
+#
+# commit:   a full 40-hex WebKit commit (no branches or tags; pins are immutable)
+# revision: any [0-9A-Za-z.]+ label, conventionally the date; change it to
+#           rebuild the same commit with a changed build recipe
+commit=a6331649580b67f2af8a827f0eb89f73422fea55
+revision=20261204

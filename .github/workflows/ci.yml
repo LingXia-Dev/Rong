@@ -378,6 +378,19 @@ jobs:
             exit $exitCode
           }
 
+  # javascriptcore/sys/webkit-artifacts.tsv must pin every target to the
+  # release built from javascriptcore/sys/webkit-ref. On a pull request that
+  # changes webkit-ref this fails until "Build JSC artifacts" commits the rows.
+  jsc-pins:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Check JSC artifact pins
+        run: bash scripts/webkit_pins.sh check
+
   jscore-source-test:
     needs: [scope, fmt]
     if: needs.scope.outputs.rust == 'true'
@@ -405,7 +418,7 @@ jobs:
             echo "run_source=true" >> "$GITHUB_OUTPUT"
           else
             echo "::error title=Missing pinned JSC source artifact::No javascriptcore/sys/webkit-artifacts.tsv row for ${{ matrix.target }}."
-            echo "Run build-jsc-artifacts.yml with a pinned WebKit ref, add its row, and rerun CI."
+            echo "Change javascriptcore/sys/webkit-ref in a pull request; Build JSC artifacts pins the rows."
             exit 1
           fi
 

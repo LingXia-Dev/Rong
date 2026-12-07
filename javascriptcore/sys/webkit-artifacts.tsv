@@ -15,10 +15,9 @@
 #   <target-triple>            <release-tag>        <filename>                                   <sha256-hex>
 # Download URL = ${RONG_JSC_ARTIFACT_BASE_URL:-https://github.com/LingXia-Dev/Rong/releases/download}/<tag>/<filename>
 #
-# To produce rows: run the "Build JSC artifacts" workflow
-# (.github/workflows/build-jsc-artifacts.yml), or locally run
-# `scripts/build_jsc_artifact.sh --package <file>.tar.gz`. Both print the row
-# (target, release-tag, filename, sha256) to paste below.
+# Do not edit rows by hand: change webkit-ref (next to this file) in a pull
+# request, and the "Build JSC artifacts" workflow builds the artifacts and
+# commits the rows. scripts/webkit_pins.sh check verifies they match.
 
 aarch64-apple-darwin      jsc-artifacts-webkit-a6331649580b-20261204  rong-webkit-aarch64-apple-darwin.tar.gz      04566af202aa07027add52b3d0e9fb222abb6ef3cb877433e3979be7f3c4fc50
 x86_64-apple-darwin       jsc-artifacts-webkit-a6331649580b-20261204  rong-webkit-x86_64-apple-darwin.tar.gz       d96d15e505e9579748025e75a404499302db6ccde282a21ab4d41ba4a50c1e1c
