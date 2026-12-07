@@ -17,4 +17,5 @@ HTTP client providing the standard Fetch API and Server-Sent Events.
   - `for await (const event of sse)` — iterate events (`{ type, data, id, origin }`)
   - `close()` — close the connection
   - `url` — the connection URL
-  - Options: `headers`, `signal`, `requestTimeoutMs`, `reconnect` (with `enabled`, `maxRetries`, `baseDelayMs`, `maxDelayMs`)
+  - Options: `method`, `body`, `headers`, `signal`, `requestTimeoutMs` (response head), `idleTimeoutMs` (silent open stream), `reconnect` (with `enabled` = true, `maxRetries` = unlimited, `baseDelayMs` = 1000, `maxDelayMs` = 30000)
+  - Errors carry `code` and `reason` (`http_status`, `content_type`, `connection_failed`, `stream_failed`, `request_timeout`, `idle_timeout`, `access_denied`); a refused response is on `error.data` as `{ status, statusText, headers, body, bodyTruncated }` (body capped at 64 KiB). An error status is never retried; a 204 ends iteration

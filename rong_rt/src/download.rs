@@ -72,6 +72,7 @@ impl DownloadOptions {
         RequestTimeouts {
             request_timeout: self.request_timeout,
             connect_timeout: self.connect_timeout,
+            ..Default::default()
         }
     }
 }
@@ -439,7 +440,7 @@ fn remaining_request_timeouts(
 
     Ok(RequestTimeouts {
         request_timeout,
-        connect_timeout: timeouts.connect_timeout,
+        ..timeouts
     })
 }
 

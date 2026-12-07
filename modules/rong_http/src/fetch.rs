@@ -419,7 +419,7 @@ mod tests {
     use flate2::{Compression, write::GzEncoder};
     use futures::{StreamExt as FuturesStreamExt, stream};
     use rong_test::http::axum::body::Bytes as AxumBytes;
-    use rong_test::http::axum::routing::{get, put};
+    use rong_test::http::axum::routing::{any, get, put};
     use rong_test::http::axum::{
         Router,
         body::Body,
@@ -431,6 +431,7 @@ mod tests {
     use std::convert::Infallible;
     use std::io::Write;
     use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
     use tokio::time::{Duration, sleep};
 
     async fn test_ip() -> impl IntoResponse {
@@ -636,10 +637,152 @@ mod tests {
     }
 
     async fn test_sse_not_event_stream() -> impl IntoResponse {
+        SSE_NOT_EVENT_STREAM_HITS.fetch_add(1, Ordering::SeqCst);
         AxumResponse::builder()
             .header(header::CONTENT_TYPE, "text/plain")
             .body(Body::from("not an event stream"))
             .unwrap()
+    }
+
+    static SSE_STATUS_HITS: AtomicUsize = AtomicUsize::new(0);
+    static SSE_NO_CONTENT_HITS: AtomicUsize = AtomicUsize::new(0);
+    static SSE_NOT_EVENT_STREAM_HITS: AtomicUsize = AtomicUsize::new(0);
+    static SSE_HEARTBEAT_HITS: AtomicUsize = AtomicUsize::new(0);
+    static SSE_ENDLESS_OPEN: AtomicIsize = AtomicIsize::new(0);
+
+    fn event_stream(body: Body) -> AxumResponse {
+        AxumResponse::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(body)
+            .unwrap()
+    }
+
+    fn last_event_id(headers: &HeaderMap) -> Option<u64> {
+        headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+    }
+
+    async fn test_sse_hits(uri: axum::http::Uri) -> impl IntoResponse {
+        let count = match uri.query().unwrap_or("") {
+            "status" => SSE_STATUS_HITS.load(Ordering::SeqCst) as isize,
+            "no-content" => SSE_NO_CONTENT_HITS.load(Ordering::SeqCst) as isize,
+            "not-event-stream" => SSE_NOT_EVENT_STREAM_HITS.load(Ordering::SeqCst) as isize,
+            "heartbeat" => SSE_HEARTBEAT_HITS.load(Ordering::SeqCst) as isize,
+            "endless-open" => SSE_ENDLESS_OPEN.load(Ordering::SeqCst),
+            _ => -1,
+        };
+        count.to_string()
+    }
+
+    async fn test_sse_echo(
+        method: axum::http::Method,
+        headers: HeaderMap,
+        body: AxumBytes,
+    ) -> impl IntoResponse {
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        let json = serde_json::json!({
+            "method": method.as_str(),
+            "body": String::from_utf8_lossy(&body),
+            "accept": header("accept"),
+            "cacheControl": header("cache-control"),
+            "xTest": header("x-test"),
+        });
+        event_stream(Body::from(format!("data: {}\n\n", json)))
+    }
+
+    async fn test_sse_status() -> impl IntoResponse {
+        SSE_STATUS_HITS.fetch_add(1, Ordering::SeqCst);
+        AxumResponse::builder()
+            .status(503)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .header("x-why", "busy")
+            .body(Body::from("x".repeat(70_000)))
+            .unwrap()
+    }
+
+    async fn test_sse_no_content() -> impl IntoResponse {
+        SSE_NO_CONTENT_HITS.fetch_add(1, Ordering::SeqCst);
+        AxumResponse::builder()
+            .status(204)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// Each connection sends one event, its data the `Last-Event-ID` it was
+    /// opened with, then drops the stream.
+    async fn test_sse_drop_after_event(headers: HeaderMap) -> impl IntoResponse {
+        let last = last_event_id(&headers);
+        let next = last.unwrap_or(0) + 1;
+        let data = last.map(|v| v.to_string()).unwrap_or_default();
+        let event = stream::once(async move {
+            Ok::<_, std::io::Error>(format!("id: {next}\ndata: {data}\n\n"))
+        });
+        let broken = stream::once(async {
+            sleep(Duration::from_millis(50)).await;
+            Err(std::io::Error::other("dropped by the test server"))
+        });
+        event_stream(Body::from_stream(FuturesStreamExt::chain(event, broken)))
+    }
+
+    async fn test_sse_retry_big(headers: HeaderMap) -> impl IntoResponse {
+        let payload = if last_event_id(&headers) == Some(1) {
+            "id: 2\ndata: second\n\n"
+        } else {
+            "retry: 60000\nid: 1\ndata: first\n\n"
+        };
+        event_stream(Body::from(payload))
+    }
+
+    /// Comments every 60 ms for 300 ms, then one event and silence; on a
+    /// reconnect with `Last-Event-ID: 1`, event `b` and silence.
+    async fn test_sse_heartbeat(headers: HeaderMap) -> impl IntoResponse {
+        SSE_HEARTBEAT_HITS.fetch_add(1, Ordering::SeqCst);
+        let parts: Vec<(u64, &'static str)> = if last_event_id(&headers) == Some(1) {
+            vec![(0, "id: 2\ndata: b\n\n")]
+        } else {
+            let mut parts = vec![(60, ": ping\n\n"); 5];
+            parts.push((0, "id: 1\ndata: a\n\n"));
+            parts
+        };
+        let timed = FuturesStreamExt::then(stream::iter(parts), |(delay, part)| async move {
+            sleep(Duration::from_millis(delay)).await;
+            Ok::<_, Infallible>(part.to_string())
+        });
+        event_stream(Body::from_stream(FuturesStreamExt::chain(
+            timed,
+            stream::pending(),
+        )))
+    }
+
+    async fn test_sse_stall() -> impl IntoResponse {
+        sleep(Duration::from_secs(5)).await;
+        event_stream(Body::from("data: late\n\n"))
+    }
+
+    struct EndlessGuard;
+
+    impl Drop for EndlessGuard {
+        fn drop(&mut self) {
+            SSE_ENDLESS_OPEN.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn test_sse_endless() -> impl IntoResponse {
+        SSE_ENDLESS_OPEN.fetch_add(1, Ordering::SeqCst);
+        let ticks = stream::unfold(EndlessGuard, |guard| async move {
+            sleep(Duration::from_millis(20)).await;
+            Some((Ok::<_, Infallible>("data: tick\n\n".to_string()), guard))
+        });
+        event_stream(Body::from_stream(ticks))
     }
 
     async fn start_test_server() -> std::io::Result<SocketAddr> {
@@ -659,6 +802,15 @@ mod tests {
             .route("/sse/live-small", get(test_sse_live_small))
             .route("/sse/retry-control", get(test_sse_retry_control))
             .route("/sse/not-event-stream", get(test_sse_not_event_stream))
+            .route("/sse/hits", get(test_sse_hits))
+            .route("/sse/echo", any(test_sse_echo))
+            .route("/sse/status", get(test_sse_status))
+            .route("/sse/no-content", get(test_sse_no_content))
+            .route("/sse/drop-after-event", get(test_sse_drop_after_event))
+            .route("/sse/retry-big", get(test_sse_retry_big))
+            .route("/sse/heartbeat", get(test_sse_heartbeat))
+            .route("/sse/stall", get(test_sse_stall))
+            .route("/sse/endless", get(test_sse_endless))
             .route(
                 "/upload",
                 put(|bytes: AxumBytes| async move {
@@ -777,6 +929,17 @@ mod tests {
             };
             let base_url = format!("http://{}", addr);
             ctx.global().set("TEST_SERVER_URL", base_url)?;
+            // A port nothing listens on, for connection failures.
+            let closed_addr = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map_err(|e| {
+                    HostError::new(
+                        rong::error::E_INTERNAL,
+                        format!("failed to reserve a closed port: {}", e),
+                    )
+                })?;
+            ctx.global()
+                .set("CLOSED_SERVER_URL", format!("http://{}", closed_addr))?;
             let has_sse: bool = ctx.eval(Source::from_bytes("typeof Rong.SSE === 'function'"))?;
             assert!(has_sse, "SSE should be initialized");
 
