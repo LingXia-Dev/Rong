@@ -920,6 +920,7 @@ mod tests {
 
         install_test_initializer();
         async_run!(|ctx: JSContext| async move {
+            init(&ctx)?;
             for (fixture, send_message) in [
                 ("worker-busy-entry.js", false),
                 ("worker-busy-message.js", true),
