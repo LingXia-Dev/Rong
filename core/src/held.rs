@@ -156,11 +156,14 @@ where
     }
 }
 
+/// `value` as a value of `ctx`. Reading its raw handle makes one, so this runs
+/// in a handle scope of its own: a `Held` is read from Rust with no JavaScript
+/// call open (a future polled by the task runtime), where JSVM has none.
 fn rebind<V: JSValueImpl>(ctx: &JSContext<V::Context>, value: &JSValue<V>) -> JSValue<V> {
-    JSValue::from_raw(
-        ctx,
-        V::from_borrowed_raw(*ctx.raw(), value.as_value().raw_value_for_api()),
-    )
+    let raw = V::in_handle_scope(ctx.raw(), || {
+        V::from_borrowed_raw(*ctx.raw(), value.as_value().raw_value_for_api())
+    });
+    JSValue::from_raw(ctx, raw)
 }
 
 /// The runtime's store: a context of its own, so the store keeps no user
