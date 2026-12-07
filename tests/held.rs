@@ -220,3 +220,58 @@ fn held_values_do_not_keep_their_context() {
         "holder.hold({ global: globalThis, me: holder });",
     );
 }
+
+static PLAIN_RUNTIME_SHUTDOWNS: AtomicUsize = AtomicUsize::new(0);
+static HELD_RUNTIME_SHUTDOWNS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Default)]
+struct PlainRuntimeProbe;
+
+impl JSRuntimeService for PlainRuntimeProbe {
+    fn on_shutdown(&self) {
+        PLAIN_RUNTIME_SHUTDOWNS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+struct HeldRuntimeProbe;
+
+impl JSRuntimeService for HeldRuntimeProbe {
+    fn on_shutdown(&self) {
+        HELD_RUNTIME_SHUTDOWNS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Control for the test below: a runtime that never held a value shuts down
+/// when its last handle goes.
+#[test]
+fn a_runtime_without_held_values_shuts_down() {
+    {
+        let runtime = RongJS::runtime();
+        let ctx = runtime.context();
+        ctx.register_class::<Holder>().unwrap();
+        let _ = runtime.get_or_init_service::<PlainRuntimeProbe>();
+        let _owner = make_holder(&ctx, &Rc::new(AtomicUsize::new(0)));
+    }
+    assert_eq!(PLAIN_RUNTIME_SHUTDOWNS.load(Ordering::SeqCst), 1);
+}
+
+/// The store has a context of its own; that context must not keep the runtime
+/// alive once the embedder has dropped every handle to it.
+#[test]
+fn a_runtime_that_held_values_shuts_down() {
+    {
+        let runtime = RongJS::runtime();
+        let ctx = runtime.context();
+        ctx.register_class::<Holder>().unwrap();
+        let _ = runtime.get_or_init_service::<HeldRuntimeProbe>();
+        let owner = make_holder(&ctx, &Rc::new(AtomicUsize::new(0)));
+        let held = Held::new(&owner, JSValue::from_rust(&ctx, 1)).unwrap();
+        assert!(held.get(&ctx).unwrap().is_some());
+    }
+    assert_eq!(
+        HELD_RUNTIME_SHUTDOWNS.load(Ordering::SeqCst),
+        1,
+        "the runtime never shut down: the Held store keeps it alive"
+    );
+}
