@@ -26,7 +26,7 @@ pub struct CustomEvent {
 #[js_class]
 impl CustomEvent {
     #[js_method(constructor)]
-    fn new(
+    fn constructor(
         ctx: JSContext,
         type_: Coerced<String>,
         options: Optional<CustomEventOptions>,
