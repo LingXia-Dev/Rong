@@ -9,8 +9,9 @@
 //! [`Held`] stores the value on the JavaScript side instead, in a runtime-wide
 //! `WeakMap` keyed by an owner object: the engine sees the value as reachable
 //! exactly while the owner is, and collects cycles through it. Rust keeps only
-//! a weak reference to the owner and a slot id, bound to a context of the
-//! store's own, so it keeps no user context alive.
+//! a slot id: the store finds the owner through a `WeakRef` of its own, in a
+//! context of its own, so a `Held` keeps no JS value, no user context and not
+//! the runtime alive.
 
 use crate::{
     FromJSValue, IntoJSValue, JSContext, JSFunc, JSObjectOps, JSResult, JSRuntimeService, JSTypeOf,
@@ -18,10 +19,11 @@ use crate::{
 };
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 const HELPERS: &str = r#"(() => {
     const owners = new WeakMap();
+    const refs = new Map();
     const slots = (owner) => {
         let found = owners.get(owner);
         if (found === undefined) {
@@ -30,25 +32,27 @@ const HELPERS: &str = r#"(() => {
         }
         return found;
     };
+    const owner_of = (id) => refs.get(id)?.deref();
     return {
         hold(owner, id, value) {
             slots(owner).set(id, value);
-            return new WeakRef(owner);
+            refs.set(id, new WeakRef(owner));
         },
-        get(ref, id) {
-            const owner = ref.deref();
+        get(id) {
+            const owner = owner_of(id);
             return owner === undefined ? undefined : owners.get(owner)?.get(id);
         },
-        has(ref, id) {
-            const owner = ref.deref();
+        has(id) {
+            const owner = owner_of(id);
             return owner !== undefined && owners.get(owner)?.has(id) === true;
         },
-        set(ref, id, value) {
-            const owner = ref.deref();
+        set(id, value) {
+            const owner = owner_of(id);
             if (owner !== undefined) slots(owner).set(id, value);
         },
-        free(ref, id) {
-            const owner = ref.deref();
+        free(id) {
+            const owner = owner_of(id);
+            refs.delete(id);
             if (owner !== undefined) owners.get(owner)?.delete(id);
         },
     };
@@ -87,11 +91,10 @@ impl<T, V: JSValueImpl> std::fmt::Debug for Held<T, V> {
 enum State<V: JSValueImpl> {
     /// Rust holds the value until an owner adopts it.
     Unowned(V),
-    /// The owner's slots hold the value; `owner` is a `WeakRef` to the owner,
-    /// bound to the store's context.
+    /// The owner's slots hold the value, under `id`. The store goes with the
+    /// runtime, whatever slots are left: they must not keep it.
     Owned {
-        store: Rc<StoreInner<V>>,
-        owner: V,
+        store: Weak<StoreInner<V>>,
         id: f64,
     },
     Dropped,
@@ -105,10 +108,10 @@ impl<V: JSValueImpl> Drop for Slot<V> {
     fn drop(&mut self) {
         // This can run in a finalizer, where no JavaScript may run: free the
         // entry on the store's next call.
-        if let State::Owned { store, owner, id } =
-            std::mem::replace(self.state.get_mut(), State::Dropped)
+        if let State::Owned { store, id } = std::mem::replace(self.state.get_mut(), State::Dropped)
+            && let Some(store) = store.upgrade()
         {
-            store.pending_free.borrow_mut().push((owner, id));
+            store.pending_free.borrow_mut().push(id);
         }
     }
 }
@@ -121,7 +124,7 @@ struct StoreInner<V: JSValueImpl> {
     set: JSFunc<V>,
     free: JSFunc<V>,
     next_id: Cell<f64>,
-    pending_free: RefCell<Vec<(V, f64)>>,
+    pending_free: RefCell<Vec<f64>>,
 }
 
 impl<V> StoreInner<V>
@@ -130,9 +133,8 @@ where
 {
     fn flush(&self) {
         let pending = std::mem::take(&mut *self.pending_free.borrow_mut());
-        for (owner, id) in pending {
-            let owner = JSValue::from_raw(&self.ctx, owner);
-            let _ = self.free.call::<_, ()>(None, (owner, id));
+        for id in pending {
+            let _ = self.free.call::<_, ()>(None, (id,));
         }
     }
 
@@ -141,16 +143,16 @@ where
         rebind(&self.ctx, value)
     }
 
-    /// Puts `value` in `owner`'s slots; returns the `WeakRef` and slot id.
-    fn hold(&self, owner: &crate::JSObject<V>, value: &JSValue<V>) -> JSResult<(V, f64)> {
+    /// Puts `value` in `owner`'s slots; returns the slot id.
+    fn hold(&self, owner: &crate::JSObject<V>, value: &JSValue<V>) -> JSResult<f64> {
         self.flush();
         let id = self.next_id.get();
         self.next_id.set(id + 1.0);
-        let owner_ref: JSValue<V> = self.hold.call(
+        self.hold.call::<_, ()>(
             None,
             (self.adopt(owner.as_js_value()), id, self.adopt(value)),
         )?;
-        Ok((owner_ref.into_value(), id))
+        Ok(id)
     }
 }
 
@@ -162,7 +164,8 @@ fn rebind<V: JSValueImpl>(ctx: &JSContext<V::Context>, value: &JSValue<V>) -> JS
 }
 
 /// The runtime's store: a context of its own, so the store keeps no user
-/// context alive.
+/// context alive. The runtime does not count that context as a handle to
+/// itself, so the store does not keep the runtime alive either.
 struct HeldStore<V: JSValueImpl + 'static> {
     inner: RefCell<Option<Rc<StoreInner<V>>>>,
 }
@@ -177,7 +180,10 @@ impl<V: JSValueImpl + 'static> Default for HeldStore<V> {
 
 impl<V: JSValueImpl + 'static> JSRuntimeService for HeldStore<V> {
     fn on_shutdown(&self) {
-        self.inner.borrow_mut().take();
+        let inner = self.inner.borrow_mut().take();
+        if let Some(inner) = inner {
+            inner.ctx.runtime().release_internal_context();
+        }
     }
 }
 
@@ -202,6 +208,7 @@ where
         next_id: Cell::new(0.0),
         pending_free: RefCell::new(Vec::new()),
     });
+    runtime.retain_internal_context();
     *service.inner.borrow_mut() = Some(inner.clone());
     Ok(inner)
 }
@@ -237,8 +244,11 @@ where
         };
         let ctx = owner.context();
         let store = store::<V>(&ctx)?;
-        let (owner, id) = store.hold(owner, &JSValue::from_raw(&ctx, value.clone()))?;
-        *state = State::Owned { store, owner, id };
+        let id = store.hold(owner, &JSValue::from_raw(&ctx, value.clone()))?;
+        *state = State::Owned {
+            store: Rc::downgrade(&store),
+            id,
+        };
         Ok(())
     }
 
@@ -246,11 +256,13 @@ where
     pub fn get(&self, ctx: &JSContext<V::Context>) -> JSResult<Option<T>> {
         let value = match &*self.slot.state.borrow() {
             State::Unowned(value) => JSValue::from_raw(ctx, value.clone()),
-            State::Owned { store, owner, id } => {
+            State::Owned { store, id } => {
+                let Some(store) = store.upgrade() else {
+                    return Ok(None);
+                };
                 store.flush();
-                let owner = JSValue::from_raw(&store.ctx, owner.clone());
-                let value: JSValue<V> = store.get.call(None, (owner.clone(), *id))?;
-                if value.is_undefined() && !store.has.call::<_, bool>(None, (owner, *id))? {
+                let value: JSValue<V> = store.get.call(None, (*id,))?;
+                if value.is_undefined() && !store.has.call::<_, bool>(None, (*id,))? {
                     return Ok(None);
                 }
                 value
@@ -269,11 +281,13 @@ where
                 *held = value.into_value();
                 Ok(())
             }
-            State::Owned { store, owner, id } => {
+            State::Owned { store, id } => {
+                let Some(store) = store.upgrade() else {
+                    return Ok(());
+                };
                 store.flush();
-                let owner = JSValue::from_raw(&store.ctx, owner.clone());
                 let value = store.adopt(&value);
-                store.set.call::<_, ()>(None, (owner, *id, value))
+                store.set.call::<_, ()>(None, (*id, value))
             }
             State::Dropped => Ok(()),
         }
