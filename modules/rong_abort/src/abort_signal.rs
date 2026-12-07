@@ -204,7 +204,8 @@ impl AbortSignal {
             if source.aborted() {
                 let target = new_signal.borrow::<AbortSignal>()?.clone();
                 target.store_reason(&new_signal, source.reason(&ctx)?)?;
-                target.lock_inner().aborted = true;
+                // Not just the flag: Rust receivers learn of it from the channel.
+                target.mark_aborted();
                 return Ok(new_signal);
             }
             unaborted_signals.push(signal);
