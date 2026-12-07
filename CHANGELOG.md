@@ -107,6 +107,14 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `with_idle_timeout`; errors are `SseError { kind, message, response }`
   instead of `String`.
 
+### Storage
+
+- A storage I/O failure caused by a full device carries
+  `reason: "storage_full"` (`StorageFull`, `QuotaExceeded` or a zero-byte
+  write), so a host can free space and retry. After any I/O failure the store
+  reopens on the next call; it used to refuse every write until the process
+  restarted.
+
 ### JavaScriptCore
 
 - Fixed (source builds): a context dropped after a full collection that freed

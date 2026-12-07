@@ -6,7 +6,7 @@ use rong::{
 };
 use std::cell::RefCell;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 #[derive(FromJSObject, Default)]
@@ -96,11 +96,50 @@ impl Default for StorageConfig {
     }
 }
 
+/// The `reason` of a storage I/O failure caused by a full device, so a host can
+/// make room and retry instead of reporting a broken store.
+pub const STORAGE_FULL: &str = "storage_full";
+
+fn storage_io_error(context: &str, error: impl Into<redb::Error>) -> HostError {
+    let error: redb::Error = error.into();
+    let full = matches!(&error, redb::Error::Io(io) if is_storage_full(io));
+    let host = HostError::new(rong::error::E_IO, format!("{context}: {error}"));
+    if full {
+        host.with_reason(STORAGE_FULL)
+    } else {
+        host
+    }
+}
+
+/// A write of zero bytes is how a local file reports a device that filled mid-write.
+fn is_storage_full(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::StorageFull
+            | std::io::ErrorKind::QuotaExceeded
+            | std::io::ErrorKind::WriteZero
+    )
+}
+
+fn create_database(path: &Path) -> Result<Database, redb::DatabaseError> {
+    Database::create(path)
+}
+
+type Opener = Rc<dyn Fn(&Path) -> Result<Database, redb::DatabaseError>>;
+
+enum Db {
+    Open(Database),
+    /// Dropped after an I/O failure: redb refuses every later write (`PreviousIo`)
+    /// until the file is reopened, which the next operation does.
+    Failed,
+    Closed,
+}
+
 #[js_class]
 pub struct Storage {
-    db: Rc<RefCell<Option<Database>>>,
-    #[allow(dead_code)]
+    db: Rc<RefCell<Db>>,
     db_path: PathBuf,
+    open: Opener,
     config: StorageConfig,
 }
 
@@ -117,29 +156,27 @@ impl Storage {
     }
 
     fn open_with_path(path: PathBuf, options: StorageOptions) -> JSResult<Self> {
+        Self::open_with(path, options, Rc::new(create_database))
+    }
+
+    fn open_with(path: PathBuf, options: StorageOptions, open: Opener) -> JSResult<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to create directory {:?}: {}", parent, e),
-                )
+                storage_io_error(&format!("Failed to create directory {parent:?}"), e)
             })?;
         }
 
-        let db = Database::create(&path).map_err(|e| {
-            HostError::new(
-                rong::error::E_IO,
-                format!("Failed to open database at {:?}: {}", path, e),
-            )
-        })?;
+        let db = open(&path)
+            .map_err(|e| storage_io_error(&format!("Failed to open database at {path:?}"), e))?;
 
         Self::ensure_storage_table(&db)?;
 
         let config = StorageConfig::from_options(options)?;
 
         Ok(Self {
-            db: Rc::new(RefCell::new(Some(db))),
+            db: Rc::new(RefCell::new(Db::Open(db))),
             db_path: path,
+            open,
             config,
         })
     }
@@ -150,48 +187,63 @@ impl Storage {
     /// the same internal Rc. After calling close, any subsequent operation
     /// on this Storage (or its clones) will fail with a TypeError.
     pub fn close(&self) {
-        let mut db_opt = self.db.borrow_mut();
-        if db_opt.is_some() {
-            *db_opt = None;
-        }
+        *self.db.borrow_mut() = Db::Closed;
     }
 
     fn with_db<F, T>(&self, f: F) -> JSResult<T>
     where
         F: FnOnce(&Database) -> JSResult<T>,
     {
-        let db_opt = self.db.borrow();
-        let db = db_opt.as_ref().ok_or_else(|| {
-            HostError::new(rong::error::E_INVALID_STATE, "Storage database is closed")
+        self.reopen_if_failed()?;
+        let result = {
+            let state = self.db.borrow();
+            let Db::Open(db) = &*state else {
+                return Err(HostError::new(
+                    rong::error::E_INVALID_STATE,
+                    "Storage database is closed",
+                )
                 .with_name("TypeError")
-        })?;
-        f(db)
+                .into());
+            };
+            f(db)
+        };
+        if let Err(error) = &result
+            && error.is_code(rong::error::E_IO)
+        {
+            // Reopen on the next operation, once the host had a chance to make room.
+            // Any I/O error does, poisoning or not: a clean handle just closes, and
+            // the cost is one header write on the next call.
+            *self.db.borrow_mut() = Db::Failed;
+        }
+        result
+    }
+
+    fn reopen_if_failed(&self) -> JSResult<()> {
+        let mut state = self.db.borrow_mut();
+        if !matches!(*state, Db::Failed) {
+            return Ok(());
+        }
+        let db = (self.open)(&self.db_path)
+            .map_err(|e| storage_io_error("Failed to reopen database", e))?;
+        *state = Db::Open(db);
+        Ok(())
     }
 
     fn ensure_storage_table(db: &Database) -> JSResult<()> {
-        let write_txn = db.begin_write().map_err(|e| {
-            HostError::new(
-                rong::error::E_IO,
-                format!("Failed to begin write transaction: {}", e),
-            )
-        })?;
+        let write_txn = db
+            .begin_write()
+            .map_err(|e| storage_io_error("Failed to begin write transaction", e))?;
 
         {
             // This will create the table if it doesn't exist, or do nothing if it does
-            write_txn.open_table(STORAGE_TABLE).map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to create/open storage table: {}", e),
-                )
-            })?;
+            write_txn
+                .open_table(STORAGE_TABLE)
+                .map_err(|e| storage_io_error("Failed to create/open storage table", e))?;
         }
 
-        write_txn.commit().map_err(|e| {
-            HostError::new(
-                rong::error::E_IO,
-                format!("Failed to commit table creation: {}", e),
-            )
-        })?;
+        write_txn
+            .commit()
+            .map_err(|e| storage_io_error("Failed to commit table creation", e))?;
 
         Ok(())
     }
@@ -397,16 +449,13 @@ impl Storage {
         self.with_db(|db| {
             // Check total storage size before adding new data
             let read_txn = db.begin_read().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to begin read transaction: {}", e),
-                )
+                storage_io_error("Failed to begin read transaction", e)
             })?;
 
             let table = read_txn
                 .open_table(STORAGE_TABLE)
                 .map_err(|e| {
-                    HostError::new(rong::error::E_IO, format!("Failed to open table: {}", e))
+                    storage_io_error("Failed to open table", e)
                 })?;
 
             let mut current_size = 0;
@@ -416,13 +465,13 @@ impl Storage {
             let iter = table
                 .iter()
                 .map_err(|e| {
-                    HostError::new(rong::error::E_IO, format!("Failed to create iterator: {}", e))
+                    storage_io_error("Failed to create iterator", e)
                 })?;
 
             for item in iter {
                 let (existing_key, existing_value) = item
                     .map_err(|e| {
-                        HostError::new(rong::error::E_IO, format!("Failed to read item: {}", e))
+                        storage_io_error("Failed to read item", e)
                     })?;
 
                 let key_size = existing_key.value().len();
@@ -452,31 +501,25 @@ impl Storage {
 
             // Store in database
             let write_txn = db.begin_write().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to begin write transaction: {}", e),
-                )
+                storage_io_error("Failed to begin write transaction", e)
             })?;
 
             {
                 let mut table = write_txn
                     .open_table(STORAGE_TABLE)
                     .map_err(|e| {
-                        HostError::new(rong::error::E_IO, format!("Failed to open table: {}", e))
+                        storage_io_error("Failed to open table", e)
                     })?;
 
                 table
                     .insert(key.as_str(), value_str.as_bytes())
                     .map_err(|e| {
-                        HostError::new(rong::error::E_IO, format!("Failed to insert value: {}", e))
+                        storage_io_error("Failed to insert value", e)
                     })?;
             }
 
             write_txn.commit().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to commit transaction: {}", e),
-                )
+                storage_io_error("Failed to commit transaction", e)
             })?;
 
             Ok(())
@@ -487,16 +530,13 @@ impl Storage {
     #[js_method]
     async fn get(&self, ctx: JSContext, key: String) -> JSResult<JSValue> {
         self.with_db(|db| {
-            let read_txn = db.begin_read().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to begin read transaction: {}", e),
-                )
-            })?;
+            let read_txn = db
+                .begin_read()
+                .map_err(|e| storage_io_error("Failed to begin read transaction", e))?;
 
-            let table = read_txn.open_table(STORAGE_TABLE).map_err(|e| {
-                HostError::new(rong::error::E_IO, format!("Failed to open table: {}", e))
-            })?;
+            let table = read_txn
+                .open_table(STORAGE_TABLE)
+                .map_err(|e| storage_io_error("Failed to open table", e))?;
 
             match table.get(key.as_str()) {
                 Ok(Some(value)) => {
@@ -593,11 +633,7 @@ impl Storage {
                     }
                 }
                 Ok(None) => Ok(JSValue::undefined(&ctx)),
-                Err(e) => Err(HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to get value: {}", e),
-                )
-                .into()),
+                Err(e) => Err(storage_io_error("Failed to get value", e).into()),
             }
         })
     }
@@ -606,25 +642,18 @@ impl Storage {
     #[js_method]
     async fn has(&self, key: String) -> JSResult<bool> {
         self.with_db(|db| {
-            let read_txn = db.begin_read().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to begin read transaction: {}", e),
-                )
-            })?;
+            let read_txn = db
+                .begin_read()
+                .map_err(|e| storage_io_error("Failed to begin read transaction", e))?;
 
-            let table = read_txn.open_table(STORAGE_TABLE).map_err(|e| {
-                HostError::new(rong::error::E_IO, format!("Failed to open table: {}", e))
-            })?;
+            let table = read_txn
+                .open_table(STORAGE_TABLE)
+                .map_err(|e| storage_io_error("Failed to open table", e))?;
 
             match table.get(key.as_str()) {
                 Ok(Some(_)) => Ok(true),
                 Ok(None) => Ok(false),
-                Err(e) => Err(HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to check key: {}", e),
-                )
-                .into()),
+                Err(e) => Err(storage_io_error("Failed to check key", e).into()),
             }
         })
     }
@@ -633,29 +662,23 @@ impl Storage {
     #[js_method]
     async fn delete(&self, key: String) -> JSResult<()> {
         self.with_db(|db| {
-            let write_txn = db.begin_write().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to begin write transaction: {}", e),
-                )
-            })?;
+            let write_txn = db
+                .begin_write()
+                .map_err(|e| storage_io_error("Failed to begin write transaction", e))?;
 
             {
-                let mut table = write_txn.open_table(STORAGE_TABLE).map_err(|e| {
-                    HostError::new(rong::error::E_IO, format!("Failed to open table: {}", e))
-                })?;
+                let mut table = write_txn
+                    .open_table(STORAGE_TABLE)
+                    .map_err(|e| storage_io_error("Failed to open table", e))?;
 
-                table.remove(key.as_str()).map_err(|e| {
-                    HostError::new(rong::error::E_IO, format!("Failed to remove key: {}", e))
-                })?;
+                table
+                    .remove(key.as_str())
+                    .map_err(|e| storage_io_error("Failed to remove key", e))?;
             }
 
-            write_txn.commit().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to commit transaction: {}", e),
-                )
-            })?;
+            write_txn
+                .commit()
+                .map_err(|e| storage_io_error("Failed to commit transaction", e))?;
 
             Ok(())
         })
@@ -665,44 +688,35 @@ impl Storage {
     #[js_method]
     async fn clear(&self) -> JSResult<()> {
         self.with_db(|db| {
-            let write_txn = db.begin_write().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to begin write transaction: {}", e),
-                )
-            })?;
+            let write_txn = db
+                .begin_write()
+                .map_err(|e| storage_io_error("Failed to begin write transaction", e))?;
 
             {
-                let mut table = write_txn.open_table(STORAGE_TABLE).map_err(|e| {
-                    HostError::new(rong::error::E_IO, format!("Failed to open table: {}", e))
-                })?;
+                let mut table = write_txn
+                    .open_table(STORAGE_TABLE)
+                    .map_err(|e| storage_io_error("Failed to open table", e))?;
 
                 // Remove all entries
                 let keys: Vec<String> = table
                     .iter()
-                    .map_err(|e| {
-                        HostError::new(rong::error::E_IO, format!("Failed to iterate table: {}", e))
-                    })?
+                    .map_err(|e| storage_io_error("Failed to iterate table", e))?
                     .map(|item| {
-                        item.map(|(key, _)| key.value().to_string()).map_err(|e| {
-                            HostError::new(rong::error::E_IO, format!("Failed to read key: {}", e))
-                        })
+                        item.map(|(key, _)| key.value().to_string())
+                            .map_err(|e| storage_io_error("Failed to read key", e))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
 
                 for key in keys {
-                    table.remove(key.as_str()).map_err(|e| {
-                        HostError::new(rong::error::E_IO, format!("Failed to remove key: {}", e))
-                    })?;
+                    table
+                        .remove(key.as_str())
+                        .map_err(|e| storage_io_error("Failed to remove key", e))?;
                 }
             }
 
-            write_txn.commit().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to commit transaction: {}", e),
-                )
-            })?;
+            write_txn
+                .commit()
+                .map_err(|e| storage_io_error("Failed to commit transaction", e))?;
 
             Ok(())
         })
@@ -712,29 +726,21 @@ impl Storage {
     #[js_method(ts_return = "IterableIterator<string>")]
     async fn list(&self, ctx: JSContext, prefix: Optional<String>) -> JSResult<JSValue> {
         self.with_db(|db| {
-            let read_txn = db.begin_read().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to begin read transaction: {}", e),
-                )
-            })?;
+            let read_txn = db
+                .begin_read()
+                .map_err(|e| storage_io_error("Failed to begin read transaction", e))?;
 
-            let table = read_txn.open_table(STORAGE_TABLE).map_err(|e| {
-                HostError::new(rong::error::E_IO, format!("Failed to open table: {}", e))
-            })?;
+            let table = read_txn
+                .open_table(STORAGE_TABLE)
+                .map_err(|e| storage_io_error("Failed to open table", e))?;
 
-            let iter = table.iter().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to create iterator: {}", e),
-                )
-            })?;
+            let iter = table
+                .iter()
+                .map_err(|e| storage_io_error("Failed to create iterator", e))?;
 
             let mut keys = Vec::new();
             for item in iter {
-                let (key, _) = item.map_err(|e| {
-                    HostError::new(rong::error::E_IO, format!("Failed to read item: {}", e))
-                })?;
+                let (key, _) = item.map_err(|e| storage_io_error("Failed to read item", e))?;
                 let key_str = key.value().to_string();
 
                 // Apply prefix filter if provided
@@ -757,30 +763,22 @@ impl Storage {
     #[js_method]
     async fn info(&self) -> JSResult<StorageInfo> {
         self.with_db(|db| {
-            let read_txn = db.begin_read().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to begin read transaction: {}", e),
-                )
-            })?;
+            let read_txn = db
+                .begin_read()
+                .map_err(|e| storage_io_error("Failed to begin read transaction", e))?;
 
-            let table = read_txn.open_table(STORAGE_TABLE).map_err(|e| {
-                HostError::new(rong::error::E_IO, format!("Failed to open table: {}", e))
-            })?;
+            let table = read_txn
+                .open_table(STORAGE_TABLE)
+                .map_err(|e| storage_io_error("Failed to open table", e))?;
 
             let mut current_size = 0;
             let mut key_count = 0;
-            let iter = table.iter().map_err(|e| {
-                HostError::new(
-                    rong::error::E_IO,
-                    format!("Failed to create iterator: {}", e),
-                )
-            })?;
+            let iter = table
+                .iter()
+                .map_err(|e| storage_io_error("Failed to create iterator", e))?;
 
             for item in iter {
-                let (key, value) = item.map_err(|e| {
-                    HostError::new(rong::error::E_IO, format!("Failed to read item: {}", e))
-                })?;
+                let (key, value) = item.map_err(|e| storage_io_error("Failed to read item", e))?;
 
                 current_size += key.value().len() + value.value().len();
                 key_count += 1;
@@ -792,5 +790,208 @@ impl Storage {
                 key_count: key_count as u32,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod storage_error_tests {
+    use super::*;
+    use redb::StorageBackend;
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn reason(error: &rong::RongJSError) -> Option<&str> {
+        error.as_host_error().and_then(HostError::reason)
+    }
+
+    #[test]
+    fn a_full_device_is_named_and_other_failures_are_not() {
+        let mut full = vec![
+            io::Error::from(io::ErrorKind::StorageFull),
+            io::Error::from(io::ErrorKind::QuotaExceeded),
+            io::Error::from(io::ErrorKind::WriteZero),
+        ];
+        // ENOSPC
+        #[cfg(unix)]
+        full.push(io::Error::from_raw_os_error(28));
+        // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+        #[cfg(windows)]
+        full.extend([
+            io::Error::from_raw_os_error(39),
+            io::Error::from_raw_os_error(112),
+        ]);
+        for error in full {
+            let error = storage_io_error("Failed to commit transaction", error);
+            assert_eq!(error.reason(), Some(STORAGE_FULL));
+        }
+        let error = storage_io_error(
+            "Failed to commit transaction",
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        );
+        assert_eq!(error.reason(), None);
+    }
+
+    /// A file store that fails every write while `full` is set, like a full device.
+    #[derive(Debug)]
+    struct FillableBackend {
+        inner: redb::backends::FileBackend,
+        full: Arc<AtomicBool>,
+    }
+
+    impl FillableBackend {
+        fn check(&self) -> Result<(), io::Error> {
+            if self.full.load(Ordering::SeqCst) {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl StorageBackend for FillableBackend {
+        fn len(&self) -> Result<u64, io::Error> {
+            self.inner.len()
+        }
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), io::Error> {
+            self.inner.read(offset, out)
+        }
+        fn set_len(&self, len: u64) -> Result<(), io::Error> {
+            self.check()?;
+            self.inner.set_len(len)
+        }
+        fn sync_data(&self) -> Result<(), io::Error> {
+            self.check()?;
+            self.inner.sync_data()
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), io::Error> {
+            self.check()?;
+            self.inner.write(offset, data)
+        }
+        fn close(&self) -> Result<(), io::Error> {
+            self.inner.close()
+        }
+    }
+
+    struct Fixture {
+        storage: Storage,
+        full: Arc<AtomicBool>,
+        dir: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("rong-storage-full-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let full = Arc::new(AtomicBool::new(false));
+            let flag = full.clone();
+            let open: Opener = Rc::new(move |path| {
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path)?;
+                Database::builder().create_with_backend(FillableBackend {
+                    inner: redb::backends::FileBackend::new(file)?,
+                    full: flag.clone(),
+                })
+            });
+            let storage =
+                Storage::open_with(dir.join("kv.redb"), StorageOptions::default(), open).unwrap();
+            Self { storage, full, dir }
+        }
+
+        fn fill(&self, full: bool) {
+            self.full.store(full, Ordering::SeqCst);
+        }
+
+        fn put(&self, key: &str) -> JSResult<()> {
+            self.storage.with_db(|db| {
+                let txn = db
+                    .begin_write()
+                    .map_err(|e| storage_io_error("Failed to begin write transaction", e))?;
+                {
+                    let mut table = txn
+                        .open_table(STORAGE_TABLE)
+                        .map_err(|e| storage_io_error("Failed to open table", e))?;
+                    table
+                        .insert(key, b"value".as_slice())
+                        .map_err(|e| storage_io_error("Failed to insert value", e))?;
+                }
+                txn.commit()
+                    .map_err(|e| storage_io_error("Failed to commit transaction", e))?;
+                Ok(())
+            })
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.storage
+                .with_db(|db| {
+                    let txn = db.begin_read().unwrap();
+                    let table = txn.open_table(STORAGE_TABLE).unwrap();
+                    Ok(table
+                        .iter()
+                        .unwrap()
+                        .map(|item| item.unwrap().0.value().to_string())
+                        .collect())
+                })
+                .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.storage.close();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_store_that_hit_a_full_device_works_again_with_its_data_once_there_is_room() {
+        let fixture = Fixture::new("set");
+        fixture.put("a").unwrap();
+
+        fixture.fill(true);
+        let error = fixture.put("b").expect_err("the device is full");
+        assert_eq!(reason(&error), Some(STORAGE_FULL));
+        // Still full: the reopen itself fails, naming the full device.
+        let error = fixture.put("b").expect_err("the device is still full");
+        assert_eq!(reason(&error), Some(STORAGE_FULL));
+        let message = &error.as_host_error().unwrap().message;
+        assert!(
+            message.starts_with("Failed to reopen database"),
+            "{message}"
+        );
+
+        fixture.fill(false);
+        fixture
+            .put("c")
+            .expect("a write succeeds once there is room");
+        assert_eq!(fixture.keys(), ["a", "c"]);
+    }
+
+    #[test]
+    fn delete_and_clear_on_a_full_device_name_it_and_succeed_once_there_is_room() {
+        let fixture = Fixture::new("delete");
+        fixture.put("a").unwrap();
+        fixture.put("b").unwrap();
+
+        fixture.fill(true);
+        let error = futures::executor::block_on(fixture.storage.delete("a".to_string()))
+            .expect_err("the device is full");
+        assert_eq!(reason(&error), Some(STORAGE_FULL));
+        fixture.fill(false);
+        futures::executor::block_on(fixture.storage.delete("a".to_string())).unwrap();
+        assert_eq!(fixture.keys(), ["b"]);
+
+        fixture.fill(true);
+        let error =
+            futures::executor::block_on(fixture.storage.clear()).expect_err("the device is full");
+        assert_eq!(reason(&error), Some(STORAGE_FULL));
+        fixture.fill(false);
+        futures::executor::block_on(fixture.storage.clear()).unwrap();
+        assert!(fixture.keys().is_empty());
     }
 }

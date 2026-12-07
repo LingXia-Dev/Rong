@@ -53,6 +53,20 @@ for (const key of await store.list("user:")) {
 const info = await store.info();
 ```
 
+## Errors
+
+A storage I/O failure is `E_IO`. A full device adds `reason: "storage_full"`:
+free space and retry the same call. The store stays usable after it; the next
+call reopens it, so while the device stays full even a read can fail this way.
+
+```javascript
+try {
+  await store.set("draft", text);
+} catch (e) {
+  if (e.reason === "storage_full") await makeRoom();
+}
+```
+
 ## Notes
 
 - The standard Rong runtime exposes a global `Storage` constructor.
