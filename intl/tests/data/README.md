@@ -1,11 +1,11 @@
 `intl-test.postcard`: ICU4X 2.4.0 data for the tests: the locale services
 (aliases, likely subtags, parents) and plural, decimal, compact-decimal, percent, currency, unit,
 date, time, time-zone, calendar, relative-time, list, collation, case-mapping, display-name and
-segmentation data for 45 locales (the word dictionaries and LSTM models are left out, so Thai,
+segmentation data for 46 locales, with the search collations (the word dictionaries and LSTM models are left out, so Thai,
 Japanese and Chinese words break by rule). Made with icu4x-datagen 2.4.0 (installed with
 `--features unstable`):
 
-    icu4x-datagen --format blob --out intl-test.postcard \
+    icu4x-datagen --format blob --out intl-test.postcard --include-collations search \
       --markers LocaleAliasesV1 LocaleLikelySubtagsLanguageV1 LocaleLikelySubtagsScriptRegionV1 \
         LocaleLikelySubtagsExtendedV1 LocaleParentsV1 \
         PluralsCardinalV1 PluralsOrdinalV1 PluralsRangesV1 \
@@ -20,9 +20,9 @@ Japanese and Chinese words break by rule). Made with icu4x-datagen 2.4.0 (instal
         SegmenterBreakSentenceV1 SegmenterBreakSentenceOverrideV1 \
         PropertyBinaryRegionalIndicatorV1 PropertyBinarySegmentStarterV1 \
       --locales en en-US en-GB fr de es it pt ru pl uk cs ar he ja zh ko hi cy sl lt ga br mt ro fa gv zh-Hant en-IN pt-PT \
-        de-AT ar-EG sv tr th zh-CN sr sr-Thai si ln pl-PL
+        de-AT ar-EG sv tr th zh-CN sr sr-Thai si ln pl-PL da
 
-9,397,979 bytes (1,715,976 gzipped). sha256 0e53077190bc8946d18caf74f05aa80b78a2f801bde769e8d038189cc09aa49c.
+9,508,503 bytes (1,758,444 gzipped). sha256 12da753625c6a869e5cfc851290fe37b511dde1be96fab765fc8bc85f7194975.
 
 `dictionaries.postcard`: the Chinese and Japanese word dictionary and the Thai one, and the
 canonical compositions NFC and NFKC need (`NormalizerNfcV1`, which `intl-test.postcard` lacks),

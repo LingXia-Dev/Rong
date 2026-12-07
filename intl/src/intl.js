@@ -1571,7 +1571,7 @@
     let kn = GetOption(options, 'numeric', 'boolean', undefined, undefined);
     if (kn !== undefined) kn = kn ? 'true' : 'false';
     const kf = GetOption(options, 'caseFirst', 'string', ['upper', 'lower', 'false'], undefined);
-    const resolved = resolveCollator(requested, co, kn, kf);
+    const resolved = resolveCollator(requested, co, kn, kf, usage);
     const slots = $create(null);
     slots.locale = resolved[0];
     slots.dataLocale = resolved[1];

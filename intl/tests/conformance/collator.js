@@ -50,13 +50,29 @@ test('sec-intl.collator.prototype.resolvedoptions', 'resolvedOptions', () => {
   assert.sameValue(new C('en', { usage: 'search' }).resolvedOptions().usage, 'search');
   assert.sameValue(new C('th').resolvedOptions().ignorePunctuation, true, 'Thai ignores punctuation');
   assert.sameValue(new C('th', { ignorePunctuation: false }).resolvedOptions().ignorePunctuation, false);
-  assert.sameValue(new C('mt').resolvedOptions().caseFirst, 'upper', 'Maltese sorts upper case first');
   assert.sameValue(new C().resolvedOptions().locale, 'en-US', 'the default locale');
+});
+
+only('rong', "JavaScriptCore's ICU builds have no Maltese tailoring and differ in Thai search defaults",
+  'sec-intl.collator.prototype.resolvedoptions', 'locale defaults: Maltese upper case first, Thai search', () => {
+    assert.sameValue(new C('mt').resolvedOptions().caseFirst, 'upper');
+    assert.sameValue(sorted(['a', 'A', 'b', 'B'], 'mt'), 'A a B b');
+    assert.sameValue(new C('th', { usage: 'search' }).resolvedOptions().ignorePunctuation, false,
+      'Thai search data does not ignore punctuation');
+  });
+
+test('sec-collator-comparestrings', 'usage search compares by the search collation', () => {
+  assert.sameValue(sorted(['AE', '\u00c4'], 'de'), '\u00c4 AE');
+  assert.sameValue(sorted(['AE', '\u00c4'], 'de', { usage: 'search' }), 'AE \u00c4');
+  const ro = new C('de-u-co-phonebk', { usage: 'search', collation: 'phonebk' }).resolvedOptions();
+  assert.sameValue(ro.locale, 'de', 'search data has no collation types');
+  assert.sameValue(ro.collation, 'default');
 });
 
 test('sec-intl.collator', 'extension keys and the options that override them', () => {
   const ro = (tag, options) => new C(tag, options).resolvedOptions();
   assert.sameValue(ro('en-u-kn').locale, 'en-u-kn');
+  assert.sameValue(ro('de-u-attrval-co-phonebk').locale, 'de-u-co-phonebk', 'attributes are left out');
   assert.sameValue(ro('en-u-kn').numeric, true);
   assert.sameValue(ro('en-u-kn-true', { numeric: false }).numeric, false);
   assert.sameValue(ro('en-u-kf-upper').caseFirst, 'upper');
@@ -118,7 +134,6 @@ test('sec-collator-comparestrings', 'numeric, caseFirst and ignorePunctuation', 
   assert.sameValue(sorted(['a10', 'a2', 'a1'], 'en-u-kn'), 'a1 a2 a10');
   assert.sameValue(sorted(['a', 'A', 'b', 'B'], 'en'), 'a A b B');
   assert.sameValue(sorted(['a', 'A', 'b', 'B'], 'en', { caseFirst: 'upper' }), 'A a B b');
-  assert.sameValue(sorted(['a', 'A', 'b', 'B'], 'mt'), 'A a B b', "Maltese's own case order");
   assert.sameValue(new C('en').compare('a-b', 'ab'), -1);
   assert.sameValue(new C('en', { ignorePunctuation: true }).compare('a-b', 'ab'), 0);
   assert.sameValue(new C('th').compare('a-b', 'ab'), 0);
