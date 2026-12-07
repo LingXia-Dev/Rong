@@ -645,6 +645,28 @@ double rong_jsc_run_timers(JSContextGroupRef group)
     return soonest;
 }
 
+// JSGlobalContextRelease, plus a full collection for a context it abandons. The
+// full-collection timer waits in proportion to what the last full collection
+// freed, so after one that freed nothing it never fires for a context dropped
+// since, and a runtime that only runs its timers keeps that heap. Within the
+// timer's own bound, the collection runs as soon as the heap's CPU budget allows.
+void rong_jsc_release_context(JSGlobalContextRef ctx)
+{
+    JSC::JSGlobalObject* globalObject = toJS(ctx);
+    JSC::VM& vm = globalObject->vm();
+    JSC::JSLockHolder locker(vm);
+    if (vm.heap.unprotect(globalObject)) {
+        vm.heap.reportAbandonedObjectGraph();
+        if (auto* timer = vm.heap.fullActivityCallback(); timer && timer->isEnabled()) {
+            Seconds delay = vm.heap.lastFullGCLength() / JSC::Options::collectionTimerMaxPercentCPU();
+            auto left = timer->timeUntilFire();
+            if (!left || *left > delay)
+                timer->setTimeUntilFire(delay);
+        }
+    }
+    vm.derefSuppressingSaferCPPChecking();
+}
+
 // A synchronous full collection and sweep. Stale words below the stack pointer
 // would keep whatever a just-returned frame held alive, so they are cleared
 // first, as JSC's own footprint shrinking does.
@@ -709,6 +731,7 @@ void rong_jsc_api_unlock(JSContextRef /*ctx*/) { }
 // Without them the run loop and the heap are out of reach.
 double rong_jsc_run_timers(JSContextGroupRef /*group*/) { return -1; }
 void rong_jsc_collect_garbage(JSContextGroupRef /*group*/) { }
+void rong_jsc_release_context(JSGlobalContextRef ctx) { JSGlobalContextRelease(ctx); }
 
 } // extern "C"
 

@@ -463,9 +463,23 @@ impl JSCContext {
 
 impl Drop for JSCContext {
     fn drop(&mut self) {
-        unsafe {
-            jsc::JSGlobalContextRelease(self.raw);
-        }
+        unsafe { release_context(self.raw) }
+    }
+}
+
+/// Releases one retain of `ctx`. On the source backend, the release that
+/// abandons it also schedules the collection that reclaims it.
+///
+/// # Safety
+/// As `JSGlobalContextRelease`.
+pub(crate) unsafe fn release_context(ctx: *mut jsc::OpaqueJSContext) {
+    #[cfg(jsc_source)]
+    unsafe {
+        jsc::heap::rong_jsc_release_context(ctx)
+    }
+    #[cfg(not(jsc_source))]
+    unsafe {
+        jsc::JSGlobalContextRelease(ctx)
     }
 }
 

@@ -109,6 +109,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### JavaScriptCore
 
+- Fixed (source builds): a context dropped after a full collection that freed
+  nothing kept its heap in a runtime that only runs its engine timers.
+  JavaScriptCore sizes the full-collection timer by what the last full
+  collection freed, and left it unarmed. Releasing a context now arms it.
 - JSC artifacts are moved by a pull request that changes
   `javascriptcore/sys/webkit-ref` (WebKit commit and revision). "Build JSC
   artifacts" then builds the stale targets, uploads them to the release

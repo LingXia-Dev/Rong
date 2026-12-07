@@ -254,56 +254,100 @@ fn engine_timers_reclaim_a_dropped_context() {
     #[inline(never)]
     fn open_and_close_a_page(runtime: &JSRuntime) {
         let ctx = runtime.context();
-        ctx.eval::<()>(Source::from_bytes(
-            r#"
-            globalThis.__rongPage = [];
-            for (let i = 0; i < 20000; i++) {
-                globalThis.__rongPage.push({ index: i, payload: "page-" + i + "x".repeat(256) });
-            }
-            "#,
-        ))
-        .expect("page allocation must succeed");
+        fill_a_page(&ctx);
     }
 
     rong_test::context_release::on_clean_stack(|| {
-        let runtime = RongJS::runtime();
-        let baseline = runtime
-            .memory_usage()
-            .expect("memory_usage must be available");
-        open_and_close_a_page(&runtime);
-        let retired = runtime
+        assert_engine_timers_reclaim(open_and_close_a_page);
+    });
+}
+
+/// JavaScriptCore's full-collection timer waits in proportion to what the
+/// last full collection freed: after one that freed nothing, it would never
+/// fire for a context dropped since.
+#[cfg(all(
+    feature = "jscore-source",
+    not(feature = "primary-quickjs"),
+    not(feature = "primary-jsvm")
+))]
+#[test]
+fn engine_timers_reclaim_a_context_dropped_after_a_fruitless_collection() {
+    #[inline(never)]
+    fn open_collect_and_close_a_page(runtime: &JSRuntime) {
+        let ctx = runtime.context();
+        fill_a_page(&ctx);
+        // The second collection finds the page live and nothing else to free.
+        runtime.run_gc();
+        runtime.run_gc();
+    }
+
+    rong_test::context_release::on_clean_stack(|| {
+        assert_engine_timers_reclaim(open_collect_and_close_a_page);
+    });
+}
+
+#[cfg(all(
+    feature = "jscore-source",
+    not(feature = "primary-quickjs"),
+    not(feature = "primary-jsvm")
+))]
+fn fill_a_page(ctx: &JSContext) {
+    ctx.eval::<()>(Source::from_bytes(
+        r#"
+        globalThis.__rongPage = [];
+        for (let i = 0; i < 20000; i++) {
+            globalThis.__rongPage.push({ index: i, payload: "page-" + i + "x".repeat(256) });
+        }
+        "#,
+    ))
+    .expect("page allocation must succeed");
+}
+
+/// Runs `open_and_close` on a fresh runtime, then drives only the engine's
+/// timers until most of the heap it grew is back.
+#[cfg(all(
+    feature = "jscore-source",
+    not(feature = "primary-quickjs"),
+    not(feature = "primary-jsvm")
+))]
+fn assert_engine_timers_reclaim(open_and_close: fn(&JSRuntime)) {
+    let runtime = RongJS::runtime();
+    let baseline = runtime
+        .memory_usage()
+        .expect("memory_usage must be available");
+    open_and_close(&runtime);
+    let retired = runtime
+        .memory_usage()
+        .expect("memory_usage must remain available");
+    let grown = retired.used_bytes.saturating_sub(baseline.used_bytes);
+    assert!(
+        grown > 1024 * 1024,
+        "the page must have grown the heap: baseline={baseline:?}, retired={retired:?}"
+    );
+
+    // The full-collection timer waits in proportion to the last collection's
+    // length: bound the wait generously and poll at least every 50 ms.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut latest = retired;
+    let mut rounds = 0u32;
+    while std::time::Instant::now() < deadline {
+        rounds += 1;
+        // Stale words the page's frames left below this one would keep it alive.
+        rong_test::context_release::scrub_stack();
+        let next = runtime
+            .run_engine_timers()
+            .expect("source JavaScriptCore has engine timers");
+        latest = runtime
             .memory_usage()
             .expect("memory_usage must remain available");
-        let grown = retired.used_bytes.saturating_sub(baseline.used_bytes);
-        assert!(
-            grown > 1024 * 1024,
-            "the page must have grown the heap: baseline={baseline:?}, retired={retired:?}"
-        );
-
-        // The full-collection timer waits in proportion to the last collection's
-        // length: bound the wait generously and poll at least every 50 ms.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let mut latest = retired;
-        let mut rounds = 0u32;
-        while std::time::Instant::now() < deadline {
-            rounds += 1;
-            // Stale words the page's frames left below this one would keep it alive.
-            rong_test::context_release::scrub_stack();
-            let next = runtime
-                .run_engine_timers()
-                .expect("source JavaScriptCore has engine timers");
-            latest = runtime
-                .memory_usage()
-                .expect("memory_usage must remain available");
-            if latest.used_bytes < baseline.used_bytes + grown / 2 {
-                return;
-            }
-            std::thread::sleep(next.min(std::time::Duration::from_millis(50)));
+        if latest.used_bytes < baseline.used_bytes + grown / 2 {
+            return;
         }
-        panic!(
-            "engine timers must return most of a dropped context's heap after {rounds} rounds: baseline={baseline:?}, retired={retired:?}, latest={latest:?}"
-        );
-    });
+        std::thread::sleep(next.min(std::time::Duration::from_millis(50)));
+    }
+    panic!(
+        "engine timers must return most of a dropped context's heap after {rounds} rounds: baseline={baseline:?}, retired={retired:?}, latest={latest:?}"
+    );
 }
 
 #[test]

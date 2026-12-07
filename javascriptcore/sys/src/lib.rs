@@ -215,6 +215,13 @@ pub mod heap {
         /// # Safety
         /// `group` must be valid, used on the thread that uses its VM.
         pub fn rong_jsc_collect_garbage(group: crate::JSContextGroupRef);
+        /// `JSGlobalContextRelease`; when that abandons the context, also arms
+        /// the full-collection timer, which JavaScriptCore leaves unarmed after
+        /// a full collection that freed nothing.
+        ///
+        /// # Safety
+        /// As `JSGlobalContextRelease`.
+        pub fn rong_jsc_release_context(ctx: crate::JSGlobalContextRef);
     }
 }
 
