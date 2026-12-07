@@ -226,10 +226,10 @@ impl CryptoKey {
     #[js_method(getter, enumerable)]
     fn algorithm(&self, ctx: JSContext, this: This<JSObject>) -> JSResult<JSObject> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(algorithm) = cache.algorithm.as_ref().map(|held| held.get(&ctx)) {
-            if let Some(algorithm) = algorithm? {
-                return Ok(algorithm);
-            }
+        if let Some(held) = cache.algorithm.as_ref()
+            && let Some(algorithm) = held.get(&ctx)?
+        {
+            return Ok(algorithm);
         }
         let algorithm = self.algorithm.to_js_object(&ctx)?;
         cache.algorithm = Some(Held::new(&this, algorithm.clone())?);
@@ -239,10 +239,10 @@ impl CryptoKey {
     #[js_method(getter, enumerable)]
     fn usages(&self, ctx: JSContext, this: This<JSObject>) -> JSResult<JSArray> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(usages) = cache.usages.as_ref().map(|held| held.get(&ctx)) {
-            if let Some(usages) = usages? {
-                return Ok(usages);
-            }
+        if let Some(held) = cache.usages.as_ref()
+            && let Some(usages) = held.get(&ctx)?
+        {
+            return Ok(usages);
         }
         let array = JSArray::new(&ctx)?;
         for usage in &self.usages {
