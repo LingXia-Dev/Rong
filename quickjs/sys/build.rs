@@ -35,12 +35,7 @@ fn harmony_setup(build: &mut cc::Build) {
 
 fn android_setup(build: &mut cc::Build) {
     let ndk = env::var("ANDROID_NDK_ROOT").expect("ANDROID_NDK_ROOT is not set!");
-    let arch = env::consts::ARCH;
-    let os = if env::consts::OS == "macos" {
-        "Darwin"
-    } else {
-        env::consts::OS
-    };
+    let host = ndk_host_tag();
     let api = env::var("ANDROID_API_LEVEL").unwrap_or("33".to_string());
 
     let target = env::var("TARGET").unwrap_or_default();
@@ -50,20 +45,26 @@ fn android_setup(build: &mut cc::Build) {
         "aarch64-linux-android"
     };
 
-    build.compiler(format!(
-        "{ndk}/toolchains/llvm/prebuilt/{os}-{arch}/bin/clang"
-    ));
-    build.archiver(format!(
-        "{ndk}/toolchains/llvm/prebuilt/{os}-{arch}/bin/llvm-ar"
-    ));
+    build.compiler(format!("{ndk}/toolchains/llvm/prebuilt/{host}/bin/clang"));
+    build.archiver(format!("{ndk}/toolchains/llvm/prebuilt/{host}/bin/llvm-ar"));
     build.flag("-target");
     build.flag(format!("{cc_target}{api}"));
 
     unsafe {
         env::set_var(
             "BINDGEN_EXTRA_CLANG_ARGS",
-            format!("--sysroot {ndk}/toolchains/llvm/prebuilt/{os}-{arch}/sysroot"),
+            format!("--sysroot {ndk}/toolchains/llvm/prebuilt/{host}/sysroot"),
         );
+    }
+}
+
+// The NDK ships one x86_64 toolchain per OS; on macOS it is universal, so Apple
+// Silicon hosts use it too.
+fn ndk_host_tag() -> &'static str {
+    match env::consts::OS {
+        "macos" => "darwin-x86_64",
+        "windows" => "windows-x86_64",
+        _ => "linux-x86_64",
     }
 }
 
