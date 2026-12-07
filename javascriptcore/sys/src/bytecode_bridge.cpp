@@ -648,8 +648,8 @@ double rong_jsc_run_timers(JSContextGroupRef group)
 // JSGlobalContextRelease, plus a full collection for a context it abandons. The
 // full-collection timer waits in proportion to what the last full collection
 // freed, so after one that freed nothing it never fires for a context dropped
-// since, and a runtime that only runs its timers keeps that heap. Within the
-// timer's own bound, the collection runs as soon as the heap's CPU budget allows.
+// since, and a runtime that only runs its timers keeps that heap. The collection
+// then runs no later than the heap's CPU budget allows.
 void rong_jsc_release_context(JSGlobalContextRef ctx)
 {
     JSC::JSGlobalObject* globalObject = toJS(ctx);

@@ -262,9 +262,7 @@ fn engine_timers_reclaim_a_dropped_context() {
     });
 }
 
-/// JavaScriptCore's full-collection timer waits in proportion to what the
-/// last full collection freed: after one that freed nothing, it would never
-/// fire for a context dropped since.
+/// A full collection that freed nothing must not leave the next one unscheduled.
 #[cfg(all(
     feature = "jscore-source",
     not(feature = "primary-quickjs"),
