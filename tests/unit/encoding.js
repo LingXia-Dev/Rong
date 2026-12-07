@@ -198,6 +198,78 @@ describe("TextDecoder", () => {
     expect(() => new TextDecoder("latin2-nonsense")).toThrow(RangeError);
   });
 
+  test("should decode the legacy multi-byte encodings", () => {
+    const decode = (label, bytes) => new TextDecoder(label).decode(new Uint8Array(bytes));
+    expect(decode("gbk", [0xd6, 0xd0, 0xce, 0xc4])).toBe("中文");
+    expect(decode("gb18030", [0x81, 0x30, 0x81, 0x30, 0x94, 0x39, 0xfc, 0x36])).toBe("\u0080😀");
+    expect(decode("big5", [0xa4, 0xa4, 0xa4, 0xe5])).toBe("中文");
+    expect(decode("shift_jis", [0x93, 0xfa, 0x96, 0x7b])).toBe("日本");
+    expect(decode("euc-kr", [0xc7, 0xd1, 0xb1, 0xb9])).toBe("한국");
+    expect(decode("windows-1252", [0x80, 0x41])).toBe("€A");
+    expect(decode("x-user-defined", [0x80, 0x41])).toBe("\uF780A");
+    expect(decode("euc-jp", [0xc6, 0xfc, 0xcb, 0xdc])).toBe("日本");
+    expect(decode("iso-2022-jp", [0x1b, 0x24, 0x42, 0x46, 0x7c, 0x4b, 0x5c, 0x1b, 0x28, 0x42])).toBe("日本");
+    // An invalid trail byte that is ASCII is decoded again after the U+FFFD.
+    expect(decode("gbk", [0xd6, 0x7f])).toBe("\uFFFD\x7F");
+  });
+
+  test("should decode UTF-16 with its BOM and across split code units", () => {
+    expect(new TextDecoder("utf-16le").decode(new Uint8Array([0xff, 0xfe, 0x41, 0x00]))).toBe("A");
+    expect(new TextDecoder("utf-16be").decode(new Uint8Array([0xfe, 0xff, 0x00, 0x41]))).toBe("A");
+
+    const decoder = new TextDecoder("utf-16le");
+    expect(decoder.decode(new Uint8Array([0xff, 0xfe, 0x41]), { stream: true })).toBe("");
+    expect(decoder.decode(new Uint8Array([0x00, 0x3d, 0xd8, 0x00]), { stream: true })).toBe("A");
+    expect(decoder.decode(new Uint8Array([0xde]))).toBe("😀");
+    // A dangling half code unit flushes as U+FFFD.
+    expect(decoder.decode(new Uint8Array([0x41]))).toBe("\uFFFD");
+  });
+
+  test("should keep or ignore a UTF-16 BOM without switching byte order", () => {
+    const keep = new TextDecoder("utf-16le", { ignoreBOM: true });
+    expect(keep.decode(new Uint8Array([0xff, 0xfe, 0x41, 0x00]))).toBe("\uFEFFA");
+    // A big-endian BOM is just U+FFFE to a little-endian decoder.
+    const le = new TextDecoder("utf-16le");
+    expect(le.decode(new Uint8Array([0xfe, 0xff, 0x00, 0x41]))).toBe("\uFFFE\u4100");
+  });
+
+  test("should name the encoding a label resolves to", () => {
+    const names = {
+      latin1: "windows-1252",
+      " UTF8 ": "utf-8",
+      GBK: "gbk",
+      "x-gbk": "gbk",
+      sjis: "shift_jis",
+      "utf-16": "utf-16le",
+      "UTF-16BE": "utf-16be",
+      "ks_c_5601-1987": "euc-kr",
+      "x-user-defined": "x-user-defined",
+    };
+    for (const [label, name] of Object.entries(names)) {
+      expect(new TextDecoder(label).encoding).toBe(name);
+    }
+  });
+
+  test("should reject the replacement encoding's labels with RangeError", () => {
+    expect(() => new TextDecoder("replacement")).toThrow(RangeError);
+    expect(() => new TextDecoder("iso-2022-kr")).toThrow(RangeError);
+  });
+
+  test("should throw on invalid input of a legacy encoding in fatal mode", () => {
+    const decoder = new TextDecoder("gbk", { fatal: true });
+    expect(() => decoder.decode(new Uint8Array([0x41, 0xff]))).toThrow(TypeError);
+    expect(() => decoder.decode(new Uint8Array([0xd6]))).toThrow(TypeError);
+    expect(decoder.decode(new Uint8Array([0xd6, 0xd0]))).toBe("中");
+  });
+
+  test("should continue a legacy stream after a fatal error", () => {
+    const decoder = new TextDecoder("gbk", { fatal: true });
+    expect(decoder.decode(new Uint8Array([0xd6]), { stream: true })).toBe("");
+    expect(() => decoder.decode(new Uint8Array([0xd0, 0xff, 0x41]), { stream: true })).toThrow(TypeError);
+    // The input after the malformed byte stays queued.
+    expect(decoder.decode(new Uint8Array([0xce, 0xc4]))).toBe("A文");
+  });
+
   test("should convert constructor options with ToBoolean and accept null", () => {
     const decoder = new TextDecoder("utf-8", { fatal: 1, ignoreBOM: "yes" });
     expect(decoder.fatal).toBe(true);
