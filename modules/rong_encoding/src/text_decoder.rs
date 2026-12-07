@@ -14,21 +14,24 @@
 //!
 //! ## Limitations
 //!
-//! - Only UTF-8 encoding is supported. Other encodings will result in a `TypeError`.
+//! - Only UTF-8 encoding is supported. Other labels throw a `RangeError`.
 
 use std::cell::{Cell, RefCell};
 
 use rong::{function::Optional, *};
 
-#[derive(Default)]
-struct TextDecoderOptions {
-    fatal: bool,
-    ignore_bom: bool,
-}
+/// The labels the Encoding standard maps to UTF-8.
+const UTF8_LABELS: &[&str] = &[
+    "unicode-1-1-utf-8",
+    "unicode11utf8",
+    "unicode20utf8",
+    "utf-8",
+    "utf8",
+    "x-unicode20utf8",
+];
 
 #[js_class]
 pub struct TextDecoder {
-    // TextDecoder supports different encodings, but we only implement UTF-8 for now
     encoding: &'static str,
     /// Whether to throw errors on invalid UTF-8 sequences.
     fatal: bool,
@@ -47,46 +50,40 @@ impl TextDecoder {
     ///
     /// # Arguments
     ///
-    /// * `label` - The encoding label (currently only "utf-8" is supported).
+    /// * `label` - The encoding label; only the UTF-8 labels are supported.
     /// * `options` - Configuration options (`fatal` and `ignoreBOM`).
     ///
     /// # Errors
     ///
-    /// Returns a `TypeError` if an unsupported encoding is specified.
+    /// Returns a `RangeError` if the label is not a UTF-8 label.
     #[js_method(constructor)]
-    fn new(label: Optional<Coerced<String>>, options: Optional<JSObject>) -> JSResult<Self> {
-        let label = Optional(label.0.map(Coerced::into_inner));
-        // Only support UTF-8 encoding for now
+    fn new(label: Optional<Coerced<String>>, options: Optional<JSValue>) -> JSResult<Self> {
         if let Some(label) = label.0 {
-            let label = label.to_lowercase();
-            // Check if the encoding is supported
-            match label.as_str() {
-                "utf-8" | "utf8" | "" => {}
-                _ => {
-                    return Err(HostError::new(
-                        rong::error::E_INVALID_ARG,
-                        format!("Unsupported encoding: {}", label),
-                    )
-                    .with_name("TypeError")
-                    .into());
-                }
+            let normalized = label
+                .0
+                .trim_matches(|c| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' '))
+                .to_ascii_lowercase();
+            if !UTF8_LABELS.contains(&normalized.as_str()) {
+                return Err(HostError::new(
+                    rong::error::E_NOT_SUPPORTED,
+                    format!(
+                        "The encoding label provided ('{}') is not supported",
+                        label.0
+                    ),
+                )
+                .with_name("RangeError")
+                .into());
             }
         }
 
-        let mut opts = TextDecoderOptions::default();
-        if let Some(options) = options.0 {
-            if let Ok(fatal) = options.get::<_, bool>("fatal") {
-                opts.fatal = fatal;
-            }
-            if let Ok(ignore_bom) = options.get::<_, bool>("ignoreBOM") {
-                opts.ignore_bom = ignore_bom;
-            }
-        }
+        let options = options.0.as_ref();
+        let fatal = dictionary_flag(options, "fatal")?;
+        let ignore_bom = dictionary_flag(options, "ignoreBOM")?;
 
         Ok(Self {
             encoding: "utf-8",
-            fatal: opts.fatal,
-            ignore_bom: opts.ignore_bom,
+            fatal,
+            ignore_bom,
             pending: RefCell::new(Vec::new()),
             bom_seen: Cell::new(false),
             do_not_flush: Cell::new(false),

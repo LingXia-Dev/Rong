@@ -19,6 +19,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   U+FFFD (`TypeError` when `fatal`). The BOM is skipped only at the start of
   a stream: behaviour change for a decoder reused across calls. `decode`
   also accepts a `DataView`.
+- `TextDecoder` accepts every UTF-8 label after trimming whitespace and
+  throws `RangeError` for any other label, including `""` (it threw
+  `TypeError` and accepted `""`). `fatal`, `ignoreBOM` and `stream` are
+  converted with ToBoolean, and `null` options are an empty dictionary.
+  `TextEncoder.encode(null)` encodes `"null"`.
 
 ### Blob reads
 
