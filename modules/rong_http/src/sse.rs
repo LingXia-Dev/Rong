@@ -1,5 +1,8 @@
+use rong::error::ErrorData;
 use rong::function::*;
 use rong::*;
+use rong_rt::sse::{SseError, SseErrorKind};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
@@ -11,8 +14,76 @@ fn type_error(message: impl Into<String>) -> RongJSError {
         .into()
 }
 
-type EventReceiver = mpsc::Receiver<Result<rong_rt::sse::SseEvent, String>>;
-type OpenedReceiver = oneshot::Receiver<Result<String, String>>;
+type EventReceiver = mpsc::Receiver<Result<rong_rt::sse::SseEvent, SseError>>;
+type OpenedReceiver = oneshot::Receiver<Result<String, SseError>>;
+
+/// The JS error for a failed connection: `code` says timeout / network /
+/// permission, `reason` is the stable kind, and a refused response is kept on
+/// `data` as `{ status, statusText, headers, body, bodyTruncated }`.
+fn sse_error(err: SseError) -> RongJSError {
+    let (code, name) = match err.kind {
+        SseErrorKind::RequestTimeout | SseErrorKind::IdleTimeout => {
+            (rong::error::E_TIMEOUT, "Error")
+        }
+        SseErrorKind::AccessDenied => (rong::error::E_PERMISSION_DENIED, "Error"),
+        SseErrorKind::InvalidRequest => (rong::error::E_TYPE, "TypeError"),
+        SseErrorKind::HttpStatus
+        | SseErrorKind::ContentType
+        | SseErrorKind::ConnectionFailed
+        | SseErrorKind::StreamFailed => (rong::error::E_NETWORK, "Error"),
+    };
+    let mut host = HostError::new(code, err.message)
+        .with_name(name)
+        .with_reason(err.kind.as_str());
+    if let Some(response) = err.response {
+        let mut headers = BTreeMap::<String, String>::new();
+        for (name, value) in response.headers {
+            headers
+                .entry(name)
+                .and_modify(|joined| {
+                    joined.push_str(", ");
+                    joined.push_str(&value);
+                })
+                .or_insert(value);
+        }
+        let mut data = BTreeMap::<String, ErrorData>::new();
+        data.insert("status".to_string(), response.status.into());
+        data.insert("statusText".to_string(), response.status_text.into());
+        data.insert("headers".to_string(), headers.into());
+        data.insert("body".to_string(), response.body.into());
+        data.insert("bodyTruncated".to_string(), response.body_truncated.into());
+        host = host.with_data(data);
+    }
+    host.into()
+}
+
+fn positive_ms(opts: &JSObject, key: &str) -> Option<std::time::Duration> {
+    opts.get::<_, f64>(key)
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| std::time::Duration::from_millis(v as u64))
+}
+
+/// `options.body`: a string, an ArrayBuffer or a Uint8Array (any typed array).
+fn body_bytes(value: JSValue) -> JSResult<Vec<u8>> {
+    if value.is_string() {
+        let s: String = value.to_rust()?;
+        return Ok(s.into_bytes());
+    }
+    if let Some(obj) = value.into_object() {
+        if let Some(typed_array) = AnyJSTypedArray::from_object(obj.clone())
+            && let Some(bytes) = typed_array.as_bytes()
+        {
+            return Ok(bytes.to_vec());
+        }
+        if let Some(buffer) = JSArrayBuffer::from_object(obj) {
+            return Ok(buffer.as_bytes().to_vec());
+        }
+    }
+    Err(type_error(
+        "options.body must be a string, ArrayBuffer, or Uint8Array",
+    ))
+}
 
 #[allow(clippy::upper_case_acronyms, clippy::type_complexity)]
 #[js_class]
@@ -40,11 +111,35 @@ impl SSE {
         }
 
         let mut headers = Vec::new();
+        let mut method = None;
+        let mut body = None;
         let mut reconnect_opts = rong_rt::sse::SseReconnectOptions::default();
         let mut request_timeout = None;
+        let mut idle_timeout = None;
         let mut abort_rx: Option<oneshot::Receiver<()>> = None;
 
         if let Some(opts) = options.0 {
+            if opts.has_property("method")? {
+                let value = opts.get::<_, JSValue>("method")?;
+                if !value.is_undefined() && !value.is_null() {
+                    if !value.is_string() {
+                        return Err(type_error("options.method must be a string"));
+                    }
+                    let name: String = value.to_rust()?;
+                    if http::Method::from_bytes(name.as_bytes()).is_err() {
+                        return Err(type_error(format!("invalid method: {}", name)));
+                    }
+                    method = Some(name);
+                }
+            }
+
+            if opts.has_property("body")? {
+                let value = opts.get::<_, JSValue>("body")?;
+                if !value.is_undefined() && !value.is_null() {
+                    body = Some(body_bytes(value)?);
+                }
+            }
+
             if opts.has_property("headers")? {
                 let value = opts.get::<_, JSValue>("headers")?;
                 if !value.is_undefined() && !value.is_null() {
@@ -80,12 +175,8 @@ impl SSE {
                     .map(|v| v as u32);
             }
 
-            if let Ok(v) = opts.get::<_, f64>("requestTimeoutMs")
-                && v.is_finite()
-                && v > 0.0
-            {
-                request_timeout = Some(std::time::Duration::from_millis(v as u64));
-            }
+            request_timeout = positive_ms(&opts, "requestTimeoutMs");
+            idle_timeout = positive_ms(&opts, "idleTimeoutMs");
 
             // AbortSignal support
             if opts.has_property("signal")? {
@@ -111,8 +202,17 @@ impl SSE {
         let mut rt_options = rong_rt::sse::SseConnectOptions::new(&url)
             .map_err(|e| type_error(format!("invalid url: {}", e)))?
             .with_reconnect(reconnect_opts);
+        if let Some(method) = method {
+            rt_options = rt_options.with_method(method);
+        }
+        if let Some(body) = body {
+            rt_options = rt_options.with_body(body);
+        }
         if let Some(request_timeout) = request_timeout {
             rt_options = rt_options.with_request_timeout(request_timeout);
+        }
+        if let Some(idle_timeout) = idle_timeout {
+            rt_options = rt_options.with_idle_timeout(idle_timeout);
         }
         for (name, value) in headers {
             rt_options = rt_options.with_header(name, value);
@@ -206,19 +306,20 @@ impl SSE {
                         }
                         continue;
                     }
-                    Ok(Err(message)) => {
-                        if let Ok(mut guard) = self.state.lock() {
-                            *guard = SseStreamState::Done;
-                        }
-                        return Err(HostError::new(rong::error::E_IO, message).into());
+                    Ok(Err(err)) => {
+                        self.close();
+                        return Err(sse_error(err));
                     }
                     Err(_) => {
                         if let Ok(mut guard) = self.state.lock() {
                             *guard = SseStreamState::Done;
                         }
-                        return Err(
-                            HostError::new(rong::error::E_IO, "SSE connection failed").into()
-                        );
+                        return Err(HostError::new(
+                            rong::error::E_NETWORK,
+                            "SSE connection failed",
+                        )
+                        .with_reason(SseErrorKind::ConnectionFailed.as_str())
+                        .into());
                     }
                 }
             }
@@ -257,9 +358,9 @@ impl SSE {
                     }
                     return Self::value_result(&ctx, &origin, evt);
                 }
-                Some(Err(message)) => {
+                Some(Err(err)) => {
                     self.close();
-                    return Err(HostError::new(rong::error::E_IO, message).into());
+                    return Err(sse_error(err));
                 }
                 None => {
                     self.close();

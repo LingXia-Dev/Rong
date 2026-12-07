@@ -191,6 +191,7 @@ impl RequestOptions {
             RequestTimeouts {
                 request_timeout: self.request_timeout,
                 connect_timeout: self.connect_timeout,
+                ..Default::default()
             },
             self.abort_rx,
             self.network_access_guard,

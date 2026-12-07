@@ -148,25 +148,26 @@ for (const [name, value] of h.entries()) {
 ## SSE (Server-Sent Events)
 
 ```javascript
-const sse = new Rong.SSE("https://api.example.com/events", {
-  headers: { Authorization: "Bearer token" },
+const sse = new Rong.SSE("https://api.example.com/chat", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Authorization: "Bearer token" },
+  body: JSON.stringify({ prompt: "hi" }),
   signal: AbortSignal.timeout(60000),
-  reconnect: {
-    enabled: true,
-    baseDelayMs: 1000,
-    maxDelayMs: 30000,
-    maxRetries: 10,
-  },
+  reconnect: { enabled: true, baseDelayMs: 1000, maxDelayMs: 30000, maxRetries: 10 },
   requestTimeoutMs: 60000,
+  idleTimeoutMs: 45000,
 });
 
-for await (const event of sse) {
-  console.log(event.type, event.data);
-  if (done) break; // triggers close + cleanup
+try {
+  for await (const event of sse) {
+    console.log(event.type, event.data);
+    if (done) break; // closes the connection
+  }
+} catch (e) {
+  if (e.reason === "http_status") console.log(e.data.status, e.data.body);
 }
 
-// Manual close
-sse.close();
+sse.close(); // manual close
 ```
 
 ### Properties
@@ -181,14 +182,52 @@ sse.close();
 |--------|-------------|
 | `close()` | Close connection |
 
+Leaving `for await` early (`break`, `return`, a throw) calls the iterator's
+`return()`, which closes the connection.
+
 ### Options
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `headers` | `Record<string, string>` | Custom request headers |
+| `method` | `string` | HTTP method, default `"GET"` |
+| `body` | `string \| ArrayBuffer \| Uint8Array` | Request body, sent again on every reconnect |
+| `headers` | `Record<string, string>` | Request headers. A caller header replaces the default of the same name: `Accept: text/event-stream` is sent only when no `Accept` is given; likewise `Cache-Control: no-cache` and `User-Agent` |
 | `signal` | `AbortSignal` | Cancellation signal |
-| `requestTimeoutMs` | `number` | Request timeout in milliseconds |
-| `reconnect` | `object` | Reconnect policy (`enabled`, `maxRetries`, `baseDelayMs`, `maxDelayMs`) |
+| `requestTimeoutMs` | `number` | Wait for the response head, default `60000`. It does not bound the open stream |
+| `idleTimeoutMs` | `number` | An open stream that sends no bytes (comments and heartbeats included) for this long counts as dropped. Unset: no limit |
+| `reconnect` | `object` | Reconnect policy: `enabled` (default `true`), `maxRetries` (default unlimited), `baseDelayMs` (default `1000`), `maxDelayMs` (default `30000`) |
+
+### Reconnect
+
+- Retried: a failed connection, a request timeout, a dropped or idle stream,
+  and a clean server close. With `reconnect.enabled: false` a clean close ends
+  iteration; the others throw.
+- Never retried: a status other than 2xx, or a 2xx that is not
+  `text/event-stream` — thrown at once. A `204` ends iteration.
+- The delay starts at `baseDelayMs` and doubles up to `maxDelayMs`. A server
+  `retry:` field sets the next delay (clamped to `maxDelayMs`) and is kept for
+  later reconnects. The retry count resets once a stream opens; `maxRetries`
+  counts consecutive failed attempts.
+- The last event `id` is sent as `Last-Event-ID` on every reconnect.
+
+### Errors
+
+Thrown errors carry `code` and a stable `reason`:
+
+| `reason` | `code` | When |
+|----------|--------|------|
+| `http_status` | `E_NETWORK` | Status other than 2xx |
+| `content_type` | `E_NETWORK` | 2xx that is not `text/event-stream` |
+| `connection_failed` | `E_NETWORK` | Connecting or sending failed (after the retries) |
+| `stream_failed` | `E_NETWORK` | An open stream broke (after the retries) |
+| `request_timeout` | `E_TIMEOUT` | No response head within `requestTimeoutMs` |
+| `idle_timeout` | `E_TIMEOUT` | No bytes within `idleTimeoutMs` |
+| `access_denied` | `E_PERMISSION_DENIED` | The host's network guard refused the URL |
+
+For `http_status` and `content_type`, `error.data` is
+`{ status, statusText, headers, body, bodyTruncated }`: header names are
+lowercase (repeats joined with `", "`), and `body` is the response text, at most
+64 KiB of it.
 
 ### Yielded event shape
 

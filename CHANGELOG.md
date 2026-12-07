@@ -6,6 +6,26 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### HTTP
+
+- `Rong.SSE` takes `method` and `body` (string, ArrayBuffer or Uint8Array), and
+  `idleTimeoutMs`: an open stream that sends no bytes for that long counts as
+  dropped. A caller header replaces the default of the same name, so `Accept:
+  text/event-stream` is sent only when the caller sets no `Accept`.
+- `Rong.SSE` errors carry `code` and a stable `reason` (`http_status`,
+  `content_type`, `connection_failed`, `stream_failed`, `request_timeout`,
+  `idle_timeout`, `access_denied`). A refused response is kept on `error.data`
+  as `{ status, statusText, headers, body, bodyTruncated }`, the body capped at
+  64 KiB. Timeouts are `E_TIMEOUT`; network failures `E_NETWORK` (was `E_IO`).
+- An SSE status other than 2xx, or a wrong content-type, fails at once and is
+  never retried, also on a reconnect; any 2xx opens the stream, and a 204 ends
+  it. A server `retry:` value now outlives the stream it came on.
+- `requestTimeoutMs` bounds only the wait for the response head: an open SSE
+  stream used to be cut after 60 s by default, and after 120 s of silence.
+- `rong_rt::sse`: `SseConnectOptions::with_method`, `with_body`,
+  `with_idle_timeout`; errors are `SseError { kind, message, response }`
+  instead of `String`.
+
 ### JavaScriptCore
 
 - The source backend keeps each downloaded JSC artifact under

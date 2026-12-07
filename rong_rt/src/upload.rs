@@ -80,6 +80,7 @@ impl UploadOptions {
         RequestTimeouts {
             request_timeout: self.request_timeout,
             connect_timeout: self.connect_timeout,
+            ..Default::default()
         }
     }
 }

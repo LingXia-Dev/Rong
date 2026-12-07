@@ -27,6 +27,8 @@ use crate::observer::Recorder;
 pub const DEFAULT_BLOCKING_BODY_LIMIT: usize = 512 * 1024;
 pub const DEFAULT_STREAM_COALESCE_TARGET: usize = 512 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// The error text when the request timeout elapses.
+pub(crate) const REQUEST_TIMEOUT_ERROR: &str = "request timeout";
 const MIN_STREAM_COALESCE_TARGET: usize = 4 * 1024;
 const STREAM_CHAN_CAP: usize = 256;
 
@@ -185,6 +187,9 @@ struct CachedClient {
 pub(crate) struct RequestTimeouts {
     pub request_timeout: Option<Duration>,
     pub connect_timeout: Option<Duration>,
+    /// Bound only the wait for the response head: a streamed body may then stay
+    /// open, and silent, for as long as the caller keeps it (SSE).
+    pub unbounded_body: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -476,7 +481,6 @@ pub(crate) async fn send_request_with_shared_abort(
     stream_coalesce_target: usize,
     timeouts: RequestTimeouts,
 ) -> Result<HttpResponse, String> {
-    let request_timeout = timeouts.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
     let client = client(timeouts)?;
     let recorder = Recorder::start(&mut request);
     let join = crate::RongExecutor::global().spawn(async move {
@@ -486,7 +490,7 @@ pub(crate) async fn send_request_with_shared_abort(
             small_threshold,
             stream_coalesce_target,
             abort_signal,
-            request_timeout,
+            timeouts,
             recorder,
         )
         .await
@@ -502,9 +506,11 @@ async fn process_request(
     small: usize,
     stream_coalesce_target: usize,
     abort_signal: Option<AbortSignal>,
-    request_timeout: Duration,
+    timeouts: RequestTimeouts,
     mut recorder: Recorder,
 ) -> Result<HttpResponse, String> {
+    let request_timeout = timeouts.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
+    let unbounded_body = timeouts.unbounded_body;
     const READ_FRAME_TIMEOUT: Duration = Duration::from_secs(120);
     let request_deadline = Instant::now().checked_add(request_timeout);
 
@@ -519,7 +525,7 @@ async fn process_request(
     let resp = match sent {
         Some(Ok(Ok(r))) => r,
         Some(Ok(Err(e))) => return Err(fail(recorder, format!("request failed: {}", chain(&e)))),
-        Some(Err(_)) => return Err(fail(recorder, "request timeout".to_string())),
+        Some(Err(_)) => return Err(fail(recorder, REQUEST_TIMEOUT_ERROR.to_string())),
         None => {
             recorder.abort();
             return Err("aborted".to_string());
@@ -603,21 +609,37 @@ async fn process_request(
         let mut error = None;
         let mut dropped = false;
         loop {
-            let (frame_timeout, request_limited) =
-                match body_frame_timeout(request_deadline, READ_FRAME_TIMEOUT) {
-                    Ok(timeout) => timeout,
-                    Err(err) => {
-                        error = Some(err);
-                        break;
+            let read = if unbounded_body {
+                if let Some(signal) = abort_signal.as_ref() {
+                    tokio::select! {
+                        maybe = body.frame() => Some(Ok::<_, tokio::time::error::Elapsed>(maybe)),
+                        _ = signal.cancelled() => None,
                     }
-                };
-            let read = if let Some(signal) = abort_signal.as_ref() {
-                tokio::select! {
-                    maybe = timeout(frame_timeout, body.frame()) => Some(maybe),
-                    _ = signal.cancelled() => None,
+                } else {
+                    Some(Ok::<_, tokio::time::error::Elapsed>(body.frame().await))
                 }
             } else {
-                Some(timeout(frame_timeout, body.frame()).await)
+                let (frame_timeout, request_limited) =
+                    match body_frame_timeout(request_deadline, READ_FRAME_TIMEOUT) {
+                        Ok(timeout) => timeout,
+                        Err(err) => {
+                            error = Some(err);
+                            break;
+                        }
+                    };
+                let read = if let Some(signal) = abort_signal.as_ref() {
+                    tokio::select! {
+                        maybe = timeout(frame_timeout, body.frame()) => Some(maybe),
+                        _ = signal.cancelled() => None,
+                    }
+                } else {
+                    Some(timeout(frame_timeout, body.frame()).await)
+                };
+                if request_limited && matches!(read, Some(Err(_))) {
+                    error = Some(REQUEST_TIMEOUT_ERROR.to_string());
+                    break;
+                }
+                read
             };
             match read {
                 Some(Ok(Some(Ok(frame)))) => {
@@ -634,10 +656,6 @@ async fn process_request(
                     break;
                 }
                 Some(Ok(None)) => break,
-                Some(Err(_)) if request_limited => {
-                    error = Some("request timeout".to_string());
-                    break;
-                }
                 Some(Err(_)) => {
                     error = Some("read timeout".to_string());
                     break;

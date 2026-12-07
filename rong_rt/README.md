@@ -52,6 +52,9 @@ The same split exists on the operation-specific builders:
 - `sse::SseConnectOptions::with_request_timeout`
 - `sse::SseConnectOptions::with_connect_timeout`
 
+For SSE, `request_timeout` bounds only the wait for the response head; the
+open stream is bounded instead by `SseConnectOptions::with_idle_timeout`.
+
 Rule of thumb:
 
 - shorten `connect_timeout` when you want to fail fast before the connection is established
