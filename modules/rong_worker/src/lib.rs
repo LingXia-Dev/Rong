@@ -934,8 +934,7 @@ mod tests {
                 )?;
                 let lifecycle = worker.lifecycle.clone();
                 let worker_obj = Class::lookup::<Worker>(&ctx)?.instance(worker);
-                let worker = worker_obj.borrow::<Worker>()?;
-                worker.set_onerror(
+                worker_obj.borrow::<Worker>()?.set_onerror(
                     ctx.global().context(),
                     This(worker_obj.clone()),
                     JSFunc::new(&ctx, move |event: JSObject| {
@@ -946,14 +945,16 @@ mod tests {
                     })?,
                 )?;
                 if send_message {
-                    worker.post_message(ctx.global().context(), JSValue::undefined(&ctx))?;
+                    worker_obj
+                        .borrow::<Worker>()?
+                        .post_message(ctx.global().context(), JSValue::undefined(&ctx))?;
                 }
 
                 wait_for_worker_started(&started_rx, &error_rx).await;
                 assert_eq!(lifecycle.interrupt.mode(), InterruptMode::Preemptive);
 
-                worker.terminate()?;
-                worker.terminate()?;
+                worker_obj.borrow::<Worker>()?.terminate()?;
+                worker_obj.borrow::<Worker>()?.terminate()?;
                 wait_for_worker_stopped(&lifecycle).await;
                 assert!(!lifecycle.thread_detached.load(Ordering::Acquire));
                 assert!(matches!(
