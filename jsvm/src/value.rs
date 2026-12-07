@@ -541,6 +541,17 @@ impl_js_converter!(
     }
 );
 
+/// UTF-16 code units as a USVString: one U+FFFD per lone surrogate. ASCII,
+/// the common case, skips the per-character decode.
+fn utf16_to_string(units: &[u16]) -> String {
+    if units.iter().all(|&unit| unit < 0x80) {
+        let bytes: Vec<u8> = units.iter().map(|&unit| unit as u8).collect();
+        // SAFETY: every byte is ASCII.
+        return unsafe { String::from_utf8_unchecked(bytes) };
+    }
+    String::from_utf16_lossy(units)
+}
+
 impl_js_converter!(
     JSVMValue,
     &str,
@@ -579,37 +590,34 @@ impl_js_converter!(
             }
         }
 
+        // Read UTF-16 code units so a lone surrogate becomes exactly one
+        // U+FFFD, as USVString conversion requires.
         let mut length: usize = 0;
         let status =
-            jsvm::OH_JSVM_GetValueStringUtf8(env, string_value, ptr::null_mut(), 0, &mut length);
-
-        if status == jsvm::JSVM_Status_JSVM_OK && length > 0 {
-            let mut buffer = vec![0u8; length + 1];
-            let mut written: usize = 0;
-            let status = jsvm::OH_JSVM_GetValueStringUtf8(
-                env,
-                string_value,
-                buffer.as_mut_ptr() as *mut std::ffi::c_char,
-                buffer.len(),
-                &mut written,
-            );
-
-            if status == jsvm::JSVM_Status_JSVM_OK {
-                buffer.truncate(written);
-                match String::from_utf8(buffer) {
-                    Ok(s) => {
-                        *result = s;
-                        0
-                    }
-                    Err(_) => -1,
-                }
-            } else {
-                -1
-            }
-        } else {
-            *result = String::new();
-            0
+            jsvm::OH_JSVM_GetValueStringUtf16(env, string_value, ptr::null_mut(), 0, &mut length);
+        if status != jsvm::JSVM_Status_JSVM_OK {
+            return -1;
         }
+        if length == 0 {
+            *result = String::new();
+            return 0;
+        }
+
+        let mut buffer = vec![0u16; length + 1];
+        let mut written: usize = 0;
+        let status = jsvm::OH_JSVM_GetValueStringUtf16(
+            env,
+            string_value,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut written,
+        );
+        if status != jsvm::JSVM_Status_JSVM_OK {
+            return -1;
+        }
+        buffer.truncate(written);
+        *result = utf16_to_string(&buffer);
+        0
     }
 );
 

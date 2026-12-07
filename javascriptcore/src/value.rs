@@ -687,6 +687,17 @@ impl_js_converter!(
     }
 );
 
+/// UTF-16 code units as a USVString: one U+FFFD per lone surrogate. ASCII,
+/// the common case, skips the per-character decode.
+fn utf16_to_string(units: &[u16]) -> String {
+    if units.iter().all(|&unit| unit < 0x80) {
+        let bytes: Vec<u8> = units.iter().map(|&unit| unit as u8).collect();
+        // SAFETY: every byte is ASCII.
+        return unsafe { String::from_utf8_unchecked(bytes) };
+    }
+    String::from_utf16_lossy(units)
+}
+
 impl_js_converter!(
     JSCValue,
     &str,
@@ -706,24 +717,18 @@ impl_js_converter!(
             return -1;
         }
 
-        // Get required buffer size (including null terminator)
-        let max_size = jsc::JSStringGetMaximumUTF8CStringSize(js_str);
-        let mut buffer: Vec<u8> = Vec::with_capacity(max_size);
-        let actual_size = jsc::JSStringGetUTF8CString(
-            js_str,
-            buffer.as_mut_ptr().cast::<::std::os::raw::c_char>(),
-            max_size,
-        );
-        buffer.set_len(actual_size - 1);
+        // Read the UTF-16 code units in place; a lone surrogate becomes one
+        // U+FFFD, as USVString conversion requires. JSC has no public access to
+        // an 8-bit string's Latin-1 bytes: this inflates it to UTF-16 once.
+        let len = jsc::JSStringGetLength(js_str);
+        let chars = jsc::JSStringGetCharactersPtr(js_str);
+        *result = if len == 0 || chars.is_null() {
+            String::new()
+        } else {
+            utf16_to_string(std::slice::from_raw_parts(chars.cast::<u16>(), len))
+        };
         jsc::JSStringRelease(js_str);
-
-        match String::from_utf8(buffer) {
-            Ok(s) => {
-                *result = s.to_string();
-                0
-            }
-            Err(_) => -1,
-        }
+        0
     }
 );
 

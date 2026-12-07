@@ -26,6 +26,26 @@ describe("TextEncoder", () => {
     expect(encoder.encode()).toEqual(new Uint8Array([]));
   });
 
+  test("should encode each lone surrogate as one U+FFFD", () => {
+    const encoder = new TextEncoder();
+    expect(encoder.encode("\ud800")).toEqual(new Uint8Array([0xef, 0xbf, 0xbd]));
+    expect(encoder.encode("a\udc00b")).toEqual(new Uint8Array([0x61, 0xef, 0xbf, 0xbd, 0x62]));
+    expect(encoder.encode("\ud83d\ude00")).toEqual(new Uint8Array([0xf0, 0x9f, 0x98, 0x80]));
+  });
+
+  test("should count a lone surrogate as one unit read in encodeInto", () => {
+    const encoder = new TextEncoder();
+    const dest = new Uint8Array(5);
+    const result = encoder.encodeInto("a\ud800b", dest);
+    expect(result.read).toBe(3);
+    expect(result.written).toBe(5);
+    expect(dest).toEqual(new Uint8Array([0x61, 0xef, 0xbf, 0xbd, 0x62]));
+
+    const pair = encoder.encodeInto("\ud83d\ude00", new Uint8Array(4));
+    expect(pair.read).toBe(2);
+    expect(pair.written).toBe(4);
+  });
+
   test("should encode special characters (e.g., emoji) to Uint8Array", () => {
     const encoder = new TextEncoder();
     const encoded = encoder.encode("😊");
@@ -239,7 +259,7 @@ describe("Base64 Encoding", () => {
   test("should throw InvalidCharacterError for code units above 0xFF", () => {
     expect(thrownName(() => btoa("€"))).toBe("InvalidCharacterError");
     expect(thrownName(() => btoa("你好"))).toBe("InvalidCharacterError");
-    expect(thrownName(() => btoa("\ud800"))).not.toBe("no error");
+    expect(thrownName(() => btoa("\ud800"))).toBe("InvalidCharacterError");
   });
 
   test("should accept whitespace and missing padding", () => {
