@@ -318,7 +318,8 @@ pub(crate) fn resolve_locale(
 ) -> Resolved {
     let matched = lookup_matcher(available, requested, default_locale);
     let found = matched.locale;
-    let (attributes, keywords) = matched
+    // Attributes say nothing a service reads, and the resolved locale leaves them out.
+    let (_, keywords) = matched
         .extension
         .as_deref()
         .map(unicode_extension_components)
@@ -354,10 +355,10 @@ pub(crate) fn resolve_locale(
         values.push((key.to_string(), value));
         supported.extend(supported_keyword);
     }
-    let locale = if supported.is_empty() && attributes.is_empty() {
+    let locale = if supported.is_empty() {
         found.clone()
     } else {
-        insert_unicode_extension(canonicalizer, &found, &attributes, &supported)
+        insert_unicode_extension(canonicalizer, &found, &supported)
     };
     Resolved {
         locale,
@@ -370,14 +371,9 @@ pub(crate) fn resolve_locale(
 fn insert_unicode_extension(
     canonicalizer: &LocaleCanonicalizer,
     locale: &str,
-    attributes: &[String],
     keywords: &[Keyword],
 ) -> String {
     let mut extension = String::from("-u");
-    for attribute in attributes {
-        extension.push('-');
-        extension.push_str(attribute);
-    }
     for (key, value) in keywords {
         extension.push('-');
         extension.push_str(key);

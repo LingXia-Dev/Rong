@@ -64,6 +64,9 @@ How the tag list maps to what is exported:
   language CLDR tailors is available only when the blob holds its tailoring: without it the
   locale resolves to one that is available, and never sorts by the root under its own name. A
   blob without the root compares by code point and says so once.
+- `usage: "search"` needs the search collations, which icu4x-datagen leaves out unless given
+  `--include-collations search` (24 KB, 2 KB gzipped, for 46 locales); without them a search
+  collator sorts by the language's sort collation.
 - `String.prototype.normalize` is replaced only where the engine's fails one case of each form
   (JSVM's returns the text unchanged); it reads the NFD data above and `NormalizerNfkdDataV1`,
   `NormalizerNfkdTablesV1` and `NormalizerNfcV1`: 99 KB (28 KB gzipped) for the five.

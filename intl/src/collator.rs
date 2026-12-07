@@ -44,7 +44,7 @@ const TYPES: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Options {
     pub data_locale: String,
-    /// `""` for the locale's default collation.
+    /// `""` for the locale's default collation, `search` for `usage: "search"`.
     pub collation: String,
     pub numeric: bool,
     /// `upper`, `lower` or `false`.
@@ -63,8 +63,8 @@ pub(crate) struct Cache {
     handles: RefCell<HashMap<Options, usize>>,
     /// The `co` values by data locale: each resolution asks, once per extension key.
     types: RefCell<HashMap<String, Vec<String>>>,
-    /// The locale defaults (`kf`, alternate handling) by data locale.
-    defaults: RefCell<HashMap<String, Option<Defaults>>>,
+    /// The locale defaults (`kf`, alternate handling) by data locale and usage.
+    defaults: RefCell<HashMap<(String, bool), Option<Defaults>>>,
     normalizers: OnceCell<Option<Normalizers>>,
     reported: OnceCell<()>,
 }
@@ -154,8 +154,13 @@ fn find_collation_types(data: &IntlData, locale: &str) -> Vec<String> {
 }
 
 /// The `kf` values for `locale`, its default first.
-pub(crate) fn case_first_values(cache: &Cache, data: &IntlData, locale: &str) -> Vec<String> {
-    let first = match defaults(cache, data, locale).map(|d| d.case_first) {
+pub(crate) fn case_first_values(
+    cache: &Cache,
+    data: &IntlData,
+    locale: &str,
+    search: bool,
+) -> Vec<String> {
+    let first = match defaults(cache, data, locale, search).map(|d| d.case_first) {
         Some(CollationCaseFirst::Upper) => "upper",
         Some(CollationCaseFirst::Lower) => "lower",
         _ => "false",
@@ -170,16 +175,30 @@ pub(crate) fn case_first_values(cache: &Cache, data: &IntlData, locale: &str) ->
     out
 }
 
-/// Whether `locale` ignores punctuation by default (Thai).
-pub(crate) fn ignores_punctuation(cache: &Cache, data: &IntlData, locale: &str) -> bool {
-    defaults(cache, data, locale).is_some_and(|d| d.shifted)
+/// Whether `locale` ignores punctuation by default (Thai sorting, not searching).
+pub(crate) fn ignores_punctuation(
+    cache: &Cache,
+    data: &IntlData,
+    locale: &str,
+    search: bool,
+) -> bool {
+    defaults(cache, data, locale, search).is_some_and(|d| d.shifted)
 }
 
-fn defaults(cache: &Cache, data: &IntlData, locale: &str) -> Option<Defaults> {
-    if let Some(found) = cache.defaults.borrow().get(locale) {
+/// The defaults of the sort collation, or with `search` of the search collation (the sort
+/// one's where the blob has no search data).
+fn defaults(cache: &Cache, data: &IntlData, locale: &str, search: bool) -> Option<Defaults> {
+    let key = (locale.to_string(), search);
+    if let Some(found) = cache.defaults.borrow().get(&key) {
         return *found;
     }
-    let found = locale
+    let base = locale.split("-x-").next().unwrap_or_default();
+    let tag = if search {
+        format!("{base}-u-co-search")
+    } else {
+        base.to_string()
+    };
+    let found = tag
         .parse::<icu::locale::Locale>()
         .ok()
         .and_then(|l| {
@@ -197,10 +216,7 @@ fn defaults(cache: &Cache, data: &IntlData, locale: &str) -> Option<Defaults> {
                 shifted: resolved.alternate_handling == AlternateHandling::Shifted,
             }
         });
-    cache
-        .defaults
-        .borrow_mut()
-        .insert(locale.to_string(), found);
+    cache.defaults.borrow_mut().insert(key, found);
     found
 }
 

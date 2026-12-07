@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 const NO_PLURALS: &[u8] = include_bytes!("data/locale-services.postcard");
 /// Number and date data for `en` and `haw`, no collation data.
 const NO_COLLATION: &[u8] = include_bytes!("data/likely-common.postcard");
-/// 45 locales; no `sw`.
+/// 46 locales; no `sw`.
 const TEST_BLOB: &[u8] = include_bytes!("data/intl-test.postcard");
 
 fn reported() -> &'static Mutex<Vec<String>> {

@@ -473,9 +473,11 @@ where
                   requested: Vec<String>,
                   co: Option<String>,
                   kn: Option<String>,
-                  kf: Option<String>|
+                  kf: Option<String>,
+                  usage: String|
                   -> JSResult<Vec<String>> {
                 let state = state(&own)?;
+                let search = usage == "search";
                 let available = |tag: &str| available(&state.data, "Collator", tag);
                 let default = state.default_locale("Collator");
                 let resolved = locale::resolve_locale(
@@ -484,7 +486,7 @@ where
                     &requested,
                     &[("co", co), ("kf", kf), ("kn", kn)],
                     &["co", "kf", "kn"],
-                    &CollatorLocaleData(state),
+                    &CollatorLocaleData(state, search),
                     &default,
                 );
                 let value = |key: &str| {
@@ -497,6 +499,7 @@ where
                     &state.collators,
                     &state.data,
                     &resolved.data_locale,
+                    search,
                 );
                 Ok(vec![
                     resolved.locale.clone(),
@@ -516,9 +519,15 @@ where
             move |own: JSContext<E::Context>, slots: JSObject<E::Value>| -> JSResult<f64> {
                 let state = state(&own)?;
                 let text = |key: &str| -> JSResult<String> { slots.get::<_, String>(key) };
+                // A search collator is the locale's search tailoring: search data has no `co`.
+                let collation = if text("usage")? == "search" {
+                    String::from("search")
+                } else {
+                    text("collationType")?
+                };
                 let options = collator::Options {
                     data_locale: text("dataLocale")?,
-                    collation: text("collationType")?,
+                    collation,
                     numeric: slots.get::<_, bool>("numeric")?,
                     case_first: text("caseFirst")?,
                     sensitivity: text("sensitivity")?,
@@ -1012,23 +1021,24 @@ fn currency_digits(data: &IntlData, code: &str) -> u8 {
         .digits
 }
 
-/// [[LocaleData]] for `nu`: the locale's own numbering system, then every
-/// system with a simple digit mapping.
-/// Collator's [[SortLocaleData]]: the blob's collation types, numeric ordering, and the case
-/// order with the locale's own first.
-struct CollatorLocaleData<'a>(&'a IntlState);
+/// Collator's [[SortLocaleData]], or with `true` its [[SearchLocaleData]]: the blob's collation
+/// types (none for search), numeric ordering, and the case order with the locale's own first.
+struct CollatorLocaleData<'a>(&'a IntlState, bool);
 
 impl locale::LocaleData for CollatorLocaleData<'_> {
     fn values(&self, locale: &str, key: &str) -> Vec<String> {
         match key {
+            "co" if self.1 => vec![String::new()],
             "co" => collator::collation_types(&self.0.collators, &self.0.data, locale),
             "kn" => vec![String::from("false"), String::from("true")],
-            "kf" => collator::case_first_values(&self.0.collators, &self.0.data, locale),
+            "kf" => collator::case_first_values(&self.0.collators, &self.0.data, locale, self.1),
             _ => Vec::new(),
         }
     }
 }
 
+/// [[LocaleData]] for `nu`: the locale's own numbering system, then every
+/// system with a simple digit mapping.
 struct NumberingSystems<'a>(&'a IntlData);
 
 impl locale::LocaleData for NumberingSystems<'_> {
