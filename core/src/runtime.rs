@@ -254,6 +254,10 @@ pub struct JSRuntime<R: JSRuntimeImpl> {
     pub(crate) inner: Rc<R>,
     pub(crate) rejections: Rc<RejectionQueue<<R::Context as JSContextImpl>::Value>>,
     services: ServiceContainer,
+    /// Contexts the runtime's own services keep (the `Held` store's). Each
+    /// holds a handle to the runtime that is not an embedder's: the runtime
+    /// shuts down when only these are left.
+    internal_contexts: Rc<Cell<usize>>,
     pub(crate) engine: &'static str,
     pub(crate) interrupt: InterruptHandle,
 }
@@ -264,6 +268,7 @@ impl<R: JSRuntimeImpl> Clone for JSRuntime<R> {
             inner: self.inner.clone(),
             rejections: self.rejections.clone(),
             services: self.services.clone(),
+            internal_contexts: self.internal_contexts.clone(),
             engine: self.engine,
             interrupt: self.interrupt.clone(),
         }
@@ -379,6 +384,18 @@ impl<R: JSRuntimeImpl + 'static> JSRuntime<R> {
         self.interrupt.clone()
     }
 
+    /// Counts a context a runtime service keeps for itself, so its handle to
+    /// the runtime does not hold off shutdown. The service releases it in
+    /// `on_shutdown`, before it drops the context.
+    pub(crate) fn retain_internal_context(&self) {
+        self.internal_contexts.set(self.internal_contexts.get() + 1);
+    }
+
+    pub(crate) fn release_internal_context(&self) {
+        self.internal_contexts
+            .set(self.internal_contexts.get().saturating_sub(1));
+    }
+
     /// Get or initialize a runtime service
     /// If the service is not registered, it will be initialized with default values
     pub fn get_or_init_service<T: JSRuntimeService + Default>(&self) -> &T {
@@ -396,7 +413,7 @@ impl<R: JSRuntimeImpl + 'static> JSRuntime<R> {
 
 impl<R: JSRuntimeImpl> Drop for JSRuntime<R> {
     fn drop(&mut self) {
-        if Rc::strong_count(&self.inner) == 1 {
+        if Rc::strong_count(&self.inner) == 1 + self.internal_contexts.get() {
             self.rejections.clear();
             // Drain services while the engine is still alive. ServiceContainer's
             // subsequent drop then observes an empty map and cannot run hooks twice.
@@ -456,6 +473,7 @@ pub trait JSEngine: Sized {
             inner: runtime,
             rejections: Rc::default(),
             services: ServiceContainer::new(),
+            internal_contexts: Rc::default(),
             engine: Self::name(),
             interrupt: handle,
         }
