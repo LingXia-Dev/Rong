@@ -143,6 +143,31 @@ fn get_and_set_follow_the_owner_across_contexts() {
     );
 }
 
+/// Every `Held` operation works from Rust with no JavaScript call open, as from
+/// a future the task runtime polls: JSVM aborts on a handle made outside a
+/// handle scope.
+#[test]
+fn held_values_are_used_outside_any_javascript_call() {
+    let runtime = RongJS::runtime();
+    let ctx = runtime.context();
+    ctx.register_class::<Holder>().unwrap();
+    let drops = Rc::new(AtomicUsize::new(0));
+    let owner = make_holder(&ctx, &drops);
+
+    let value: JSObject = ctx.eval(Source::from_bytes("({ n: 1 })")).unwrap();
+    let held = Held::unowned(&ctx, value);
+    held.adopt(&owner).unwrap();
+    let got = held.get(&ctx).unwrap().expect("owner is alive");
+    assert_eq!(got.get::<_, i32>("n").unwrap(), 1);
+    let next = JSObject::new(&ctx);
+    next.set("n", 2).unwrap();
+    held.set(&ctx, next).unwrap();
+    let got = held.get(&ctx).unwrap().expect("owner is alive");
+    assert_eq!(got.get::<_, i32>("n").unwrap(), 2);
+    let fresh = Held::new(&owner, JSObject::new(&ctx)).unwrap();
+    assert!(fresh.get(&ctx).unwrap().is_some());
+}
+
 /// A value made before its owner is held from Rust until adopted, then by the
 /// owner alone.
 #[test]
