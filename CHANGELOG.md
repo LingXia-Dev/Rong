@@ -24,6 +24,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   `TypeError` and accepted `""`). `fatal`, `ignoreBOM` and `stream` are
   converted with ToBoolean, and `null` options are an empty dictionary.
   `TextEncoder.encode(null)` encodes `"null"`.
+- Behaviour change: `Blob` and `File` `text()` decode like the Encoding
+  standard: a leading BOM is dropped and invalid UTF-8 becomes U+FFFD; they
+  rejected with `E_INVALID_DATA`.
 
 ### Blob reads
 

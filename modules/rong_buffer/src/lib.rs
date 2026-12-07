@@ -50,7 +50,7 @@ mod tests {
                 blob.arrayBuffer().then((v) => { out.size = v.byteLength; });
                 blob.slice(0, 1).bytes().then((v) => { out.bytes = Array.from(v).join(); });
                 const file = new File([new Uint8Array([0xff])], "bad.bin");
-                file.text().catch((e) => { out.error = e.code; });
+                file.text().then((v) => { out.fileText = v.charCodeAt(0) + ":" + v.length; });
                 file.bytes().then((v) => { out.fileBytes = Array.from(v).join(); });
                 "#,
             ))?;
@@ -58,7 +58,7 @@ mod tests {
             let out: String = ctx.eval(Source::from_bytes("JSON.stringify(out)"))?;
             assert_eq!(
                 out,
-                r#"{"text":"héllo","size":6,"bytes":"104","error":"E_INVALID_DATA","fileBytes":"255"}"#
+                r#"{"text":"héllo","size":6,"bytes":"104","fileText":"65533:1","fileBytes":"255"}"#
             );
             Ok(())
         });
