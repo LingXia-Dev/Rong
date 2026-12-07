@@ -14,6 +14,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   as Latin-1 code units instead of decoding UTF-8. `atob` is forgiving:
   ASCII whitespace and missing padding are accepted; malformed input throws
   `InvalidCharacterError` (it threw `TypeError`).
+- `TextDecoder.decode(input, { stream: true })` holds an incomplete trailing
+  UTF-8 sequence for the next call; a call without `stream` flushes it as
+  U+FFFD (`TypeError` when `fatal`). The BOM is skipped only at the start of
+  a stream: behaviour change for a decoder reused across calls. `decode`
+  also accepts a `DataView`.
 
 ### Blob reads
 
