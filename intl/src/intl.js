@@ -10,6 +10,7 @@
     resolveDateTimeFormat, primaryTimeZone, systemTimeZone, dateTimeFormatFields,
     dateTimeFormatParts, dateTimeFormatRangeParts, transformCase,
     relativeTimeParts, listParts, segmentBoundaries,
+    resolveCollator, collatorHandle, collatorCompare, normalizeText,
   } = natives;
   const $Object = Object;
   const $String = String;
@@ -1378,10 +1379,9 @@
     return slots;
   }
 
-  // The string with each lone surrogate as U+0001, which breaks as a surrogate does in all three
-  // granularities (Control for graphemes, Other for words and sentences); U+FFFD would join a
-  // following mark. One code unit for one, so the natives' indices are the script's.
-  function WithoutLoneSurrogates(s) {
+  // The string with each lone surrogate as `replacement`, one code unit for one, so the natives'
+  // indices are the script's.
+  function ReplaceLoneSurrogates(s, replacement) {
     let out = '';
     let from = 0;
     for (let i = 0; i < s.length; i++) {
@@ -1394,10 +1394,16 @@
           continue;
         }
       }
-      out += call($slice, s, from, i) + '\u0001';
+      out += call($slice, s, from, i) + replacement;
       from = i + 1;
     }
     return from === 0 ? s : out + call($slice, s, from);
+  }
+
+  // U+0001 breaks as a lone surrogate does in all three granularities (Control for graphemes,
+  // Other for words and sentences); U+FFFD would join a following mark.
+  function WithoutLoneSurrogates(s) {
+    return ReplaceLoneSurrogates(s, '\u0001');
   }
 
   // The segments' ends, each followed by 1 when the segment is word-like, computed on first use.
@@ -1541,6 +1547,194 @@
     __proto__: null, value: 'Segmenter String Iterator', writable: false, enumerable: false, configurable: true,
   });
 
+  // Intl.Collator
+  const collatorSlots = new $WeakMap();
+  function collatorOf(collator, method) {
+    const slots = isObject(collator) ? call($weakGet, collatorSlots, collator) : undefined;
+    if (slots === undefined) {
+      throw new $TypeError('Intl.Collator.prototype.' + method + ' called on an incompatible receiver');
+    }
+    return slots;
+  }
+
+  // InitializeCollator, into `collator`.
+  function InitializeCollator(collator, locales, options) {
+    const requested = CanonicalizeLocaleList(locales);
+    options = CoerceOptionsToObject(options);
+    const usage = GetOption(options, 'usage', 'string', ['sort', 'search'], 'sort');
+    GetOption(options, 'localeMatcher', 'string', ['lookup', 'best fit'], 'best fit');
+    let co = GetOption(options, 'collation', 'string', undefined, undefined);
+    if (co !== undefined) {
+      if (!isUnicodeType(co)) throw new $RangeError('Invalid collation: ' + co);
+      co = asciiCase(co, false);
+    }
+    let kn = GetOption(options, 'numeric', 'boolean', undefined, undefined);
+    if (kn !== undefined) kn = kn ? 'true' : 'false';
+    const kf = GetOption(options, 'caseFirst', 'string', ['upper', 'lower', 'false'], undefined);
+    const resolved = resolveCollator(requested, co, kn, kf);
+    const slots = $create(null);
+    slots.locale = resolved[0];
+    slots.dataLocale = resolved[1];
+    slots.usage = usage;
+    slots.collationType = resolved[2];
+    slots.collation = resolved[2] === '' ? 'default' : resolved[2];
+    slots.numeric = resolved[3] === 'true';
+    slots.caseFirst = resolved[4];
+    // Sorting and searching both default to telling every difference apart.
+    slots.sensitivity = GetOption(options, 'sensitivity', 'string',
+      ['base', 'accent', 'case', 'variant'], 'variant');
+    slots.ignorePunctuation = GetOption(options, 'ignorePunctuation', 'boolean', undefined,
+      resolved[5] === 'true');
+    slots.handle = collatorHandle(slots);
+    call($weakSet, collatorSlots, collator, slots);
+    return slots;
+  }
+
+  // CompareStrings. A lone surrogate compares as U+FFFD, as the natives cannot take one; the
+  // engine's toWellFormed does it without a scan in script.
+  const $toWellFormed = String.prototype.toWellFormed;
+  const WellFormed = typeof $toWellFormed === 'function'
+    ? (s) => call($toWellFormed, s)
+    : (s) => ReplaceLoneSurrogates(s, '\ufffd');
+  function CompareStrings(slots, x, y) {
+    return collatorCompare(slots.handle, WellFormed(x), WellFormed(y));
+  }
+
+  // Callable without new, as ECMA-402's other legacy constructors.
+  function Collator() {
+    const newTarget = new.target === undefined ? Collator : new.target;
+    let proto = newTarget.prototype;
+    if (!isObject(proto)) proto = CollatorPrototype;
+    const collator = $create(proto);
+    InitializeCollator(collator, arguments[0], arguments[1]);
+    return collator;
+  }
+  const CollatorPrototype = Collator.prototype;
+  $defineProperty(Collator, 'prototype', { writable: false });
+
+  const collatorMethods = {
+    supportedLocalesOf(locales) {
+      return SupportedLocales('Collator', locales, arguments[1]);
+    },
+    get compare() {
+      const slots = collatorOf(this, 'compare');
+      if (slots.boundCompare === undefined) {
+        // An anonymous built-in of length 2, not a constructor.
+        const bound = { __proto__: null, f: (x, y) => CompareStrings(slots, ToString(x), ToString(y)) };
+        const compare = bound.f;
+        $defineProperty(compare, 'name', { value: '' });
+        slots.boundCompare = compare;
+      }
+      return slots.boundCompare;
+    },
+    resolvedOptions() {
+      const s = collatorOf(this, 'resolvedOptions');
+      const options = {};
+      define(options, 'locale', s.locale, true, true);
+      define(options, 'usage', s.usage, true, true);
+      define(options, 'sensitivity', s.sensitivity, true, true);
+      define(options, 'ignorePunctuation', s.ignorePunctuation, true, true);
+      define(options, 'collation', s.collation, true, true);
+      define(options, 'numeric', s.numeric, true, true);
+      define(options, 'caseFirst', s.caseFirst, true, true);
+      return options;
+    },
+  };
+  define(Collator, 'supportedLocalesOf', collatorMethods.supportedLocalesOf, false, true);
+  $defineProperty(CollatorPrototype, 'compare', {
+    __proto__: null,
+    get: $Object.getOwnPropertyDescriptor(collatorMethods, 'compare').get,
+    set: undefined, enumerable: false, configurable: true,
+  });
+  define(CollatorPrototype, 'resolvedOptions', collatorMethods.resolvedOptions, false, true);
+  $defineProperty(CollatorPrototype, $toStringTag, {
+    __proto__: null, value: 'Intl.Collator', writable: false, enumerable: false, configurable: true,
+  });
+
+  // String.prototype.localeCompare, as ECMA-402 defines it: a Collator's CompareStrings. Without
+  // options, a collator for no locale or one locale string is kept until the settings change, as
+  // making it reads nothing a script can see; with options each call reads them again.
+  let keptGeneration;
+  let kept = $create(null);
+  let keptCount = 0;
+  function localeCompareCollator(locales, options) {
+    if (options !== undefined || (locales !== undefined && typeof locales !== 'string')) {
+      return InitializeCollator($create(CollatorPrototype), locales, options);
+    }
+    const generation = settingsGeneration();
+    if (generation !== keptGeneration) {
+      kept = $create(null);
+      keptCount = 0;
+      keptGeneration = generation;
+    }
+    const key = locales === undefined ? '' : '#' + locales;
+    let slots = kept[key];
+    if (slots === undefined) {
+      slots = InitializeCollator($create(CollatorPrototype), locales, undefined);
+      if (keptCount < 64) {
+        kept[key] = slots;
+        keptCount++;
+      }
+    }
+    return slots;
+  }
+  const stringMethods = {
+    localeCompare(that) {
+      const s = ToString(RequireObjectCoercible(this));
+      const t = ToString(that);
+      return CompareStrings(localeCompareCollator(arguments[1], arguments[2]), s, t);
+    },
+    // ECMA-262's normalize, for an engine whose own is missing or partial. A lone surrogate is
+    // left as it is and splits the text, as no normalization joins across one.
+    normalize() {
+      const s = ToString(RequireObjectCoercible(this));
+      const form = arguments[0];
+      const f = form === undefined ? 'NFC' : ToString(form);
+      if (f !== 'NFC' && f !== 'NFD' && f !== 'NFKC' && f !== 'NFKD') {
+        throw new $RangeError('The normalization form should be one of NFC, NFD, NFKC, NFKD.');
+      }
+      if (ReplaceLoneSurrogates(s, '\ufffd') === s) return normalizeText(f, s);
+      let out = '';
+      let from = 0;
+      for (let i = 0; i < s.length; i++) {
+        const c = call($charCodeAt, s, i);
+        if (c < 0xd800 || c > 0xdfff) continue;
+        if (c <= 0xdbff && i + 1 < s.length) {
+          const d = call($charCodeAt, s, i + 1);
+          if (d >= 0xdc00 && d <= 0xdfff) {
+            i++;
+            continue;
+          }
+        }
+        if (i > from) out += normalizeText(f, call($slice, s, from, i));
+        out += call($slice, s, i, i + 1);
+        from = i + 1;
+      }
+      return from < s.length ? out + normalizeText(f, call($slice, s, from)) : out;
+    },
+  };
+  // Every form on one case each, compatibility mappings included: an engine without ICU (V8 as
+  // HarmonyOS's JSVM builds it) returns the text unchanged.
+  function normalizes(fn) {
+    try {
+      return typeof fn === 'function'
+        && call(fn, 'A\u030a', 'NFC') === '\u00c5'
+        && call(fn, '\u00c5', 'NFD') === 'A\u030a'
+        && call(fn, '\ufb01', 'NFKC') === 'fi'
+        && call(fn, '\u1e9b\u0323', 'NFKD') === 's\u0323\u0307';
+    } catch (e) {
+      return false;
+    }
+  }
+  const installString = (name, method) => {
+    $defineProperty(method, 'name', { __proto__: null, value: name });
+    define(String.prototype, name, method, false, true);
+  };
+  installString('localeCompare', stringMethods.localeCompare);
+  if (!normalizes(String.prototype.normalize) && normalizes(stringMethods.normalize)) {
+    installString('normalize', stringMethods.normalize);
+  }
+
   const Intl = {};
   $defineProperty(Intl, Symbol.toStringTag, {
     value: 'Intl', writable: false, enumerable: false, configurable: true,
@@ -1557,6 +1751,7 @@
   define(Intl, 'RelativeTimeFormat', RelativeTimeFormat, false, true);
   define(Intl, 'ListFormat', ListFormat, false, true);
   define(Intl, 'Segmenter', Segmenter, false, true);
+  define(Intl, 'Collator', Collator, false, true);
   $defineProperty(globalThis, 'Intl', {
     value: Intl, writable: true, enumerable: false, configurable: true,
   });

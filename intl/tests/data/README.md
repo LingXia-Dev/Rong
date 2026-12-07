@@ -24,15 +24,16 @@ Japanese and Chinese words break by rule). Made with icu4x-datagen 2.4.0 (instal
 
 9,397,979 bytes (1,715,976 gzipped). sha256 0e53077190bc8946d18caf74f05aa80b78a2f801bde769e8d038189cc09aa49c.
 
-`dictionaries.postcard`: the Chinese and Japanese word dictionary and the Thai one, which the
-conformance suite adds to `intl-test.postcard` as a supplement (`IntlData::with_supplement`); Lao,
-Khmer and Burmese are left out so the suite covers a script without its dictionary. Made with
-icu4x-datagen 2.4.0:
+`dictionaries.postcard`: the Chinese and Japanese word dictionary and the Thai one, and the
+canonical compositions NFC and NFKC need (`NormalizerNfcV1`, which `intl-test.postcard` lacks),
+which the conformance suite adds to `intl-test.postcard` as a supplement
+(`IntlData::with_supplement`); Lao, Khmer and Burmese are left out so the suite covers a script
+without its dictionary. Made with icu4x-datagen 2.4.0:
 
-    icu4x-datagen --markers SegmenterDictionaryAutoV2 SegmenterDictionaryExtendedV2 \
+    icu4x-datagen --markers SegmenterDictionaryAutoV2 SegmenterDictionaryExtendedV2 NormalizerNfcV1 \
       --segmenter-models cjdict thaidict --locales und --format blob --out dictionaries.postcard
 
-2,138,924 bytes (1,641,975 gzipped). sha256 daea9a535e33e88b4ece598f9924c9d228047b1cadf8908c66201adb44ebfcba.
+2,144,248 bytes (1,647,702 gzipped). sha256 c32a20ce39db045641e5597873bad35a96f24dabd1ab6dc66b09a9c8e11c578a.
 
 `locale-services.postcard`: the locale services only, no locale-specific
 data; `data_errors.rs` uses it as a blob that lacks what a constructor needs.

@@ -17,6 +17,7 @@
 mod cldr_dates;
 mod cldr_numbers;
 mod cldr_units;
+mod collator;
 mod data;
 mod date_pattern;
 mod date_range;
@@ -77,6 +78,7 @@ struct IntlState {
     relative_times: relative_time::Cache,
     lists: list_format::Cache,
     segmenters: segmenter::Cache,
+    collators: collator::Cache,
     /// ICU4X's case mapper, loaded on the first tailored case mapping.
     case_mapper: std::cell::OnceCell<Option<icu::casemap::CaseMapper>>,
     /// Services whose default already reported a host locale missing from
@@ -135,6 +137,7 @@ pub fn configure<C: JSContextImpl>(ctx: &JSContext<C>, data: IntlData, settings:
         relative_times: Default::default(),
         lists: Default::default(),
         segmenters: Default::default(),
+        collators: Default::default(),
         case_mapper: Default::default(),
         reported_defaults: Default::default(),
     });
@@ -463,6 +466,102 @@ where
         )?,
     )?;
     natives.set(
+        "resolveCollator",
+        JSFunc::<E::Value>::new(
+            ctx,
+            move |own: JSContext<E::Context>,
+                  requested: Vec<String>,
+                  co: Option<String>,
+                  kn: Option<String>,
+                  kf: Option<String>|
+                  -> JSResult<Vec<String>> {
+                let state = state(&own)?;
+                let available = |tag: &str| available(&state.data, "Collator", tag);
+                let default = state.default_locale("Collator");
+                let resolved = locale::resolve_locale(
+                    state.data.canonicalizer(),
+                    &available,
+                    &requested,
+                    &[("co", co), ("kf", kf), ("kn", kn)],
+                    &["co", "kf", "kn"],
+                    &CollatorLocaleData(state),
+                    &default,
+                );
+                let value = |key: &str| {
+                    resolved
+                        .values
+                        .iter()
+                        .find_map(|(k, v)| (k == key).then(|| v.clone()).flatten())
+                };
+                let ignore_punctuation = collator::ignores_punctuation(
+                    &state.collators,
+                    &state.data,
+                    &resolved.data_locale,
+                );
+                Ok(vec![
+                    resolved.locale.clone(),
+                    resolved.data_locale.clone(),
+                    value("co").unwrap_or_default(),
+                    value("kn").unwrap_or_else(|| String::from("false")),
+                    value("kf").unwrap_or_else(|| String::from("false")),
+                    ignore_punctuation.to_string(),
+                ])
+            },
+        )?,
+    )?;
+    natives.set(
+        "collatorHandle",
+        JSFunc::<E::Value>::new(
+            ctx,
+            move |own: JSContext<E::Context>, slots: JSObject<E::Value>| -> JSResult<f64> {
+                let state = state(&own)?;
+                let text = |key: &str| -> JSResult<String> { slots.get::<_, String>(key) };
+                let options = collator::Options {
+                    data_locale: text("dataLocale")?,
+                    collation: text("collationType")?,
+                    numeric: slots.get::<_, bool>("numeric")?,
+                    case_first: text("caseFirst")?,
+                    sensitivity: text("sensitivity")?,
+                    ignore_punctuation: slots.get::<_, bool>("ignorePunctuation")?,
+                };
+                Ok(collator::handle(&state.collators, &state.data, options) as f64)
+            },
+        )?,
+    )?;
+    natives.set(
+        "collatorCompare",
+        JSFunc::<E::Value>::new(
+            ctx,
+            move |own: JSContext<E::Context>, handle: f64, x: String, y: String| -> JSResult<f64> {
+                let state = state(&own)?;
+                Ok(f64::from(collator::compare(
+                    &state.collators,
+                    handle as usize,
+                    &x,
+                    &y,
+                )))
+            },
+        )?,
+    )?;
+    natives.set(
+        "normalizeText",
+        JSFunc::<E::Value>::new(
+            ctx,
+            move |own: JSContext<E::Context>,
+                  form: String,
+                  text: String|
+                  -> JSResult<Option<String>> {
+                let state = state(&own)?;
+                Ok(collator::normalize(
+                    &state.collators,
+                    &state.data,
+                    &form,
+                    &text,
+                ))
+            },
+        )?,
+    )?;
+    natives.set(
         "numberFormatRangeParts",
         JSFunc::<E::Value>::new(
             ctx,
@@ -733,6 +832,7 @@ fn available(data: &IntlData, service: &str, tag: &str) -> bool {
             data.falls_back_into(&locale, &data.locales_any::<icu::list::provider::ListAndV1>())
         }
         "DateTimeFormat" => data.falls_back_into(&locale, &date_time_locales(data)),
+        "Collator" => collator::available(data, &locale),
         // Break rules are the root's but for a few tailorings: any locale the blob knows.
         "Segmenter" => {
             data.has_locale::<icu::plurals::provider::PluralsCardinalV1>(&locale)
@@ -914,6 +1014,21 @@ fn currency_digits(data: &IntlData, code: &str) -> u8 {
 
 /// [[LocaleData]] for `nu`: the locale's own numbering system, then every
 /// system with a simple digit mapping.
+/// Collator's [[SortLocaleData]]: the blob's collation types, numeric ordering, and the case
+/// order with the locale's own first.
+struct CollatorLocaleData<'a>(&'a IntlState);
+
+impl locale::LocaleData for CollatorLocaleData<'_> {
+    fn values(&self, locale: &str, key: &str) -> Vec<String> {
+        match key {
+            "co" => collator::collation_types(&self.0.collators, &self.0.data, locale),
+            "kn" => vec![String::from("false"), String::from("true")],
+            "kf" => collator::case_first_values(&self.0.collators, &self.0.data, locale),
+            _ => Vec::new(),
+        }
+    }
+}
+
 struct NumberingSystems<'a>(&'a IntlData);
 
 impl locale::LocaleData for NumberingSystems<'_> {
@@ -936,6 +1051,7 @@ fn service_locales(data: &IntlData, service: &str) -> std::rc::Rc<[String]> {
         "ListFormat" => data.locales_any::<icu::list::provider::ListAndV1>(),
         "DateTimeFormat" => date_time_locales(data),
         "Segmenter" => data.locales::<icu::plurals::provider::PluralsCardinalV1>(),
+        "Collator" => data.locales::<icu::plurals::provider::PluralsCardinalV1>(),
         _ => std::rc::Rc::from([]),
     }
 }

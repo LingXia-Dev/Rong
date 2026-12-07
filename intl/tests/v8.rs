@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 const BLOB: &[u8] = include_bytes!("data/intl-test.postcard");
+/// The NFC compositions `normalize` needs, among the word dictionaries.
+const SUPPLEMENT: &[u8] = include_bytes!("data/dictionaries.postcard");
 const CHECK: &str = include_str!("v8/check.js");
 const KNOWN: &str = include_str!("v8/known-differences.json");
 const FIXTURES: &[(&str, &str)] = &[
@@ -19,6 +21,7 @@ const FIXTURES: &[(&str, &str)] = &[
     ("rtf", include_str!("v8/relative-time-format.json")),
     ("lf", include_str!("v8/list-format.json")),
     ("toLocale", include_str!("v8/to-locale.json")),
+    ("co", include_str!("v8/collator.json")),
 ];
 
 fn log(line: &str) {
@@ -36,7 +39,15 @@ fn v8_answers_hold_on_rong_intl() -> Result<(), String> {
         log("skipped: the engine's own Intl answers, not rong_intl");
         return Ok(());
     }
-    let data = rong_intl::IntlData::try_from_static_blob(BLOB).map_err(|e| e.to_string())?;
+    // An engine without ICU returns the text unchanged; rong_intl's normalize replaces such a
+    // one, and is what the normalize cases replay.
+    ctx.eval::<()>(Source::from_bytes(
+        "String.prototype.normalize = function normalize() { return String(this); };",
+    ))
+    .map_err(|e| e.to_string())?;
+    let data = rong_intl::IntlData::try_from_static_blob(BLOB)
+        .and_then(|data| data.with_supplement(SUPPLEMENT))
+        .map_err(|e| e.to_string())?;
     rong_intl::configure(&ctx, data, rong_intl::IntlSettings::default());
     rong_intl::init::<RongJS>(&ctx).map_err(|e| e.to_string())?;
 
