@@ -233,10 +233,19 @@ pub mod context_release {
                     started.elapsed() < DEADLINE,
                     "{label}: the context was never released"
                 );
+                // Apple's system JavaScriptCore keeps the global it ran last
+                // until another one runs.
+                run_in_a_passing_context(&runtime);
                 collect(&runtime);
                 tokio::time::sleep(POLL).await;
             }
         });
+    }
+
+    #[inline(never)]
+    fn run_in_a_passing_context(runtime: &JSRuntime) {
+        let ctx = runtime.context();
+        let _ = ctx.eval::<()>(Source::from_bytes("void 0"));
     }
 
     /// Module code spawns tasks on the thread's local set, as on Rong's workers.
