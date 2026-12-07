@@ -73,6 +73,96 @@ describe("TextDecoder", () => {
     const decoded = decoder.decode(new Uint8Array([0xc0, 0x80])); // Invalid UTF-8
     expect(decoded).toBe("\uFFFD\uFFFD"); // Replacement characters
   });
+
+  test("should replace each maximal invalid subpart", () => {
+    const decoder = new TextDecoder();
+    // F0 9F 98 is a truncated 4-byte sequence: one U+FFFD; ED A0 80 is a surrogate: three.
+    const bytes = new Uint8Array([0xf0, 0x9f, 0x98, 0x41, 0xed, 0xa0, 0x80, 0x42]);
+    expect(decoder.decode(bytes)).toBe("\uFFFDA\uFFFD\uFFFD\uFFFDB");
+  });
+
+  test("should decode a 4-byte sequence split across two streaming calls", () => {
+    const decoder = new TextDecoder();
+    expect(decoder.decode(new Uint8Array([0x41, 0xf0, 0x9f]), { stream: true })).toBe("A");
+    expect(decoder.decode(new Uint8Array([0x98, 0x8a, 0x42]))).toBe("😊B");
+  });
+
+  test("should decode a 4-byte sequence split across three streaming calls", () => {
+    const decoder = new TextDecoder();
+    expect(decoder.decode(new Uint8Array([0xf0]), { stream: true })).toBe("");
+    expect(decoder.decode(new Uint8Array([0x9f, 0x98]), { stream: true })).toBe("");
+    expect(decoder.decode(new Uint8Array([0x8a]), { stream: true })).toBe("😊");
+    expect(decoder.decode()).toBe("");
+  });
+
+  test("should flush a dangling partial sequence as one U+FFFD", () => {
+    const decoder = new TextDecoder();
+    expect(decoder.decode(new Uint8Array([0x41, 0xe4, 0xbd]), { stream: true })).toBe("A");
+    expect(decoder.decode()).toBe("\uFFFD");
+    // The flush leaves nothing behind for the next stream.
+    expect(decoder.decode(new Uint8Array([0x42]))).toBe("B");
+  });
+
+  test("should throw on invalid data in fatal mode, also when streaming", () => {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    expect(decoder.fatal).toBe(true);
+    expect(() => decoder.decode(new Uint8Array([0xff]))).toThrow(TypeError);
+    expect(() => decoder.decode(new Uint8Array([0xff]), { stream: true })).toThrow(TypeError);
+
+    // An incomplete tail is not an error until the stream is flushed.
+    expect(decoder.decode(new Uint8Array([0xe4, 0xbd]), { stream: true })).toBe("");
+    expect(() => decoder.decode()).toThrow(TypeError);
+    // A thrown flush drops the held bytes: the next call starts a fresh stream.
+    expect(decoder.decode(new Uint8Array([0x41]))).toBe("A");
+  });
+
+  test("should keep the stream going after a fatal error in a streaming call", () => {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    expect(decoder.decode(new Uint8Array([0x41]), { stream: true })).toBe("A");
+    expect(() => decoder.decode(new Uint8Array([0xff]), { stream: true })).toThrow(TypeError);
+    // Still the same stream, so the BOM is no longer at its start.
+    expect(decoder.decode(new Uint8Array([0xef, 0xbb, 0xbf]))).toBe("\uFEFF");
+
+    // Bytes after the error stay queued for the next call.
+    expect(() => decoder.decode(new Uint8Array([0xff, 0x42]), { stream: true })).toThrow(TypeError);
+    expect(decoder.decode(new Uint8Array([0x43]))).toBe("BC");
+  });
+
+  test("should strip the BOM only at the start of a stream", () => {
+    const bom = [0xef, 0xbb, 0xbf];
+    const decoder = new TextDecoder();
+    expect(decoder.ignoreBOM).toBe(false);
+    expect(decoder.decode(new Uint8Array([...bom, 0x41]), { stream: true })).toBe("A");
+    expect(decoder.decode(new Uint8Array([...bom, 0x42]))).toBe("\uFEFFB");
+    // The flush reset the stream, so the next call starts a new one.
+    expect(decoder.decode(new Uint8Array([...bom, 0x43]))).toBe("C");
+    // A BOM split across calls is still the start of the stream.
+    expect(decoder.decode(new Uint8Array([0xef, 0xbb]), { stream: true })).toBe("");
+    expect(decoder.decode(new Uint8Array([0xbf, 0x44]))).toBe("D");
+  });
+
+  test("should keep the BOM when ignoreBOM is set", () => {
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+    expect(decoder.ignoreBOM).toBe(true);
+    expect(decoder.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x41]))).toBe("\uFEFFA");
+  });
+
+  test("should decode only the bytes an ArrayBufferView covers", () => {
+    const bytes = new Uint8Array([0x78, 0x41, 0xc3, 0xa9, 0x78]);
+    const decoder = new TextDecoder();
+    expect(decoder.decode(new DataView(bytes.buffer, 1, 3))).toBe("Aé");
+    expect(decoder.decode(bytes.subarray(1, 4))).toBe("Aé");
+    expect(decoder.decode(new Uint16Array(bytes.buffer.slice(0, 4), 2, 1))).toBe("é");
+  });
+
+  test("should convert decode options with ToBoolean and accept null", () => {
+    const decoder = new TextDecoder();
+    expect(decoder.decode(new Uint8Array([0xe4]), { stream: 1 })).toBe("");
+    expect(decoder.decode(new Uint8Array([0xbd, 0xa0]), { stream: "yes" })).toBe("你");
+    expect(decoder.decode(new Uint8Array([0xe4]), { stream: 0 })).toBe("\uFFFD");
+    expect(decoder.decode(new Uint8Array([0x41]), null)).toBe("A");
+    expect(() => decoder.decode(new Uint8Array([0x41]), 1)).toThrow(TypeError);
+  });
 });
 
 function thrownName(fn) {

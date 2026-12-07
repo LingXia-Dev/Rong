@@ -6,13 +6,17 @@
 //! ## Features
 //!
 //! - **UTF-8 Support**: Currently only UTF-8 encoding is supported.
-//! - **BOM Handling**: Automatically detects and skips UTF-8 BOM (Byte Order Mark) unless `ignoreBOM` is set to `true`.
-//! - **Fatal Mode**: Throws errors on invalid UTF-8 sequences when `fatal` is `true`, otherwise replaces them with the replacement character (U+FFFD).
+//! - **Streaming**: `decode(input, { stream: true })` keeps an incomplete trailing sequence
+//!   for the next call; a call without `stream` flushes it.
+//! - **BOM Handling**: Skips a UTF-8 BOM at the start of a stream unless `ignoreBOM` is `true`.
+//! - **Fatal Mode**: Throws errors on invalid UTF-8 sequences when `fatal` is `true`, otherwise
+//!   replaces each maximal invalid subpart with U+FFFD.
 //!
 //! ## Limitations
 //!
 //! - Only UTF-8 encoding is supported. Other encodings will result in a `TypeError`.
-//! - The `stream` option in `decode` is currently ignored.
+
+use std::cell::{Cell, RefCell};
 
 use rong::{function::Optional, *};
 
@@ -30,6 +34,11 @@ pub struct TextDecoder {
     fatal: bool,
     /// Whether to ignore the UTF-8 BOM (Byte Order Mark).
     ignore_bom: bool,
+    /// Bytes of an incomplete sequence held back by a streaming call.
+    pending: RefCell<Vec<u8>>,
+    bom_seen: Cell<bool>,
+    /// The previous call streamed, so this one continues its stream.
+    do_not_flush: Cell<bool>,
 }
 
 #[js_class]
@@ -78,6 +87,9 @@ impl TextDecoder {
             encoding: "utf-8",
             fatal: opts.fatal,
             ignore_bom: opts.ignore_bom,
+            pending: RefCell::new(Vec::new()),
+            bom_seen: Cell::new(false),
+            do_not_flush: Cell::new(false),
         })
     }
 
@@ -103,24 +115,18 @@ impl TextDecoder {
     ///
     /// # Arguments
     ///
-    /// * `input` - The input data (`ArrayBuffer` or `TypedArray`).
-    /// * `options` - Decoding options (currently only `stream` is supported, but ignored).
+    /// * `input` - The input data (`ArrayBuffer`, `TypedArray` or `DataView`).
+    /// * `options` - `stream: true` holds back an incomplete trailing sequence for the next call.
     ///
     /// # Errors
     ///
     /// Returns a `TypeError` if the input is invalid or if an invalid UTF-8 sequence is encountered in fatal mode.
     #[js_method]
-    fn decode(&self, input: Optional<JSObject>, options: Optional<JSObject>) -> JSResult<String> {
-        // Handle stream option
-        let mut _stream = false;
-        if let Some(options) = options.0
-            && let Ok(stream) = options.get::<_, bool>("stream")
-        {
-            _stream = stream;
-        }
+    fn decode(&self, input: Optional<JSObject>, options: Optional<JSValue>) -> JSResult<String> {
+        let stream = dictionary_flag(options.0.as_ref(), "stream")?;
 
         // Get the bytes from input
-        let bytes = if let Some(input) = input.0 {
+        let input = if let Some(input) = input.0 {
             if let Some(typed_array) = AnyJSTypedArray::from_object(input.clone()) {
                 // Get bytes from TypedArray
                 if let Some(bytes) = typed_array.as_bytes() {
@@ -132,13 +138,15 @@ impl TextDecoder {
                             .into(),
                     );
                 }
-            } else if let Some(buffer) = JSArrayBuffer::from_object(input) {
+            } else if let Some(buffer) = JSArrayBuffer::from_object(input.clone()) {
                 // Get bytes from ArrayBuffer
                 buffer.as_bytes().to_vec()
+            } else if let Some(bytes) = data_view_bytes(&input)? {
+                bytes
             } else {
                 return Err(HostError::new(
                     rong::error::E_INVALID_ARG,
-                    "Input must be an ArrayBuffer or TypedArray",
+                    "Input must be an ArrayBuffer or ArrayBufferView",
                 )
                 .with_name("TypeError")
                 .into());
@@ -147,35 +155,161 @@ impl TextDecoder {
             Vec::new() // Empty input returns empty byte vector
         };
 
-        // Handle BOM if present and not ignored
-        let start =
-            if !self.ignore_bom && bytes.len() >= 3 && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                3
-            } else {
-                0
-            };
+        if !self.do_not_flush.get() {
+            self.pending.borrow_mut().clear();
+            self.bom_seen.set(false);
+        }
+        self.do_not_flush.set(stream);
 
-        // Decode bytes to string
-        match String::from_utf8(bytes[start..].to_vec()) {
-            Ok(text) => Ok(text),
-            Err(e) => {
-                if self.fatal {
-                    Err(HostError::new(
-                        rong::error::E_INVALID_ARG,
-                        format!("Invalid UTF-8 sequence: {}", e),
-                    )
-                    .with_name("TypeError")
-                    .into())
-                } else {
-                    // Replace invalid sequences with replacement character (U+FFFD)
-                    Ok(String::from_utf8_lossy(&bytes[start..]).into_owned())
+        let mut bytes = std::mem::take(&mut *self.pending.borrow_mut());
+        bytes.extend_from_slice(&input);
+
+        // A fatal error leaves the stream as it is, as the standard does: the
+        // bytes after the error stay queued and the BOM state is kept.
+        let (mut text, rest) = match decode_utf8(&bytes, stream, self.fatal) {
+            Ok(decoded) => decoded,
+            Err(unread) => {
+                *self.pending.borrow_mut() = unread;
+                return Err(HostError::new(
+                    rong::error::E_INVALID_DATA,
+                    "The encoded data was not valid utf-8",
+                )
+                .with_name("TypeError")
+                .into());
+            }
+        };
+        *self.pending.borrow_mut() = rest;
+
+        // The BOM is the stream's first code point, so it is judged only once
+        // a code point has been decoded.
+        if !self.ignore_bom && !self.bom_seen.get() && !text.is_empty() {
+            self.bom_seen.set(true);
+            if text.starts_with('\u{FEFF}') {
+                text.drain(..'\u{FEFF}'.len_utf8());
+            }
+        }
+        Ok(text)
+    }
+}
+
+/// UTF-8 decodes `bytes`, replacing each maximal invalid subpart with U+FFFD.
+/// When `fatal`, the first invalid subpart is an error carrying the bytes after
+/// it. When `stream`, an incomplete sequence at the end is returned undecoded.
+fn decode_utf8(bytes: &[u8], stream: bool, fatal: bool) -> Result<(String, Vec<u8>), Vec<u8>> {
+    let mut text = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                text.push_str(valid);
+                return Ok((text, Vec::new()));
+            }
+            Err(error) => {
+                let (valid, after) = rest.split_at(error.valid_up_to());
+                // SAFETY: `from_utf8` validated the bytes up to `valid_up_to`.
+                text.push_str(unsafe { std::str::from_utf8_unchecked(valid) });
+                match error.error_len() {
+                    Some(len) => {
+                        if fatal {
+                            return Err(after[len..].to_vec());
+                        }
+                        text.push('\u{FFFD}');
+                        rest = &after[len..];
+                    }
+                    None if stream => return Ok((text, after.to_vec())),
+                    None => {
+                        if fatal {
+                            return Err(Vec::new());
+                        }
+                        text.push('\u{FFFD}');
+                        return Ok((text, Vec::new()));
+                    }
                 }
             }
         }
     }
 }
 
+/// Reads a boolean member of an options dictionary with ToBoolean; `null`
+/// and `undefined` are an empty dictionary.
+fn dictionary_flag(options: Option<&JSValue>, name: &str) -> JSResult<bool> {
+    let Some(options) = options.filter(|value| !value.is_null()) else {
+        return Ok(false);
+    };
+    let Some(options) = options.clone().into_object() else {
+        return Err(HostError::new(
+            rong::error::E_INVALID_ARG,
+            "The options argument must be an object",
+        )
+        .with_name("TypeError")
+        .into());
+    };
+    // A missing member reads as undefined, which ToBoolean makes false.
+    Ok(options
+        .get_opt::<_, JSValue>(name)?
+        .is_some_and(|value| to_boolean(&value)))
+}
+
+fn to_boolean(value: &JSValue) -> bool {
+    match value.type_of() {
+        JSValueType::Undefined | JSValueType::Null => false,
+        JSValueType::Boolean => value.clone().to_rust::<bool>().unwrap_or(false),
+        JSValueType::Number => value
+            .clone()
+            .to_rust::<f64>()
+            .is_ok_and(|n| n != 0.0 && !n.is_nan()),
+        JSValueType::String => value
+            .clone()
+            .to_rust::<String>()
+            .is_ok_and(|s| !s.is_empty()),
+        JSValueType::BigInt => value.to_string_coerced().is_ok_and(|s| s != "0"),
+        _ => true,
+    }
+}
+
+/// `DataView` getters captured before application code runs, so a shadowed
+/// property cannot misreport the view.
+struct DataViewAccess {
+    buffer: JSFunc,
+    offset: JSFunc,
+    length: JSFunc,
+}
+
+/// The bytes a `DataView` covers; `None` when `object` is not a `DataView`.
+fn data_view_bytes(object: &JSObject) -> JSResult<Option<Vec<u8>>> {
+    let ctx = object.context();
+    let Some(access) = ctx.get_state::<DataViewAccess>() else {
+        return Ok(None);
+    };
+    let Ok(buffer) = access.buffer.call::<_, JSObject>(Some(object.clone()), ()) else {
+        return Ok(None);
+    };
+    let Some(buffer) = JSArrayBuffer::from_object(buffer) else {
+        return Ok(None);
+    };
+    let offset = access.offset.call::<_, f64>(Some(object.clone()), ())? as usize;
+    let length = access.length.call::<_, f64>(Some(object.clone()), ())? as usize;
+    let bytes = offset
+        .checked_add(length)
+        .and_then(|end| buffer.as_slice().get(offset..end))
+        .ok_or_else(|| {
+            HostError::new(rong::error::E_OUT_OF_RANGE, "DataView exceeds its buffer")
+                .with_name("RangeError")
+        })?;
+    Ok(Some(bytes.to_vec()))
+}
+
 pub(crate) fn init(ctx: &JSContext) -> JSResult<()> {
     ctx.register_class::<TextDecoder>()?;
+    if ctx.get_state::<DataViewAccess>().is_none() {
+        let getters: JSArray = ctx.eval(Source::from_bytes(
+            "['buffer', 'byteOffset', 'byteLength'].map(name => Object.getOwnPropertyDescriptor(DataView.prototype, name).get)",
+        ))?;
+        ctx.set_state(DataViewAccess {
+            buffer: getters.get(0)?,
+            offset: getters.get(1)?,
+            length: getters.get(2)?,
+        });
+    }
     Ok(())
 }
