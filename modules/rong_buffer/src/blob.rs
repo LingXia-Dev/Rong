@@ -83,20 +83,14 @@ impl Blob {
 
     /// Returns a promise that resolves with an ArrayBuffer containing the blob's data
     #[js_method(rename = "arrayBuffer")]
-    pub(crate) async fn array_buffer(&self, ctx: JSContext) -> JSResult<JSArrayBuffer> {
-        JSArrayBuffer::from_bytes(&ctx, self.data.as_ref())
+    pub(crate) fn array_buffer(&self, ctx: JSContext) -> JSResult<Promise> {
+        Promise::settled(&ctx, JSArrayBuffer::from_bytes(&ctx, self.data.as_ref()))
     }
 
     /// Returns a promise that resolves with a text representation of the blob's data
     #[js_method]
-    pub(crate) async fn text(&self) -> JSResult<String> {
-        String::from_utf8(self.data.to_vec()).map_err(|e| {
-            HostError::new(
-                rong::error::E_INVALID_DATA,
-                format!("Invalid UTF-8 sequence: {}", e),
-            )
-            .into()
-        })
+    pub(crate) fn text(&self, ctx: JSContext) -> JSResult<Promise> {
+        Promise::settled(&ctx, self.decode_text())
     }
 
     /// Returns a new Blob containing a subset of this blob's data
@@ -149,9 +143,22 @@ impl Blob {
 
     /// Returns a promise that resolves with a Uint8Array containing the blob's data
     #[js_method]
-    pub(crate) async fn bytes(&self, ctx: JSContext) -> JSResult<JSTypedArray> {
-        let buffer = JSArrayBuffer::from_bytes(&ctx, self.data.as_ref())?;
-        JSTypedArray::<u8>::from_array_buffer(&ctx, buffer, 0, None)
+    pub(crate) fn bytes(&self, ctx: JSContext) -> JSResult<Promise> {
+        let bytes = JSArrayBuffer::from_bytes(&ctx, self.data.as_ref())
+            .and_then(|buffer| JSTypedArray::<u8>::from_array_buffer(&ctx, buffer, 0, None));
+        Promise::settled(&ctx, bytes)
+    }
+
+    // Reads settle at once: the data is in memory, and a spawned read would
+    // need a task executor that a host pumping its own microtasks lacks.
+    fn decode_text(&self) -> JSResult<String> {
+        String::from_utf8(self.data.to_vec()).map_err(|e| {
+            HostError::new(
+                rong::error::E_INVALID_DATA,
+                format!("Invalid UTF-8 sequence: {}", e),
+            )
+            .into()
+        })
     }
 }
 

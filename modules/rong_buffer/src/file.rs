@@ -118,17 +118,17 @@ impl File {
     }
 
     #[js_method]
-    async fn text(&self) -> JSResult<String> {
-        self.blob.text().await
+    fn text(&self, ctx: JSContext) -> JSResult<Promise> {
+        self.blob.text(ctx)
     }
 
     #[js_method(rename = "arrayBuffer")]
-    async fn array_buffer(&self, ctx: JSContext) -> JSResult<JSArrayBuffer> {
-        self.blob.array_buffer(ctx).await
+    fn array_buffer(&self, ctx: JSContext) -> JSResult<Promise> {
+        self.blob.array_buffer(ctx)
     }
 
     #[js_method]
-    async fn bytes(&self, ctx: JSContext) -> JSResult<JSTypedArray> {
-        self.blob.bytes(ctx).await
+    fn bytes(&self, ctx: JSContext) -> JSResult<Promise> {
+        self.blob.bytes(ctx)
     }
 }

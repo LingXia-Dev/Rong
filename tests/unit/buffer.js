@@ -87,6 +87,46 @@ describe("Buffer", () => {
       const text = await blob.text();
       assert.equal(text, "Hello World");
     });
+
+    test("should return bytes as a Uint8Array", async () => {
+      const bytes = await new Blob(["Hi", new Uint8Array([0, 255])]).bytes();
+      assert(bytes instanceof Uint8Array);
+      assert.equal(Array.from(bytes).join(), "72,105,0,255");
+    });
+
+    test("should read only the sliced range", async () => {
+      const slice = new Blob(["Hello, World!"]).slice(7, -1);
+      assert.equal(await slice.text(), "World");
+      const bytes = await slice.bytes();
+      assert.equal(Array.from(bytes).join(), "87,111,114,108,100");
+      assert.equal((await slice.arrayBuffer()).byteLength, 5);
+    });
+
+    test("should reject text() on invalid UTF-8", async () => {
+      const read = new Blob([new Uint8Array([0x48, 0xff, 0xfe])]).text();
+      assert(read instanceof Promise);
+      let error;
+      try {
+        await read;
+      } catch (e) {
+        error = e;
+      }
+      assert(error instanceof Error, "text() should reject");
+      assert.equal(error.code, "E_INVALID_DATA");
+    });
+
+    test("should settle reads asynchronously", async () => {
+      const blob = new Blob(["abc"]);
+      for (const read of ["text", "arrayBuffer", "bytes"]) {
+        let settled = false;
+        const promise = blob[read]().then(() => {
+          settled = true;
+        });
+        assert(!settled, `${read}() must not run its reactions synchronously`);
+        await promise;
+        assert(settled, `${read}() should settle`);
+      }
+    });
   });
 
   describe("File", () => {
@@ -143,6 +183,37 @@ describe("Buffer", () => {
       const file = new File(["Hello"], "test.txt");
       const text = await file.text();
       assert.equal(text, "Hello");
+    });
+
+    test("should read arrayBuffer and bytes", async () => {
+      const file = new File([new Uint8Array([1, 2, 3])], "data.bin");
+      const buffer = await file.arrayBuffer();
+      assert(buffer instanceof ArrayBuffer);
+      await assertArrayBufferEquals(
+        buffer,
+        new Uint8Array([1, 2, 3]).buffer,
+        "File.arrayBuffer content should match",
+      );
+      const bytes = await file.bytes();
+      assert(bytes instanceof Uint8Array);
+      assert.equal(Array.from(bytes).join(), "1,2,3");
+    });
+
+    test("should reject text() on invalid UTF-8", async () => {
+      const file = new File([new Uint8Array([0xc3])], "bad.txt");
+      let error;
+      try {
+        await file.text();
+      } catch (e) {
+        error = e;
+      }
+      assert(error instanceof Error, "text() should reject");
+      assert.equal(error.code, "E_INVALID_DATA");
+    });
+
+    test("should read a slice of a file", async () => {
+      const file = new File(["Hello, World!"], "test.txt");
+      assert.equal(await file.slice(0, 5).text(), "Hello");
     });
 
     test("should handle multiple parts", async () => {
