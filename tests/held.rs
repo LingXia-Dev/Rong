@@ -294,6 +294,12 @@ mod released {
         );
     }
 
+    /// No host object but the harness's own probe.
+    #[test]
+    fn nothing_at_all() {
+        rong_test::context_release::assert_released("nothing at all", |_| Ok(()), "");
+    }
+
     #[test]
     fn a_holder_that_holds_nothing() {
         case("holder, nothing held", "");

@@ -314,7 +314,12 @@ impl Response {
             Some(BodyKind::JS(body)) => {
                 // Materialize JS body into a one-shot stream
                 let (tx, rx) = mpsc::channel::<Result<Bytes, String>>(1);
-                let body_clone = body.clone();
+                // A hold of the task's own: the stream is often all that is
+                // kept of the response (`new Response(text).body`), and the
+                // response's hold on the body goes with the response.
+                let Ok(body_clone) = body.duplicate(&ctx) else {
+                    return None;
+                };
                 let body_ctx = ctx.clone();
                 ctx.spawn_task(async move {
                     match body_clone.bytes(&body_ctx).await {
