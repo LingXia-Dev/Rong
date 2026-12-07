@@ -264,49 +264,8 @@ fn to_boolean(value: &JSValue) -> bool {
     }
 }
 
-/// `DataView` getters captured before application code runs, so a shadowed
-/// property cannot misreport the view.
-struct DataViewAccess {
-    buffer: JSFunc,
-    offset: JSFunc,
-    length: JSFunc,
-}
-
-/// The bytes a `DataView` covers; `None` when `object` is not a `DataView`.
-fn data_view_bytes(object: &JSObject) -> JSResult<Option<Vec<u8>>> {
-    let ctx = object.context();
-    let Some(access) = ctx.get_state::<DataViewAccess>() else {
-        return Ok(None);
-    };
-    let Ok(buffer) = access.buffer.call::<_, JSObject>(Some(object.clone()), ()) else {
-        return Ok(None);
-    };
-    let Some(buffer) = JSArrayBuffer::from_object(buffer) else {
-        return Ok(None);
-    };
-    let offset = access.offset.call::<_, f64>(Some(object.clone()), ())? as usize;
-    let length = access.length.call::<_, f64>(Some(object.clone()), ())? as usize;
-    let bytes = offset
-        .checked_add(length)
-        .and_then(|end| buffer.as_slice().get(offset..end))
-        .ok_or_else(|| {
-            HostError::new(rong::error::E_OUT_OF_RANGE, "DataView exceeds its buffer")
-                .with_name("RangeError")
-        })?;
-    Ok(Some(bytes.to_vec()))
-}
-
 pub(crate) fn init(ctx: &JSContext) -> JSResult<()> {
     ctx.register_class::<TextDecoder>()?;
-    if ctx.get_state::<DataViewAccess>().is_none() {
-        let getters: JSArray = ctx.eval(Source::from_bytes(
-            "['buffer', 'byteOffset', 'byteLength'].map(name => Object.getOwnPropertyDescriptor(DataView.prototype, name).get)",
-        ))?;
-        ctx.set_state(DataViewAccess {
-            buffer: getters.get(0)?,
-            offset: getters.get(1)?,
-            length: getters.get(2)?,
-        });
-    }
+    install_data_view_access(ctx)?;
     Ok(())
 }

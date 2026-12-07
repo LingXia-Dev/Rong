@@ -34,6 +34,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   on the engine's UTF-8 output; `TextEncoder`, `btoa` and every host API
   taking a string see the fixed value. JavaScriptCore and JSVM now read
   UTF-16 code units.
+- New `install_data_view_access(ctx)` and `data_view_bytes(&object)`: the
+  bytes a `DataView` covers, read through `DataView.prototype` getters
+  captured at module init. `rong_encoding` and `rong_crypto` share it instead
+  of keeping their own copies.
+- `rong_crypto`: a `DataView` whose `buffer` getter does not give an
+  `ArrayBuffer` now throws the generic "must be an ArrayBuffer or an
+  ArrayBufferView" `TypeError` instead of a DataView-specific one.
 
 ### Blob reads
 

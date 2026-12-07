@@ -30,6 +30,9 @@ pub use bytes::*;
 mod typed_array;
 pub use typed_array::*;
 
+mod data_view;
+pub use data_view::{data_view_bytes, install_data_view_access};
+
 pub(crate) mod function;
 pub use function::*;
 
