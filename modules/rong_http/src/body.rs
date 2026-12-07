@@ -301,15 +301,21 @@ impl HttpBody {
 
     // Convert body to text
     pub async fn text(&self, ctx: &JSContext) -> JSResult<String> {
-        // For most cases, we can just convert bytes to UTF-8 string
         let (bytes, _) = self.to_bytes(ctx).await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(utf8_decode(&bytes))
     }
 
     // Convert body to bytes
     pub async fn bytes(&self, ctx: &JSContext) -> JSResult<Bytes> {
         Ok(self.to_bytes(ctx).await?.0)
     }
+}
+
+/// Encoding's "UTF-8 decode", which body text and JSON use: drop a leading
+/// BOM, replace invalid bytes with U+FFFD.
+pub(crate) fn utf8_decode(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 // Decompress bytes based on content-encoding header

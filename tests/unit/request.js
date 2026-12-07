@@ -195,6 +195,28 @@ describe("Request", () => {
         expect(result).toBe(text);
       });
 
+      test("should strip a leading BOM and replace invalid bytes", async () => {
+        const request = new Request("https://example.com", {
+          method: "POST",
+          body: new Uint8Array([0xef, 0xbb, 0xbf, 0x41, 0xc3]),
+        });
+        expect(await request.text()).toBe("A\uFFFD");
+
+        const json = new Request("https://example.com", {
+          method: "POST",
+          body: new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode('{"ok":1}')]),
+        });
+        expect((await json.json()).ok).toBe(1);
+      });
+
+      test("should strip a BOM written as U+FEFF in a string body", async () => {
+        const request = new Request("https://example.com", {
+          method: "POST",
+          body: "\uFEFFhi",
+        });
+        expect(await request.text()).toBe("hi");
+      });
+
       test("should convert other body values to strings", async () => {
         const request = new Request("https://example.com", {
           method: "POST",
