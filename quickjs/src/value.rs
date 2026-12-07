@@ -388,6 +388,32 @@ impl_js_converter!(
     }
 );
 
+/// QuickJS writes WTF-8: a lone surrogate becomes the 3-byte encoding of its
+/// code point. A USVString has one U+FFFD for each lone surrogate instead.
+fn wtf8_to_string(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                text.push_str(valid);
+                return text;
+            }
+            Err(error) => {
+                let (valid, after) = rest.split_at(error.valid_up_to());
+                // SAFETY: `from_utf8` validated the bytes up to `valid_up_to`.
+                text.push_str(unsafe { std::str::from_utf8_unchecked(valid) });
+                text.push('\u{FFFD}');
+                let skip = match after {
+                    [0xED, 0xA0..=0xBF, 0x80..=0xBF, ..] => 3,
+                    _ => error.error_len().unwrap_or(after.len()),
+                };
+                rest = &after[skip..];
+            }
+        }
+    }
+}
+
 impl_js_converter!(
     QJSValue,
     &str,
@@ -407,7 +433,7 @@ impl_js_converter!(
 
         // Use from_raw_parts to get the complete string including null characters
         let slice = slice::from_raw_parts(ptr as *const u8, len);
-        *result = String::from_utf8_lossy(slice).into_owned();
+        *result = wtf8_to_string(slice);
 
         qjs::JS_FreeCString(ctx, ptr);
         0

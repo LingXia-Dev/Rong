@@ -336,3 +336,32 @@ fn coerced_string_fails_when_to_string_throws() {
         Ok(())
     });
 }
+
+// A JS string reaches Rust as a USVString: one U+FFFD per lone surrogate,
+// pairs kept, on every engine.
+#[test]
+fn lone_surrogates_become_one_replacement_each() {
+    run(|ctx| {
+        let cases = [
+            (r#""a\ud800b\udc00c""#, "a\u{FFFD}b\u{FFFD}c"),
+            (r#""\udc00\ud800""#, "\u{FFFD}\u{FFFD}"),
+            (r#""é\ud800""#, "é\u{FFFD}"),
+            (r#""\ud83d\ude00\ud83d""#, "\u{1F600}\u{FFFD}"),
+            (
+                r#""an ascii prefix long enough to matter\udfffé中""#,
+                "an ascii prefix long enough to matter\u{FFFD}é中",
+            ),
+            (
+                r#""\ud800x\udbffyy\udc00z\udfff""#,
+                "\u{FFFD}x\u{FFFD}yy\u{FFFD}z\u{FFFD}",
+            ),
+            (r#""plain ascii""#, "plain ascii"),
+            (r#""a\u0000b""#, "a\0b"),
+        ];
+        for (source, expected) in cases {
+            let text: String = ctx.eval(Source::from_bytes(source))?;
+            assert_eq!(text, expected, "converting {source}");
+        }
+        Ok(())
+    });
+}

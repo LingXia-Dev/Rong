@@ -28,6 +28,12 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   standard: a leading BOM is dropped and invalid UTF-8 becomes U+FFFD; they
   rejected with `E_INVALID_DATA`.
 - `Request` and `Response` `text()` and `json()` drop a leading UTF-8 BOM.
+- A JS string converted to a Rust `String` is a USVString on every engine:
+  each lone surrogate becomes one U+FFFD and pairs are kept. QuickJS gave
+  three U+FFFD, JavaScriptCore could fail the conversion, and JSVM depended
+  on the engine's UTF-8 output; `TextEncoder`, `btoa` and every host API
+  taking a string see the fixed value. JavaScriptCore and JSVM now read
+  UTF-16 code units.
 
 ### Blob reads
 
