@@ -168,6 +168,31 @@ where
         Ok(promise)
     }
 
+    /// Creates a Promise already settled with `result`: fulfilled with the
+    /// value, or rejected with the error as JS would catch it.
+    ///
+    /// Unlike [`Promise::from_future`] this spawns nothing, so it works in a
+    /// context without a task executor and a task scope's cancellation never
+    /// leaves it pending. Reactions still run as microtasks.
+    pub fn settled<T>(ctx: &JSContext<V::Context>, result: JSResult<T>) -> JSResult<Promise<V>>
+    where
+        T: IntoJSValue<V>,
+        V: crate::JSArrayOps,
+        V::Context: JSErrorFactory,
+    {
+        let (promise, resolve, reject) = ctx.promise()?;
+        let (settle, arg) = match result {
+            Ok(value) => (
+                resolve,
+                <T as IntoJSValue<V>>::into_js_value(value, ctx).into_value(),
+            ),
+            Err(err) => (reject, err.into_catch_value(ctx).into_value()),
+        };
+        let this = V::create_undefined(ctx.as_ref());
+        let _ = ctx.as_ref().call(settle.as_value(), this, &[arg]);
+        Ok(promise)
+    }
+
     /// Returns the `then` method of the Promise.
     ///
     /// This method is used to attach callbacks that will be called when the Promise is resolved.

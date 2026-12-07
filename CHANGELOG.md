@@ -6,6 +6,15 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Blob reads
+
+- `Blob` and `File` `text()`, `arrayBuffer()` and `bytes()` return an
+  already-settled Promise instead of spawning a task, so they work in a host
+  without a task executor; reactions still run as microtasks, now in the
+  current microtask checkpoint rather than after the next task.
+- New `Promise::settled(ctx, result)`: a Promise fulfilled or rejected with a
+  result already in hand, spawning nothing.
+
 ### Host-held values
 
 - A JS value a host object kept from Rust (a listener, a signal's reason, a
