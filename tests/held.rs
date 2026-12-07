@@ -2,6 +2,7 @@
 //! owner, or the owner's context, alive itself.
 
 use rong_macro::js_class;
+use rong_test::context_release::collect;
 use rong_test::*;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,11 +53,6 @@ impl JSClass<JSEngineValue> for Holder {
         )?;
         Ok(())
     }
-}
-
-fn collect(runtime: &JSRuntime) {
-    runtime.run_gc();
-    let _ = runtime.run_engine_timers();
 }
 
 fn collect_until(runtime: &JSRuntime, what: &str, done: impl Fn() -> bool) {

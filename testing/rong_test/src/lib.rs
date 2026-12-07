@@ -205,41 +205,53 @@ pub mod context_release {
     /// Panics with `label` when the global outlives the deadline. `script`
     /// should keep what it tests reachable from the global, as module-scope
     /// code does.
+    ///
+    /// JavaScriptCore scans the stack conservatively, from the collecting
+    /// frame up. Every frame that touches the context lies below this one and
+    /// is gone before the first collection, the frames above hold none of its
+    /// values, and the stack below is zeroed before each collection, so no
+    /// stale copy keeps the context. Rounds are still needed where the engine
+    /// collects only from its timers or the context's tasks take time to end.
     pub fn assert_released<S>(label: &str, setup: S, script: &str)
     where
-        S: FnOnce(&JSContext) -> JSResult<()> + 'static,
+        S: FnOnce(&JSContext) -> JSResult<()>,
     {
-        on_local_set(async {
-            let runtime = RongJS::runtime();
-            let released = Arc::new(AtomicBool::new(false));
-            // A task of its own, so the context's handles live in a future on
-            // the heap, freed when it ends: JavaScriptCore scans the stack
-            // conservatively, and this loop's frame would otherwise keep
-            // stale copies of them.
-            let task_runtime = runtime.clone();
-            let task_released = released.clone();
-            let script = script.to_owned();
-            tokio::task::spawn_local(async move {
-                open_and_drop(&task_runtime, task_released, setup, &script).await;
-            })
-            .await
-            .expect("the context task completes");
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime starts");
+        // Module code spawns tasks on the thread's local set, as on Rong's workers.
+        let local = tokio::task::LocalSet::new();
+        let runtime = RongJS::runtime();
+        let released = Arc::new(AtomicBool::new(false));
+        open_and_drop(&executor, &local, &runtime, released.clone(), setup, script);
 
+        let started = Instant::now();
+        let mut rounds = 0u32;
+        while !released.load(Ordering::SeqCst) {
+            assert!(
+                started.elapsed() < DEADLINE,
+                "{label}: the context was never released ({rounds} collections)"
+            );
+            rounds += 1;
             // Tasks the context started run meanwhile: one that keeps a value
             // of the context alive keeps the context too.
-            let started = Instant::now();
-            while !released.load(Ordering::SeqCst) {
-                assert!(
-                    started.elapsed() < DEADLINE,
-                    "{label}: the context was never released"
-                );
-                // Apple's system JavaScriptCore keeps the global it ran last
-                // until another one runs.
-                run_in_a_passing_context(&runtime);
-                collect(&runtime);
-                tokio::time::sleep(POLL).await;
-            }
-        });
+            run_tasks_for(&executor, &local, POLL);
+            // Apple's system JavaScriptCore keeps the global it ran last
+            // until another one runs.
+            run_in_a_passing_context(&runtime);
+            collect(&runtime);
+        }
+    }
+
+    #[inline(never)]
+    fn run_tasks_for(
+        executor: &tokio::runtime::Runtime,
+        local: &tokio::task::LocalSet,
+        time: Duration,
+    ) {
+        // The sleep registers its timer when made, so make it inside the runtime.
+        local.block_on(executor, async move { tokio::time::sleep(time).await });
     }
 
     #[inline(never)]
@@ -248,13 +260,55 @@ pub mod context_release {
         let _ = ctx.eval::<()>(Source::from_bytes("void 0"));
     }
 
+    /// Stack zeroed below the caller before a collection: deeper than the
+    /// collection's own call chain, whose uninitialised slots the scan reads.
+    const SCRUB_BYTES: usize = 512 * 1024;
+
+    /// Zeroes the stack below the caller, so the collection that follows
+    /// finds no stale copy of a value a returned frame held.
+    #[inline(never)]
+    pub fn scrub_stack() {
+        let mut area = [0u8; SCRUB_BYTES];
+        std::hint::black_box(&mut area);
+    }
+
+    /// Room left between the caller and the frames of `f`.
+    const GAP_BYTES: usize = 64 * 1024;
+
+    /// Runs `f` at least `GAP_BYTES` below the caller, so a sibling call made
+    /// later from the same depth, such as a task polled after `f`'s task, stays
+    /// above every frame `f` used and a [`scrub_stack`] from it clears them.
+    #[inline(never)]
+    pub fn in_deep_frames<R>(f: impl FnOnce() -> R) -> R {
+        let gap = [0u8; GAP_BYTES];
+        std::hint::black_box(&gap);
+        let result = f();
+        std::hint::black_box(&gap);
+        result
+    }
+
+    /// Zeroes the stack below the caller, then runs a full collection and the
+    /// engine's timers. Inlined, so the zeroing starts at the caller's frame
+    /// and no frame of this function sits between it and the collection.
+    #[inline(always)]
+    pub fn collect(runtime: &JSRuntime) {
+        scrub_stack();
+        collect_now(runtime);
+    }
+
+    #[inline(never)]
+    fn collect_now(runtime: &JSRuntime) {
+        runtime.run_gc();
+        let _ = runtime.run_engine_timers();
+    }
+
     /// Module code spawns tasks on the thread's local set, as on Rong's workers.
     fn on_local_set<F: std::future::Future<Output = ()>>(future: F) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("tokio runtime starts");
-        tokio::task::LocalSet::new().block_on(&runtime, future);
+        tokio::task::LocalSet::new().block_on(&executor, future);
     }
 
     /// Runs `script` `rounds` times in one context, then checks the heap stays
@@ -294,19 +348,25 @@ pub mod context_release {
         }
     }
 
-    fn collect(runtime: &JSRuntime) {
-        runtime.run_gc();
-        let _ = runtime.run_engine_timers();
-    }
-
-    /// A script's promise is awaited, so it can hold what it made
-    /// asynchronously.
-    async fn open_and_drop<S>(
+    /// Opens the context and runs the script below the caller, in frames
+    /// that are gone when it returns. A script's promise is awaited, so it can
+    /// hold what it made asynchronously.
+    #[inline(never)]
+    fn open_and_drop<S>(
+        executor: &tokio::runtime::Runtime,
+        local: &tokio::task::LocalSet,
         runtime: &JSRuntime,
         released: Arc<AtomicBool>,
         setup: S,
         script: &str,
     ) where
+        S: FnOnce(&JSContext) -> JSResult<()>,
+    {
+        local.block_on(executor, run_script(runtime, released, setup, script));
+    }
+
+    async fn run_script<S>(runtime: &JSRuntime, released: Arc<AtomicBool>, setup: S, script: &str)
+    where
         S: FnOnce(&JSContext) -> JSResult<()>,
     {
         let ctx = runtime.context();
