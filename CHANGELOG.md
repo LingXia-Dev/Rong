@@ -19,6 +19,12 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   U+FFFD (`TypeError` when `fatal`). The BOM is skipped only at the start of
   a stream: behaviour change for a decoder reused across calls. `decode`
   also accepts a `DataView`.
+- `TextDecoder` decodes every encoding of the Encoding standard (GBK,
+  gb18030, Big5, Shift_JIS, EUC-KR, EUC-JP, ISO-2022-JP, the single-byte
+  encodings, UTF-16LE/BE, x-user-defined) through `encoding_rs`; labels and
+  `encoding` names follow the standard. Size: `encoding_rs` brings its CJK
+  decode tables, a few hundred KB of binary, in every build with
+  `rong_encoding`.
 - `TextDecoder` accepts every UTF-8 label after trimming whitespace and
   throws `RangeError` for any other label, including `""` (it threw
   `TypeError` and accepted `""`). `fatal`, `ignoreBOM` and `stream` are

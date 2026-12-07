@@ -19,6 +19,7 @@ features = ["quickjs"]
 [dependencies]
 rong = { workspace = true }
 base64 = "0.23.1"
+encoding_rs = "0.8.44"
 
 [features]
 # Forward JS engine features to the main rong crate

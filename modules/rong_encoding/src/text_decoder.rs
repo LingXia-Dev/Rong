@@ -1,47 +1,36 @@
 //! # TextDecoder Implementation
 //!
-//! This module provides a Rust implementation of the JavaScript `TextDecoder` interface,
-//! as defined by the [Encoding Standard](https://encoding.spec.whatwg.org/).
+//! The JavaScript `TextDecoder` interface of the
+//! [Encoding Standard](https://encoding.spec.whatwg.org/), decoding through
+//! `encoding_rs`.
 //!
-//! ## Features
-//!
-//! - **UTF-8 Support**: Currently only UTF-8 encoding is supported.
-//! - **Streaming**: `decode(input, { stream: true })` keeps an incomplete trailing sequence
-//!   for the next call; a call without `stream` flushes it.
-//! - **BOM Handling**: Skips a UTF-8 BOM at the start of a stream unless `ignoreBOM` is `true`.
-//! - **Fatal Mode**: Throws errors on invalid UTF-8 sequences when `fatal` is `true`, otherwise
-//!   replaces each maximal invalid subpart with U+FFFD.
-//!
-//! ## Limitations
-//!
-//! - Only UTF-8 encoding is supported. Other labels throw a `RangeError`.
+//! - **Encodings**: every encoding of the standard. Unknown labels, and the
+//!   labels of `replacement`, throw a `RangeError`.
+//! - **Streaming**: `decode(input, { stream: true })` keeps an incomplete
+//!   trailing sequence for the next call; a call without `stream` flushes it.
+//! - **BOM**: the encoding's own BOM is skipped at the start of a stream
+//!   unless `ignoreBOM` is `true`.
+//! - **Fatal**: invalid input throws a `TypeError` when `fatal` is `true`;
+//!   otherwise it is replaced with U+FFFD.
 
-use std::cell::{Cell, RefCell};
+use std::{cell::RefCell, rc::Rc};
 
+use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoding};
 use rong::{function::Optional, *};
-
-/// The labels the Encoding standard maps to UTF-8.
-const UTF8_LABELS: &[&str] = &[
-    "unicode-1-1-utf-8",
-    "unicode11utf8",
-    "unicode20utf8",
-    "utf-8",
-    "utf8",
-    "x-unicode20utf8",
-];
 
 #[js_class]
 pub struct TextDecoder {
-    encoding: &'static str,
-    /// Whether to throw errors on invalid UTF-8 sequences.
+    encoding: &'static Encoding,
+    /// Whether to throw errors on invalid input.
     fatal: bool,
-    /// Whether to ignore the UTF-8 BOM (Byte Order Mark).
+    /// Whether to keep a BOM at the start of the stream.
     ignore_bom: bool,
-    /// Bytes of an incomplete sequence held back by a streaming call.
-    pending: RefCell<Vec<u8>>,
-    bom_seen: Cell<bool>,
-    /// The previous call streamed, so this one continues its stream.
-    do_not_flush: Cell<bool>,
+    /// The decoder of a stream in progress: set by a streaming call, dropped
+    /// by a call without `stream`.
+    // Shared: a js_class is Clone, and every clone stands for the same JS object.
+    decoder: Rc<RefCell<Option<Decoder>>>,
+    /// Input after a fatal error in a streaming call, decoded by the next call.
+    unread: Rc<RefCell<Vec<u8>>>,
 }
 
 #[js_class]
@@ -50,50 +39,47 @@ impl TextDecoder {
     ///
     /// # Arguments
     ///
-    /// * `label` - The encoding label; only the UTF-8 labels are supported.
+    /// * `label` - An encoding label of the Encoding standard; UTF-8 by default.
     /// * `options` - Configuration options (`fatal` and `ignoreBOM`).
     ///
     /// # Errors
     ///
-    /// Returns a `RangeError` if the label is not a UTF-8 label.
+    /// Returns a `RangeError` for an unknown label or one of `replacement`.
     #[js_method(constructor)]
     fn new(label: Optional<Coerced<String>>, options: Optional<JSValue>) -> JSResult<Self> {
-        if let Some(label) = label.0 {
-            let normalized = label
-                .0
-                .trim_matches(|c| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' '))
-                .to_ascii_lowercase();
-            if !UTF8_LABELS.contains(&normalized.as_str()) {
-                return Err(HostError::new(
-                    rong::error::E_NOT_SUPPORTED,
-                    format!(
-                        "The encoding label provided ('{}') is not supported",
-                        label.0
-                    ),
-                )
-                .with_name("RangeError")
-                .into());
+        let encoding = match label.0 {
+            Some(label) => {
+                Encoding::for_label_no_replacement(label.0.as_bytes()).ok_or_else(|| {
+                    HostError::new(
+                        rong::error::E_NOT_SUPPORTED,
+                        format!(
+                            "The encoding label provided ('{}') is not supported",
+                            label.0
+                        ),
+                    )
+                    .with_name("RangeError")
+                })?
             }
-        }
+            None => encoding_rs::UTF_8,
+        };
 
         let options = options.0.as_ref();
         let fatal = dictionary_flag(options, "fatal")?;
         let ignore_bom = dictionary_flag(options, "ignoreBOM")?;
 
         Ok(Self {
-            encoding: "utf-8",
+            encoding,
             fatal,
             ignore_bom,
-            pending: RefCell::new(Vec::new()),
-            bom_seen: Cell::new(false),
-            do_not_flush: Cell::new(false),
+            decoder: Rc::new(RefCell::new(None)),
+            unread: Rc::new(RefCell::new(Vec::new())),
         })
     }
 
-    /// Gets the encoding used by the decoder.
+    /// The encoding's name, lowercased as the standard requires.
     #[js_method(getter, enumerable)]
     fn encoding(&self) -> String {
-        self.encoding.to_string()
+        self.encoding.name().to_ascii_lowercase()
     }
 
     /// Gets whether the decoder is in fatal mode.
@@ -117,112 +103,144 @@ impl TextDecoder {
     ///
     /// # Errors
     ///
-    /// Returns a `TypeError` if the input is invalid or if an invalid UTF-8 sequence is encountered in fatal mode.
+    /// Returns a `TypeError` if the input is invalid or, in fatal mode, if it is malformed.
     #[js_method]
     fn decode(&self, input: Optional<JSObject>, options: Optional<JSValue>) -> JSResult<String> {
         let stream = dictionary_flag(options.0.as_ref(), "stream")?;
 
-        // Get the bytes from input
-        let input = if let Some(input) = input.0 {
-            if let Some(typed_array) = AnyJSTypedArray::from_object(input.clone()) {
-                // Get bytes from TypedArray
-                if let Some(bytes) = typed_array.as_bytes() {
-                    bytes.to_vec()
-                } else {
-                    return Err(
+        // Borrow the input's bytes: decoding runs no JavaScript, so the buffer
+        // cannot change underneath. A DataView's bytes are copied out.
+        let typed_array: AnyJSTypedArray;
+        let array_buffer: JSArrayBuffer;
+        let view_bytes: Vec<u8>;
+        let input: &[u8] = match input.0 {
+            None => &[],
+            Some(input) => {
+                if let Some(view) = AnyJSTypedArray::from_object(input.clone()) {
+                    typed_array = view;
+                    typed_array.as_bytes().ok_or_else(|| {
                         HostError::new(rong::error::E_INVALID_ARG, "Invalid TypedArray")
                             .with_name("TypeError")
-                            .into(),
-                    );
+                    })?
+                } else if let Some(buffer) = JSArrayBuffer::from_object(input.clone()) {
+                    array_buffer = buffer;
+                    array_buffer.as_bytes()
+                } else if let Some(bytes) = data_view_bytes(&input)? {
+                    view_bytes = bytes;
+                    &view_bytes
+                } else {
+                    return Err(HostError::new(
+                        rong::error::E_INVALID_ARG,
+                        "Input must be an ArrayBuffer or ArrayBufferView",
+                    )
+                    .with_name("TypeError")
+                    .into());
                 }
-            } else if let Some(buffer) = JSArrayBuffer::from_object(input.clone()) {
-                // Get bytes from ArrayBuffer
-                buffer.as_bytes().to_vec()
-            } else if let Some(bytes) = data_view_bytes(&input)? {
-                bytes
+            }
+        };
+
+        let last = !stream;
+        let mut slot = self.decoder.borrow_mut();
+        if slot.is_none() {
+            self.unread.borrow_mut().clear();
+            // A whole valid UTF-8 input decodes as one copy.
+            if last
+                && self.encoding == encoding_rs::UTF_8
+                && let Ok(text) = std::str::from_utf8(self.strip_utf8_bom(input))
+            {
+                return Ok(text.to_owned());
+            }
+        }
+        let decoder = slot.get_or_insert_with(|| {
+            if self.ignore_bom {
+                self.encoding.new_decoder_without_bom_handling()
             } else {
-                return Err(HostError::new(
-                    rong::error::E_INVALID_ARG,
-                    "Input must be an ArrayBuffer or ArrayBufferView",
-                )
-                .with_name("TypeError")
-                .into());
+                self.encoding.new_decoder_with_bom_removal()
             }
+        });
+
+        let mut unread = std::mem::take(&mut *self.unread.borrow_mut());
+        let bytes = if unread.is_empty() {
+            input
         } else {
-            Vec::new() // Empty input returns empty byte vector
+            unread.extend_from_slice(input);
+            unread.as_slice()
         };
 
-        if !self.do_not_flush.get() {
-            self.pending.borrow_mut().clear();
-            self.bom_seen.set(false);
-        }
-        self.do_not_flush.set(stream);
-
-        let mut bytes = std::mem::take(&mut *self.pending.borrow_mut());
-        bytes.extend_from_slice(&input);
-
-        // A fatal error leaves the stream as it is, as the standard does: the
-        // bytes after the error stay queued and the BOM state is kept.
-        let (mut text, rest) = match decode_utf8(&bytes, stream, self.fatal) {
-            Ok(decoded) => decoded,
-            Err(unread) => {
-                *self.pending.borrow_mut() = unread;
-                return Err(HostError::new(
-                    rong::error::E_INVALID_DATA,
-                    "The encoded data was not valid utf-8",
-                )
-                .with_name("TypeError")
-                .into());
-            }
+        let result = if self.fatal {
+            decode_fatal(decoder, bytes, last)
+        } else {
+            Ok(decode_replacing(decoder, bytes, last))
         };
-        *self.pending.borrow_mut() = rest;
-
-        // The BOM is the stream's first code point, so it is judged only once
-        // a code point has been decoded.
-        if !self.ignore_bom && !self.bom_seen.get() && !text.is_empty() {
-            self.bom_seen.set(true);
-            if text.starts_with('\u{FEFF}') {
-                text.drain(..'\u{FEFF}'.len_utf8());
-            }
+        if last {
+            *slot = None;
         }
-        Ok(text)
+        result.map_err(|rest| -> RongJSError {
+            // A fatal error leaves a stream as it is, as the standard does:
+            // the decoder keeps its state and the rest of the input stays
+            // queued. Copying the rest is bounded by what each throwing call got.
+            if !last {
+                *self.unread.borrow_mut() = rest.to_vec();
+            }
+            HostError::new(
+                rong::error::E_INVALID_DATA,
+                format!("The encoded data was not valid {}", self.encoding.name()),
+            )
+            .with_name("TypeError")
+            .into()
+        })
     }
 }
 
-/// UTF-8 decodes `bytes`, replacing each maximal invalid subpart with U+FFFD.
-/// When `fatal`, the first invalid subpart is an error carrying the bytes after
-/// it. When `stream`, an incomplete sequence at the end is returned undecoded.
-fn decode_utf8(bytes: &[u8], stream: bool, fatal: bool) -> Result<(String, Vec<u8>), Vec<u8>> {
-    let mut text = String::with_capacity(bytes.len());
-    let mut rest = bytes;
+impl TextDecoder {
+    fn strip_utf8_bom<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        if self.ignore_bom {
+            bytes
+        } else {
+            bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+        }
+    }
+}
+
+/// Room for decoding `src`: UTF-8 input starts at its own length, since it
+/// grows only by replacements; other encodings take `encoding_rs`'s bound.
+fn initial_capacity(decoder: &Decoder, src: &[u8]) -> usize {
+    if decoder.encoding() == encoding_rs::UTF_8 {
+        src.len() + 16
+    } else {
+        decoder
+            .max_utf8_buffer_length(src.len())
+            .unwrap_or(src.len())
+    }
+}
+
+fn decode_replacing(decoder: &mut Decoder, mut src: &[u8], last: bool) -> String {
+    let mut text = String::with_capacity(initial_capacity(decoder, src));
     loop {
-        match std::str::from_utf8(rest) {
-            Ok(valid) => {
-                text.push_str(valid);
-                return Ok((text, Vec::new()));
-            }
-            Err(error) => {
-                let (valid, after) = rest.split_at(error.valid_up_to());
-                // SAFETY: `from_utf8` validated the bytes up to `valid_up_to`.
-                text.push_str(unsafe { std::str::from_utf8_unchecked(valid) });
-                match error.error_len() {
-                    Some(len) => {
-                        if fatal {
-                            return Err(after[len..].to_vec());
-                        }
-                        text.push('\u{FFFD}');
-                        rest = &after[len..];
-                    }
-                    None if stream => return Ok((text, after.to_vec())),
-                    None => {
-                        if fatal {
-                            return Err(Vec::new());
-                        }
-                        text.push('\u{FFFD}');
-                        return Ok((text, Vec::new()));
-                    }
-                }
-            }
+        let (result, read, _) = decoder.decode_to_string(src, &mut text, last);
+        src = &src[read..];
+        match result {
+            CoderResult::InputEmpty => return text,
+            CoderResult::OutputFull => text.reserve(src.len().max(16)),
+        }
+    }
+}
+
+/// Decodes without replacement; a malformed sequence is an error carrying the
+/// input after it.
+fn decode_fatal<'a>(
+    decoder: &mut Decoder,
+    mut src: &'a [u8],
+    last: bool,
+) -> Result<String, &'a [u8]> {
+    let mut text = String::with_capacity(initial_capacity(decoder, src));
+    loop {
+        let (result, read) = decoder.decode_to_string_without_replacement(src, &mut text, last);
+        src = &src[read..];
+        match result {
+            DecoderResult::InputEmpty => return Ok(text),
+            DecoderResult::OutputFull => text.reserve(src.len().max(16)),
+            DecoderResult::Malformed(..) => return Err(src),
         }
     }
 }
