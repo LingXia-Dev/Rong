@@ -275,3 +275,60 @@ fn a_runtime_that_held_values_shuts_down() {
         "the runtime never shut down: the Held store keeps it alive"
     );
 }
+
+/// What of a held value keeps a dropped context: each case narrows
+/// `held_values_do_not_keep_their_context` down.
+mod released {
+    use super::*;
+
+    fn case(label: &str, script: &str) {
+        rong_test::context_release::assert_released(
+            label,
+            |ctx| {
+                ctx.register_class::<Holder>()?;
+                let holder = make_holder(ctx, &Rc::new(AtomicUsize::new(0)));
+                ctx.global().set("holder", holder)?;
+                Ok(())
+            },
+            script,
+        );
+    }
+
+    #[test]
+    fn a_holder_that_holds_nothing() {
+        case("holder, nothing held", "");
+    }
+
+    #[test]
+    fn a_held_primitive() {
+        case("held primitive", "holder.hold(1);");
+    }
+
+    #[test]
+    fn a_held_plain_object() {
+        case("held plain object", "holder.hold({ n: 1 });");
+    }
+
+    #[test]
+    fn a_held_value_referring_to_its_owner() {
+        case("held value -> owner", "holder.hold({ me: holder });");
+    }
+
+    #[test]
+    fn a_held_value_referring_to_its_global() {
+        case(
+            "held value -> global",
+            "holder.hold({ global: globalThis });",
+        );
+    }
+
+    /// No `Held` at all: the same shape in the script's own WeakMap.
+    #[test]
+    fn a_script_weak_map_value_referring_to_its_global() {
+        case(
+            "script WeakMap value -> global",
+            "const map = new WeakMap(); map.set(holder, { global: globalThis }); \
+             globalThis.map = map; globalThis.ref = new WeakRef(holder);",
+        );
+    }
+}
