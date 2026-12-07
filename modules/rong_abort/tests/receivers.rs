@@ -46,14 +46,18 @@ fn any_of_an_aborted_signal_resolves_a_later_receiver() {
 }
 
 /// The operation a receiver belongs to (a response body being read, a pipe)
-/// often outlives every JS reference to the signal, as with
-/// `fetch(url, { signal: AbortSignal.timeout(ms) })`. It still gets the reason.
+/// often outlives every other reference to the signal, as with
+/// `fetch(url, { signal: AbortSignal.timeout(ms) })`. A receiver that keeps
+/// the signal still gets the reason.
 #[test]
-fn a_receiver_gets_the_reason_after_the_signal_object_is_gone() {
+fn a_receiver_that_keeps_the_signal_gets_the_reason_after_its_caller_let_go() {
     async_run!(|ctx: JSContext| async move {
         setup(&ctx)?;
         let signal: JSObject = ctx.eval(Source::from_bytes(r#"AbortSignal.abort("why")"#))?;
-        let mut receiver = signal.borrow::<AbortSignal>()?.subscribe();
+        let mut receiver = signal
+            .borrow::<AbortSignal>()?
+            .subscribe()
+            .keep_signal(&signal);
         drop(signal);
         ctx.runtime().run_gc();
 

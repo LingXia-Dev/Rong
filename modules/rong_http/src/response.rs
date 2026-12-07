@@ -225,6 +225,9 @@ impl Response {
         if let Some(BodyKind::JS(body)) = &self.body {
             body.adopt(owner)?;
         }
+        if let Some(receiver) = &self.abort_receiver {
+            receiver.adopt(owner)?;
+        }
         Ok(())
     }
 
@@ -257,7 +260,11 @@ impl Response {
             consumed: Rc::new(Cell::new(self.consumed.get())),
             redirected: self.redirected,
             type_: self.type_.clone(),
-            abort_receiver: self.abort_receiver.clone(),
+            abort_receiver: self
+                .abort_receiver
+                .as_ref()
+                .map(|receiver| receiver.detached(&ctx))
+                .transpose()?,
             body_stream: Rc::new(RefCell::new(None)),
         })
     }
