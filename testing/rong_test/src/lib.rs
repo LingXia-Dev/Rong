@@ -207,12 +207,21 @@ pub mod context_release {
     /// code does.
     ///
     /// JavaScriptCore scans the stack conservatively, from the collecting
-    /// frame up. Every frame that touches the context lies below this one and
-    /// is gone before the first collection, the frames above hold none of its
-    /// values, and the stack below is zeroed before each collection, so no
-    /// stale copy keeps the context. Rounds are still needed where the engine
-    /// collects only from its timers or the context's tasks take time to end.
+    /// frame up. The check runs [on a clean stack](on_clean_stack), every frame
+    /// that touches the context lies below this one and is gone before the
+    /// first collection, and the stack below is zeroed before each collection,
+    /// so no stale word keeps the context. Rounds are still needed where the
+    /// engine collects only from its timers or the context's tasks take time
+    /// to end.
     pub fn assert_released<S>(label: &str, setup: S, script: &str)
+    where
+        S: FnOnce(&JSContext) -> JSResult<()> + Send,
+    {
+        on_clean_stack(|| check_released(label, setup, script));
+    }
+
+    #[inline(never)]
+    fn check_released<S>(label: &str, setup: S, script: &str)
     where
         S: FnOnce(&JSContext) -> JSResult<()>,
     {
@@ -268,7 +277,47 @@ pub mod context_release {
     /// finds no stale copy of a value a returned frame held.
     #[inline(never)]
     pub fn scrub_stack() {
-        let mut area = [0u8; SCRUB_BYTES];
+        zero_below::<SCRUB_BYTES>();
+    }
+
+    /// The stack size of [`on_clean_stack`]'s thread: one no other thread asks
+    /// for, so the C library, which reuses the stacks of ended threads, hands
+    /// it only a stack this function used before.
+    const CLEAN_STACK_BYTES: usize = 32 * 1024 * 1024;
+
+    /// Stack zeroed below the entry frame of [`on_clean_stack`]'s thread.
+    const CLEAN_BYTES: usize = 4 * 1024 * 1024;
+
+    /// Runs `f` on a thread of its own, below a zeroed stack.
+    ///
+    /// A test thread's frames hold whatever an ended thread left on a reused
+    /// stack, and JavaScriptCore reuses the heap blocks of an ended runtime: a
+    /// stale pointer to a global of an earlier test can name a global of this
+    /// one, and pin it for the whole test.
+    pub fn on_clean_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new()
+                .stack_size(CLEAN_STACK_BYTES)
+                .spawn_scoped(scope, || {
+                    zero_below::<CLEAN_BYTES>();
+                    run_below(f)
+                })
+                .expect("the clean-stack thread starts");
+            thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
+    /// `f` in frames that start below the caller's, in the zeroed area.
+    #[inline(never)]
+    fn run_below<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+
+    #[inline(never)]
+    fn zero_below<const BYTES: usize>() {
+        let mut area = [0u8; BYTES];
         std::hint::black_box(&mut area);
     }
 
