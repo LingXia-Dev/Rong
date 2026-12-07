@@ -11,7 +11,9 @@ type DoneReceiver = oneshot::Receiver<Result<(), String>>;
 type SharedSenderSlot = Arc<StdMutex<Option<ByteSender>>>;
 type SharedDoneSlot = Arc<StdMutex<Option<DoneReceiver>>>;
 type SharedErrorSlot = Arc<StdMutex<Option<String>>>;
-type SinkSlot = Rc<StdMutex<Option<JSObject>>>;
+/// The stream's underlying sink, held by the stream object; `None` while a
+/// writer has it.
+type SinkSlot = Rc<StdMutex<Option<Held<JSObject>>>>;
 type WriterChannel = (ByteSender, Option<DoneReceiver>);
 
 #[js_class]
@@ -38,9 +40,11 @@ pub struct WritableStreamDefaultWriter {
     done_slot_ref: SharedDoneSlot,
     // Shared error slot to report background errors
     err_slot: SharedErrorSlot,
-    // For JS sink mode: reference back to stream's sink slot and the held sink object
+    // For JS sink mode: reference back to stream's sink slot, and the sink as
+    // the writer's object holds it together with the stream's handle, which
+    // releaseLock returns.
     sink_slot_ref: SinkSlot,
-    sink_obj: RefCell<Option<JSObject>>,
+    sink_obj: RefCell<Option<(Held<JSObject>, Held<JSObject>)>>,
 }
 
 impl WritableStream {
@@ -98,10 +102,10 @@ impl WritableStream {
 #[js_class]
 impl WritableStream {
     #[js_method(constructor)]
-    fn new(underlying: function::Optional<JSValue>) -> JSResult<Self> {
+    fn new(ctx: JSContext, underlying: function::Optional<JSValue>) -> JSResult<Self> {
         // If underlying sink provided, store it; else make a dummy sink without channels
         let sink = match underlying.0 {
-            Some(v) => v.into_object(),
+            Some(v) => v.into_object().map(|sink| Held::unowned(&ctx, sink)),
             None => None,
         };
         Ok(Self {
@@ -112,8 +116,18 @@ impl WritableStream {
         })
     }
 
+    #[js_method(adopt)]
+    fn adopt(&self, owner: &JSObject) -> JSResult<()> {
+        if let Ok(slot) = self.sink_slot.lock()
+            && let Some(sink) = slot.as_ref()
+        {
+            sink.adopt(owner)?;
+        }
+        Ok(())
+    }
+
     #[js_method(rename = "getWriter")]
-    pub fn get_writer(&self) -> JSResult<WritableStreamDefaultWriter> {
+    pub fn get_writer(&self, ctx: JSContext) -> JSResult<WritableStreamDefaultWriter> {
         let mut guard = self
             .tx_slot
             .lock()
@@ -151,9 +165,13 @@ impl WritableStream {
                     .with_name("TypeError")
                     .into());
                 }
-                let obj = sink_guard.take().ok_or_else(|| {
+                let held = sink_guard.take().ok_or_else(|| {
                     HostError::new(rong::error::E_INTERNAL, "WritableStream sink missing")
                 })?;
+                let sink = held.get(&ctx)?.ok_or_else(|| {
+                    HostError::new(rong::error::E_INTERNAL, "WritableStream sink missing")
+                })?;
+                let obj = (Held::unowned(&ctx, sink), held);
                 Ok(WritableStreamDefaultWriter {
                     slot: self.tx_slot.clone(),
                     tx: Arc::new(Mutex::new(None)),
@@ -176,18 +194,6 @@ impl WritableStream {
         *guard = None;
         Ok(())
     }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        if let Ok(sink_slot) = self.sink_slot.lock()
-            && let Some(sink) = sink_slot.as_ref()
-        {
-            mark_fn(sink.as_js_value());
-        }
-    }
 }
 
 #[js_class]
@@ -195,6 +201,19 @@ impl WritableStreamDefaultWriter {
     #[js_method(constructor, private)]
     fn new() -> JSResult<Self> {
         rong::illegal_constructor("Illegal constructor")
+    }
+
+    #[js_method(adopt)]
+    fn adopt(&self, owner: &JSObject) -> JSResult<()> {
+        if let Some((sink, _)) = self.sink_obj.borrow().as_ref() {
+            sink.adopt(owner)?;
+        }
+        Ok(())
+    }
+
+    fn sink(&self, ctx: &JSContext) -> Option<JSObject> {
+        let sink = self.sink_obj.borrow().as_ref()?.0.clone();
+        sink.get(ctx).ok().flatten()
     }
 
     #[js_method]
@@ -210,8 +229,7 @@ impl WritableStreamDefaultWriter {
             .into());
         }
         // If we have a JS sink, call its write method in JS thread
-        let sink_obj = self.sink_obj.borrow().clone();
-        if let Some(sink_obj) = sink_obj
+        if let Some(sink_obj) = self.sink(&chunk.context())
             && let Ok(write_fn) = sink_obj.get::<_, JSFunc>("write")
         {
             // Await if it returns a Promise
@@ -263,10 +281,9 @@ impl WritableStreamDefaultWriter {
     }
 
     #[js_method]
-    pub async fn close(&self) -> JSResult<()> {
+    pub async fn close(&self, ctx: JSContext) -> JSResult<()> {
         // If JS sink has close
-        let sink_obj = self.sink_obj.borrow().clone();
-        if let Some(sink_obj) = sink_obj
+        if let Some(sink_obj) = self.sink(&ctx)
             && let Ok(close_fn) = sink_obj.get::<_, JSFunc>("close")
         {
             let _r: JSValue = close_fn.call_async(None, ()).await?;
@@ -296,9 +313,8 @@ impl WritableStreamDefaultWriter {
     }
 
     #[js_method]
-    pub async fn abort(&self) -> JSResult<()> {
-        let sink_obj = self.sink_obj.borrow().clone();
-        if let Some(sink_obj) = sink_obj
+    pub async fn abort(&self, ctx: JSContext) -> JSResult<()> {
+        if let Some(sink_obj) = self.sink(&ctx)
             && let Ok(abort_fn) = sink_obj.get::<_, JSFunc>("abort")
         {
             let _r: JSValue = abort_fn.call_async(None, ()).await?;
@@ -346,31 +362,16 @@ impl WritableStreamDefaultWriter {
             }
         }
         // Return JS sink to stream slot if present
-        if let Some(sink_obj) = sink_opt {
+        if let Some((_, stream_sink)) = sink_opt {
             let mut slot = self
                 .sink_slot_ref
                 .lock()
                 .map_err(|_| HostError::new(rong::error::E_INTERNAL, "Stream is poisoned"))?;
             if slot.is_none() {
-                *slot = Some(sink_obj);
+                *slot = Some(stream_sink);
             }
         }
         Ok(())
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        if let Some(sink_obj) = self.sink_obj.borrow().as_ref() {
-            mark_fn(sink_obj.as_js_value());
-        }
-        if let Ok(sink_slot) = self.sink_slot_ref.lock()
-            && let Some(sink_obj) = sink_slot.as_ref()
-        {
-            mark_fn(sink_obj.as_js_value());
-        }
     }
 }
 

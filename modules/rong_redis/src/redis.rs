@@ -123,13 +123,6 @@ impl RedisSubscription {
         self.close_internal();
         Self::done_result(&ctx)
     }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-    }
 }
 
 #[js_class]
@@ -659,7 +652,7 @@ impl RedisClient {
                             }
                         }
                         _ = &mut close_rx => break,
-                        _ = abort_rx.recv() => break,
+                        _ = abort_rx.aborted() => break,
                     }
                 } else {
                     tokio::select! {
@@ -722,13 +715,6 @@ impl RedisClient {
         let result: RedisValue = redis_cmd.query_async(&mut conn).await.map_err(redis_err)?;
         redis_value_to_js(&ctx, result)
     }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-    }
 }
 
 fn subscribe_abort_receiver_from_options(
@@ -764,7 +750,9 @@ fn subscribe_abort_receiver_from_options(
             .with_name("TypeError")
     })?;
     if signal.aborted() {
-        return Err(rong::RongJSError::from_thrown_value(signal.get_reason()));
+        return Err(rong::RongJSError::from_thrown_value(
+            signal.reason(&signal_obj.context())?,
+        ));
     }
     Ok(Some(signal.subscribe()))
 }

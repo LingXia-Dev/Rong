@@ -254,7 +254,8 @@ pub fn js_class(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///   valid together with `constructor`
 /// - `ts_params = "..."`: Override the generated TypeScript parameter list
 /// - `ts_return = "..."`: Override the generated TypeScript return type
-/// - `gc_mark`: Use this method to implement garbage collection marking
+/// - `adopt`: `fn(&self, owner: &JSObject) -> JSResult<()>`, called once the
+///   instance's JS object exists to hand it the instance's unowned `Held` values
 ///
 /// # Property Attributes
 /// - All properties are configurable by default

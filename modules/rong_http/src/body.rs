@@ -177,13 +177,43 @@ impl Clone for BodyKind {
     }
 }
 
+/// A body given as a JS value, held by the Request or Response object.
 #[derive(Clone)]
-pub(crate) struct HttpBody(pub JSValue);
+pub(crate) struct HttpBody(Held<JSValue>);
 
 impl HttpBody {
+    /// Unowned until the Request or Response object adopts it.
+    pub fn new(ctx: &JSContext, value: JSValue) -> Self {
+        Self(Held::unowned(ctx, value))
+    }
+
+    pub fn adopt(&self, owner: &JSObject) -> JSResult<()> {
+        self.0.adopt(owner)
+    }
+
+    pub fn value(&self, ctx: &JSContext) -> JSResult<JSValue> {
+        Ok(self.0.get(ctx)?.unwrap_or_else(|| JSValue::undefined(ctx)))
+    }
+
+    /// The same value in a slot of its own, for another owner.
+    pub fn duplicate(&self, ctx: &JSContext) -> JSResult<Self> {
+        Ok(Self::new(ctx, self.value(ctx)?))
+    }
+
+    pub fn object(&self, ctx: &JSContext) -> Option<JSObject> {
+        self.value(ctx).ok()?.into_object()
+    }
+
+    pub fn is_empty(&self, ctx: &JSContext) -> bool {
+        self.value(ctx)
+            .map(|value| value.is_null() || value.is_undefined())
+            .unwrap_or(true)
+    }
+
     // Convert to bytes synchronously for hyper Body implementation
-    pub async fn to_bytes(&self) -> JSResult<(Bytes, Option<String>)> {
-        if let Some(obj) = self.0.clone().into_object() {
+    pub async fn to_bytes(&self, ctx: &JSContext) -> JSResult<(Bytes, Option<String>)> {
+        let value = self.value(ctx)?;
+        if let Some(obj) = value.clone().into_object() {
             let ctx = obj.context();
 
             // Handle URLSearchParams
@@ -255,30 +285,30 @@ impl HttpBody {
             // Invoke JavaScript's String conversion through the engine so a
             // user-defined conversion and any value it throws are preserved.
             let string_fn: JSFunc = ctx.global().get("String")?;
-            let string: String = string_fn.call(None, (self.0.clone(),))?;
+            let string: String = string_fn.call(None, (value,))?;
             return Ok((Bytes::from(string), None));
         }
 
-        if self.0.is_null() || self.0.is_undefined() {
+        if value.is_null() || value.is_undefined() {
             return Ok((Bytes::new(), None));
         }
 
         // BodyInit falls back to JavaScript string conversion for values that
         // are not one of its supported binary or structured body types.
-        let s = self.0.to_string_coerced()?;
+        let s = value.to_string_coerced()?;
         Ok((Bytes::from(s), None))
     }
 
     // Convert body to text
-    pub async fn text(&self) -> JSResult<String> {
+    pub async fn text(&self, ctx: &JSContext) -> JSResult<String> {
         // For most cases, we can just convert bytes to UTF-8 string
-        let (bytes, _) = self.to_bytes().await?;
+        let (bytes, _) = self.to_bytes(ctx).await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     // Convert body to bytes
-    pub async fn bytes(&self) -> JSResult<Bytes> {
-        Ok(self.to_bytes().await?.0)
+    pub async fn bytes(&self, ctx: &JSContext) -> JSResult<Bytes> {
+        Ok(self.to_bytes(ctx).await?.0)
     }
 }
 

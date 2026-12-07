@@ -375,14 +375,6 @@ impl ChildProcess {
     fn unref(&self) -> JSResult<()> {
         self.authorize()
     }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        self.events.gc_mark_with(mark_fn);
-    }
 }
 
 impl Default for ChildProcess {
@@ -437,13 +429,6 @@ impl ExecResult {
     #[js_method(getter)]
     fn code(&self) -> Option<i32> {
         self.code
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
     }
 }
 
@@ -839,7 +824,7 @@ pub(crate) fn spawn_native(
             exit_notify.notify_waiters();
 
             let exit_key = rong_event::EventKey::from("exit");
-            if !exit_events.has_listeners(&exit_key) {
+            if !exit_events.has_listeners(&ctx_for_exit, &exit_key) {
                 return;
             }
 

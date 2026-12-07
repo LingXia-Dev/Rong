@@ -17,14 +17,20 @@ pub struct CustomEventOptions {
 /// Represents a custom event object
 #[js_class]
 pub struct CustomEvent {
-    detail: Option<JSValue>,
+    /// Held by this event's JS object: a detail that refers back to it, or to
+    /// its global, must not keep either alive.
+    detail: Option<Held<JSValue>>,
     event: Event,
 }
 
 #[js_class]
 impl CustomEvent {
     #[js_method(constructor)]
-    fn new(type_: Coerced<String>, options: Optional<CustomEventOptions>) -> Self {
+    fn new(
+        ctx: JSContext,
+        type_: Coerced<String>,
+        options: Optional<CustomEventOptions>,
+    ) -> JSResult<JSObject> {
         let type_ = type_.0;
         let opts = options.0.unwrap_or_default();
 
@@ -36,16 +42,23 @@ impl CustomEvent {
             composed: opts.composed,
         };
 
-        Self {
-            detail: opts.detail,
+        let event = Class::lookup::<Self>(&ctx)?.instance(Self {
+            detail: None,
             event: Event::new(Coerced(type_), Optional(Some(event_opts))),
+        });
+        if let Some(detail) = opts.detail {
+            event.borrow_mut::<Self>()?.detail = Some(Held::new(&event, detail)?);
         }
+        Ok(event)
     }
 
     // Returns the custom data
     #[js_method(getter)]
-    fn detail(&self) -> Option<JSValue> {
-        self.detail.clone()
+    fn detail(&self, ctx: JSContext) -> JSResult<Option<JSValue>> {
+        Ok(match &self.detail {
+            Some(detail) => detail.get(&ctx)?,
+            None => None,
+        })
     }
 
     // Delegate Event methods
@@ -67,15 +80,5 @@ impl CustomEvent {
     #[js_method(getter)]
     fn composed(&self) -> bool {
         self.event.composed()
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        if let Some(detail) = self.detail.as_ref() {
-            mark_fn(detail);
-        }
     }
 }

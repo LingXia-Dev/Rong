@@ -18,7 +18,10 @@ use crate::security::grant_network_access;
 use rong_stream::ReadableStream;
 
 // Convert Request to hyper::Request without cloning the whole Request value.
-async fn to_hyper_request(request: &Request) -> JSResult<HttpRequest<BoxBody<Bytes, Error>>> {
+async fn to_hyper_request(
+    ctx: &JSContext,
+    request: &Request,
+) -> JSResult<HttpRequest<BoxBody<Bytes, Error>>> {
     let user_agent = rong::get_user_agent();
     let mut builder = HttpRequest::builder()
         .method(request.method.clone())
@@ -41,7 +44,7 @@ async fn to_hyper_request(request: &Request) -> JSResult<HttpRequest<BoxBody<Byt
     // Create body
     let body: BoxBody<Bytes, Error> = if let Some(body) = &request.body {
         // Detect ReadableStream for streaming upload
-        if let Some(obj) = body.0.clone().into_object() {
+        if let Some(obj) = body.object(ctx) {
             if let Ok(rs) = obj.borrow::<ReadableStream>() {
                 if let Some(rx) = rong_stream::readable_stream_take_receiver(&rs) {
                     let stream = ReceiverStream::new(rx).map(|item| match item {
@@ -60,7 +63,7 @@ async fn to_hyper_request(request: &Request) -> JSResult<HttpRequest<BoxBody<Byt
                 }
             } else {
                 // Fallback to non-streaming conversion - convert once and reuse
-                let (bytes, boundary) = body.to_bytes().await?;
+                let (bytes, boundary) = body.to_bytes(ctx).await?;
                 if let Some(boundary) = boundary
                     && let Some(headers) = builder.headers_mut()
                 {
@@ -78,7 +81,7 @@ async fn to_hyper_request(request: &Request) -> JSResult<HttpRequest<BoxBody<Byt
             }
         } else {
             // Non-object body (e.g., string) - convert once
-            let (bytes, boundary) = body.to_bytes().await?;
+            let (bytes, boundary) = body.to_bytes(ctx).await?;
             if let Some(boundary) = boundary
                 && let Some(headers) = builder.headers_mut()
             {
@@ -116,7 +119,7 @@ pub async fn fetch(
     init: Optional<RequestInit>,
 ) -> JSResult<Response> {
     // Create Request object from input and init
-    let mut request = Request::new(input, init).map_err(|e| {
+    let mut request = Request::new(ctx.clone(), input, init).map_err(|e| {
         HostError::new(rong::error::E_INVALID_ARG, e.to_string()).with_name("TypeError")
     })?;
 
@@ -135,14 +138,14 @@ pub async fn fetch(
     }
 
     // Get abort signal if present
-    let mut abort_receiver = request.abort_signal()?.map(|signal| signal.subscribe());
+    let mut abort_receiver = request.abort_signal(&ctx)?.map(|signal| signal.subscribe());
 
     let mut redirect_count = 0;
     const MAX_REDIRECTS: u32 = 20;
 
     loop {
         // Convert Request to hyper::Request without cloning the whole Request object.
-        let mut hyper_request = to_hyper_request(&request).await?;
+        let mut hyper_request = to_hyper_request(&ctx, &request).await?;
         observed.tag(&mut hyper_request);
         let orig_method = hyper_request.method().clone();
         let orig_uri = hyper_request.uri().clone();
@@ -161,7 +164,7 @@ pub async fn fetch(
                 // (or gone): nothing is left to abort, so the bridge ends too
                 // instead of outliving every request that carried a signal.
                 let aborted = tokio::select! {
-                    _ = abort_rx.recv() => true,
+                    _ = abort_rx.aborted() => true,
                     _ = stop_wait.notified() => false,
                     _ = tx.closed() => false,
                 };
@@ -182,7 +185,7 @@ pub async fn fetch(
         let net_resp = if let Some(early_abort) = &mut abort_receiver {
             tokio::select! {
                 biased;
-                reason = early_abort.recv() => {
+                reason = early_abort.recv(&ctx) => {
                     return Err(RongJSError::from_thrown_value(reason));
                 }
                 res = net_fut => res.map_err(|e| {

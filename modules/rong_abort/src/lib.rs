@@ -47,10 +47,11 @@ mod tests {
             let callback = JSFunc::new(&ctx, move |obj: JSObject| {
                 let abort = obj.borrow::<AbortSignal>().unwrap();
                 let mut recv = abort.subscribe();
+                let ctx = obj.context();
 
                 let tx = tx.clone();
                 spawn_local(async move {
-                    let value = recv.recv().await;
+                    let value = recv.recv(&ctx).await;
                     let reason: String = value.to_rust().unwrap();
                     println!("Got reason:{}", reason);
                     tx.send(reason).await.unwrap();
@@ -116,9 +117,10 @@ mod tests {
             let callback = JSFunc::new(&ctx, move |obj: JSObject| {
                 let abort = obj.borrow::<AbortSignal>().unwrap();
                 let mut recv = abort.subscribe();
+                let ctx = obj.context();
                 let tx = tx.clone();
                 spawn_local(async move {
-                    let _ = recv.recv().await;
+                    let _ = recv.recv(&ctx).await;
                     tx.send(()).await.unwrap();
                 });
             });
@@ -144,7 +146,7 @@ mod tests {
     fn a_dropped_signal_parks_its_receivers_instead_of_spinning() {
         async_run!(|ctx: JSContext| async move {
             init(&ctx)?;
-            let signal = AbortSignal::new(&ctx);
+            let signal = AbortSignal::new();
             let mut receiver = signal.subscribe();
             drop(signal);
 
@@ -153,7 +155,7 @@ mod tests {
             // allowed — a fetch's abort bridge then held a JS worker at full
             // CPU. It has to park instead.
             let polls = std::cell::Cell::new(0u32);
-            let mut recv = std::pin::pin!(receiver.recv());
+            let mut recv = std::pin::pin!(receiver.recv(&ctx));
             let waited = tokio::time::timeout(
                 std::time::Duration::from_millis(50),
                 std::future::poll_fn(|cx| {

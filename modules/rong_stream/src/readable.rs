@@ -179,7 +179,7 @@ impl ReadableStream {
         options: function::Optional<PipeToOptions>,
     ) -> JSResult<()> {
         let reader = self.get_reader()?;
-        let writer = dest.borrow()?.get_writer()?;
+        let writer = dest.borrow()?.get_writer(ctx.clone())?;
         Self::pipe_to_with_handles(ctx, reader, writer, options.0).await
     }
 
@@ -196,7 +196,7 @@ impl ReadableStream {
         let mut pipe_err = if let Some(sig) = &opts.signal
             && sig.aborted()
         {
-            Some(RongJSError::from_thrown_value(sig.get_reason()))
+            Some(RongJSError::from_thrown_value(sig.reason(&ctx)?))
         } else {
             None
         };
@@ -227,7 +227,7 @@ impl ReadableStream {
                                 None => break,
                             }
                         }
-                        reason = arx.recv() => {
+                        reason = arx.recv(&ctx) => {
                             pipe_err = Some(RongJSError::from_thrown_value(reason));
                             break;
                         }
@@ -259,7 +259,7 @@ impl ReadableStream {
 
             if let Some(e) = pipe_err {
                 if !prevent_abort && !pre_aborted {
-                    let _ = writer.abort().await;
+                    let _ = writer.abort(ctx.clone()).await;
                 }
                 let _ = reader.release_lock();
                 let _ = writer.release_lock().await;
@@ -277,7 +277,7 @@ impl ReadableStream {
             let res_obj = if let Some(rx) = &mut abort_rx {
                 tokio::select! {
                     r = reader.read(ctx.clone()) => { Some(r?) }
-                    reason = rx.recv() => { pipe_err = Some(RongJSError::from_thrown_value(reason)); None }
+                    reason = rx.recv(&ctx) => { pipe_err = Some(RongJSError::from_thrown_value(reason)); None }
                 }
             } else {
                 Some(reader.read(ctx.clone()).await?)
@@ -292,7 +292,7 @@ impl ReadableStream {
                 if let Some(sig) = &opts.signal
                     && sig.aborted()
                 {
-                    pipe_err = Some(RongJSError::from_thrown_value(sig.get_reason()));
+                    pipe_err = Some(RongJSError::from_thrown_value(sig.reason(&ctx)?));
                     break;
                 }
                 if let Err(e) = writer.write(chunk).await {
@@ -309,14 +309,14 @@ impl ReadableStream {
         }
         if let Some(e) = pipe_err {
             if !prevent_abort && !pre_aborted {
-                let _ = writer.abort().await;
+                let _ = writer.abort(ctx.clone()).await;
             }
             let _ = reader.release_lock();
             let _ = writer.release_lock().await;
             return Err(e);
         }
         if !prevent_close {
-            let _ = writer.close().await;
+            let _ = writer.close(ctx.clone()).await;
         }
         let _ = reader.release_lock();
         let _ = writer.release_lock().await;
@@ -359,8 +359,8 @@ impl ReadableStream {
         let pipe_ctx = ctx.clone();
         let pipe_options = options.0;
         let reader = self.get_reader()?;
-        let writer = writable.borrow()?.get_writer()?;
-        rong::spawn_local(async move {
+        let writer = writable.borrow()?.get_writer(ctx.clone())?;
+        ctx.spawn_task(async move {
             let _ = Self::pipe_to_with_handles(pipe_ctx, reader, writer, pipe_options).await;
         });
 
@@ -432,13 +432,6 @@ impl ReadableStream {
         arr.set(0, b1)?;
         arr.set(1, b2)?;
         Ok(arr)
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
     }
 }
 
@@ -544,13 +537,6 @@ impl ReadableStreamDefaultReader {
         *slot = None; // if a read is in-flight, it will observe `canceled` and drop on restore
         Ok(())
     }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-    }
 }
 
 impl ReadableStreamDefaultReader {
@@ -637,13 +623,6 @@ impl ReadableStreamDefaultController {
         }
         *slot = None;
         Ok(())
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
     }
 }
 

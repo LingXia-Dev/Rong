@@ -1,5 +1,5 @@
 use crate::{authorize_process, child_process, io, sync_process};
-use rong::function::{Optional, Rest};
+use rong::function::{Optional, Rest, This};
 use rong::*;
 use rong_abort::AbortSignal;
 use rong_buffer::Blob;
@@ -415,77 +415,59 @@ pub(crate) fn decorate_readable(stream_obj: &JSObject) -> JSResult<()> {
         JSValue::from_rust(&ctx, true),
     )?;
 
-    let bytes_stream = stream_obj.clone();
     define_hidden_value(
         stream_obj,
         "bytes",
-        JSFunc::new(&ctx, move |ctx: JSContext| {
-            let bytes_stream = bytes_stream.clone();
-            async move { bytes_to_uint8_array(&ctx, collect_stream_bytes(bytes_stream).await?) }
+        JSFunc::new(&ctx, |ctx: JSContext, this: This<JSObject>| async move {
+            bytes_to_uint8_array(&ctx, collect_stream_bytes(this.0).await?)
         })?
         .name("bytes")?
         .into_js_value(&ctx),
     )?;
 
-    let text_stream = stream_obj.clone();
     define_hidden_value(
         stream_obj,
         "text",
-        JSFunc::new(&ctx, move || {
-            let text_stream = text_stream.clone();
-            async move {
-                let bytes = collect_stream_bytes(text_stream).await?;
-                Ok(String::from_utf8_lossy(&bytes).to_string())
-            }
+        JSFunc::new(&ctx, |this: This<JSObject>| async move {
+            let bytes = collect_stream_bytes(this.0).await?;
+            Ok(String::from_utf8_lossy(&bytes).to_string())
         })?
         .name("text")?
         .into_js_value(&ctx),
     )?;
 
-    let json_stream = stream_obj.clone();
     define_hidden_value(
         stream_obj,
         "json",
-        JSFunc::new(&ctx, move |ctx: JSContext| {
-            let json_stream = json_stream.clone();
-            async move {
-                let bytes = collect_stream_bytes(json_stream).await?;
-                let text = String::from_utf8_lossy(&bytes).to_string();
-                let json = ctx.global().get::<_, JSObject>("JSON")?;
-                let parse = json.get::<_, JSFunc>("parse")?;
-                parse.call::<_, JSValue>(Some(json), (text,))
-            }
+        JSFunc::new(&ctx, |ctx: JSContext, this: This<JSObject>| async move {
+            let bytes = collect_stream_bytes(this.0).await?;
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            let json = ctx.global().get::<_, JSObject>("JSON")?;
+            let parse = json.get::<_, JSFunc>("parse")?;
+            parse.call::<_, JSValue>(Some(json), (text,))
         })?
         .name("json")?
         .into_js_value(&ctx),
     )?;
 
-    let blob_stream = stream_obj.clone();
     define_hidden_value(
         stream_obj,
         "blob",
-        JSFunc::new(&ctx, move || {
-            let blob_stream = blob_stream.clone();
-            async move {
-                let bytes = collect_stream_bytes(blob_stream).await?;
-                Ok(Blob::from_parts(String::new(), bytes))
-            }
+        JSFunc::new(&ctx, |this: This<JSObject>| async move {
+            let bytes = collect_stream_bytes(this.0).await?;
+            Ok(Blob::from_parts(String::new(), bytes))
         })?
         .name("blob")?
         .into_js_value(&ctx),
     )?;
 
-    let lines_stream = stream_obj.clone();
     define_hidden_value(
         stream_obj,
         "lines",
-        JSFunc::new(&ctx, move |ctx: JSContext| {
-            let lines_stream = lines_stream.clone();
-            async move {
-                let bytes = collect_stream_bytes(lines_stream).await?;
-                let text = String::from_utf8_lossy(&bytes).to_string();
-                make_lines_iterator(&ctx, text)
-            }
+        JSFunc::new(&ctx, |ctx: JSContext, this: This<JSObject>| async move {
+            let bytes = collect_stream_bytes(this.0).await?;
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            make_lines_iterator(&ctx, text)
         })?
         .name("lines")?
         .into_js_value(&ctx),
@@ -508,19 +490,18 @@ fn decorate_writable(stream_obj: &JSObject) -> JSResult<()> {
     let writer_slot: Rc<RefCell<Option<Rc<WritableStreamDefaultWriter>>>> =
         Rc::new(RefCell::new(None));
 
-    let write_stream = stream_obj.clone();
     let write_writer_slot = writer_slot.clone();
     define_hidden_value(
         stream_obj,
         "write",
-        JSFunc::new(&ctx, move |value: JSValue| {
-            let write_stream = write_stream.clone();
+        JSFunc::new(&ctx, move |this: This<JSObject>, value: JSValue| {
+            let write_stream = this.0;
             let write_writer_slot = write_writer_slot.clone();
             async move {
                 if write_writer_slot.borrow().is_none() {
                     let writer = {
                         let stream = write_stream.borrow::<WritableStream>()?;
-                        stream.get_writer()?
+                        stream.get_writer(write_stream.context())?
                     };
                     *write_writer_slot.borrow_mut() = Some(Rc::new(writer));
                 }
@@ -549,25 +530,24 @@ fn decorate_writable(stream_obj: &JSObject) -> JSResult<()> {
             .into_js_value(&ctx),
     )?;
 
-    let end_stream = stream_obj.clone();
     let end_writer_slot = writer_slot;
     define_hidden_value(
         stream_obj,
         "end",
-        JSFunc::new(&ctx, move || {
-            let end_stream = end_stream.clone();
+        JSFunc::new(&ctx, move |this: This<JSObject>| {
+            let end_stream = this.0;
             let end_writer_slot = end_writer_slot.clone();
             async move {
                 if end_writer_slot.borrow().is_none() {
                     let writer = {
                         let stream = end_stream.borrow::<WritableStream>()?;
-                        stream.get_writer()?
+                        stream.get_writer(end_stream.context())?
                     };
                     *end_writer_slot.borrow_mut() = Some(Rc::new(writer));
                 }
                 let writer = end_writer_slot.borrow().as_ref().cloned();
                 if let Some(writer) = writer {
-                    writer.close().await?;
+                    writer.close(end_stream.context()).await?;
                 }
                 Ok(())
             }
@@ -595,11 +575,15 @@ async fn drain_stream_to_stderr(stream_obj: JSObject, target: ProcessStreamMode)
     Ok(())
 }
 
-fn setup_abort(child_obj: &JSObject, signal: Option<AbortSignal>, kill_signal: Option<String>) {
+fn setup_abort(
+    ctx: &JSContext,
+    child_obj: &JSObject,
+    signal: Option<AbortSignal>,
+    kill_signal: Option<String>,
+) {
     let Some(signal) = signal else {
         return;
     };
-    let child_obj = child_obj.clone();
     let signal_name = kill_signal.unwrap_or_else(|| "SIGTERM".to_string());
 
     if signal.aborted() {
@@ -610,10 +594,20 @@ fn setup_abort(child_obj: &JSObject, signal: Option<AbortSignal>, kill_signal: O
     }
 
     let mut abort_rx = signal.subscribe();
-    rong::spawn_local(async move {
-        let _ = abort_rx.recv().await;
-        if let Ok(child) = child_obj.borrow::<child_process::ChildProcess>() {
-            let _ = child.kill(Optional(Some(signal_name)));
+    let Ok(process) = child_obj
+        .borrow::<child_process::ChildProcess>()
+        .map(|process| process.clone())
+    else {
+        return;
+    };
+    // Ends with the child too: a signal that never aborts must not keep the
+    // child's object for the context's lifetime.
+    ctx.spawn_task(async move {
+        tokio::select! {
+            _ = abort_rx.aborted() => {
+                let _ = process.kill(Optional(Some(signal_name)));
+            }
+            _ = process.wait_authorized() => {}
         }
     });
 }
@@ -641,7 +635,7 @@ fn spawn(
             }
             SpawnStdinMode::AutoClose => {
                 let stdin_obj = stdin.clone();
-                rong::spawn_local(async move {
+                ctx.spawn_task(async move {
                     let _ = decorate_writable(&stdin_obj);
                     let end = stdin_obj.get::<_, JSFunc>("end");
                     if let Ok(end) = end {
@@ -653,7 +647,7 @@ fn spawn(
             SpawnStdinMode::Payload(payload) => {
                 let stdin_obj = stdin.clone();
                 let ctx_for_payload = ctx.clone();
-                rong::spawn_local(async move {
+                ctx.spawn_task(async move {
                     let _ = decorate_writable(&stdin_obj);
                     if let Ok(write) = stdin_obj.get::<_, JSFunc>("write") {
                         let typed = match bytes_to_uint8_array(&ctx_for_payload, payload) {
@@ -681,7 +675,7 @@ fn spawn(
             ProcessStreamMode::Ignore | ProcessStreamMode::Inherit => {
                 let stdout_obj = stdout.clone();
                 let mode = normalized.stdout;
-                rong::spawn_local(async move {
+                ctx.spawn_task(async move {
                     let _ = drain_stream(stdout_obj, mode).await;
                 });
                 child.set("stdout", JSValue::null(&ctx))?;
@@ -695,7 +689,7 @@ fn spawn(
             ProcessStreamMode::Ignore | ProcessStreamMode::Inherit => {
                 let stderr_obj = stderr.clone();
                 let mode = normalized.stderr;
-                rong::spawn_local(async move {
+                ctx.spawn_task(async move {
                     let _ = drain_stream_to_stderr(stderr_obj, mode).await;
                 });
                 child.set("stderr", JSValue::null(&ctx))?;
@@ -705,7 +699,7 @@ fn spawn(
 
     if let Some(on_exit) = normalized.on_exit {
         let child_obj = child.clone();
-        rong::spawn_local(async move {
+        ctx.spawn_task(async move {
             let proc = if let Ok(proc) = child_obj.borrow::<child_process::ChildProcess>() {
                 proc.clone()
             } else {
@@ -756,7 +750,7 @@ fn spawn(
         });
     }
 
-    setup_abort(&child, normalized.signal, normalized.kill_signal);
+    setup_abort(&ctx, &child, normalized.signal, normalized.kill_signal);
     Ok(child)
 }
 
@@ -1110,13 +1104,6 @@ impl ShellError {
     fn stderr(&self, ctx: JSContext) -> JSResult<JSTypedArray<u8>> {
         bytes_to_uint8_array(&ctx, self.stderr.clone())
     }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-    }
 }
 
 #[js_class]
@@ -1218,13 +1205,6 @@ impl ShellCommand {
                 }
             }
         })
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
     }
 }
 

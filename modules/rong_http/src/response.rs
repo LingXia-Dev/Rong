@@ -1,7 +1,10 @@
 use bytes::Bytes;
 use http::{Method, Uri, header};
 
-use rong::{function::Optional, *};
+use rong::{
+    function::{Optional, This},
+    *,
+};
 
 use crate::body::{BodyKind, HostBody, HostBodyStream, HttpBody};
 use crate::formdata::FormData;
@@ -39,8 +42,9 @@ pub struct Response {
     type_: String,
     abort_receiver: Option<AbortReceiver>,
     // Cache a JS ReadableStream instance so repeated Response.body access
-    // returns the same object and doesn't have side effects.
-    body_stream: Rc<RefCell<Option<JSObject>>>,
+    // returns the same object and doesn't have side effects. Held by this
+    // response's object.
+    body_stream: Rc<RefCell<Option<Held<JSObject>>>>,
 }
 
 #[derive(FromJSValue)]
@@ -74,7 +78,7 @@ impl TryFromJSValue for InitOption {
 #[js_class]
 impl Response {
     #[js_method(constructor)]
-    fn new(body: Optional<JSValue>, init: Optional<InitOption>) -> JSResult<Self> {
+    fn new(ctx: JSContext, body: Optional<JSValue>, init: Optional<InitOption>) -> JSResult<Self> {
         let mut response = Self {
             status: 200,
             status_text: "".to_string(),
@@ -84,7 +88,7 @@ impl Response {
         };
 
         if let Some(body) = body.0 {
-            response.body = Some(BodyKind::JS(HttpBody(body)));
+            response.body = Some(BodyKind::JS(HttpBody::new(&ctx, body)));
         }
 
         if let Some(init) = init.0 {
@@ -119,7 +123,7 @@ impl Response {
         }
 
         let has_body = response.body.as_ref().is_some_and(|body| match body {
-            BodyKind::JS(body) => !body.0.is_null() && !body.0.is_undefined(),
+            BodyKind::JS(body) => !body.is_empty(&ctx),
             BodyKind::Buffered(bytes) => !bytes.is_empty(),
             BodyKind::Channel(_) => true,
         });
@@ -169,12 +173,12 @@ impl Response {
     }
 
     #[js_method(getter, rename = "bodyUsed")]
-    fn body_used(&self) -> bool {
+    fn body_used(&self, ctx: JSContext) -> bool {
         if self.consumed.get() {
             return true;
         }
         // If we have materialized a ReadableStream, check whether it is locked
-        if let Some(obj) = self.body_stream.borrow().as_ref()
+        if let Some(obj) = self.body_stream_object(&ctx)
             && let Ok(rs) = obj.borrow::<rong_stream::ReadableStream>()
         {
             return readable_stream_is_locked(&rs);
@@ -191,31 +195,42 @@ impl Response {
         self.type_.clone()
     }
 
-    fn has_streaming_body(&self) -> bool {
+    fn body_stream_object(&self, ctx: &JSContext) -> Option<JSObject> {
+        let held = self.body_stream.borrow().clone()?;
+        held.get(ctx).ok().flatten()
+    }
+
+    fn has_streaming_body(&self, ctx: &JSContext) -> bool {
         if matches!(self.body, Some(BodyKind::Channel(_))) {
             return true;
         }
         match &self.body {
             Some(BodyKind::JS(body)) => body
-                .0
-                .clone()
-                .into_object()
+                .object(ctx)
                 .is_some_and(|obj| obj.borrow::<ReadableStream>().is_ok()),
             _ => false,
         }
     }
 
-    fn clone_body_kind(&self) -> Option<BodyKind> {
-        match &self.body {
+    fn clone_body_kind(&self, ctx: &JSContext) -> JSResult<Option<BodyKind>> {
+        Ok(match &self.body {
             Some(BodyKind::Buffered(bytes)) => Some(BodyKind::Buffered(bytes.clone())),
-            Some(BodyKind::JS(body)) => Some(BodyKind::JS(body.clone())),
+            Some(BodyKind::JS(body)) => Some(BodyKind::JS(body.duplicate(ctx)?)),
             Some(BodyKind::Channel(_)) | None => None,
+        })
+    }
+
+    #[js_method(adopt)]
+    fn adopt(&self, owner: &JSObject) -> JSResult<()> {
+        if let Some(BodyKind::JS(body)) = &self.body {
+            body.adopt(owner)?;
         }
+        Ok(())
     }
 
     #[js_method]
-    fn clone(&self) -> JSResult<Self> {
-        if self.body_used() {
+    fn clone(&self, ctx: JSContext) -> JSResult<Self> {
+        if self.body_used(ctx.clone()) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "Cannot clone a Response whose body is already used",
@@ -223,7 +238,7 @@ impl Response {
             .with_name("TypeError")
             .into());
         }
-        if self.has_streaming_body() {
+        if self.has_streaming_body(&ctx) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "Response.clone() does not support streaming bodies; tee the stream before cloning",
@@ -238,7 +253,7 @@ impl Response {
             headers: self.headers.clone(),
             status: self.status,
             status_text: self.status_text.clone(),
-            body: self.clone_body_kind(),
+            body: self.clone_body_kind(&ctx)?,
             consumed: Rc::new(Cell::new(self.consumed.get())),
             redirected: self.redirected,
             type_: self.type_.clone(),
@@ -248,11 +263,16 @@ impl Response {
     }
 
     #[js_method(getter)]
-    fn body(&self, ctx: JSContext) -> Option<JSObject> {
+    fn body(&self, ctx: JSContext, this: This<JSObject>) -> Option<JSObject> {
         // Return cached stream if we already created one
-        if let Some(obj) = self.body_stream.borrow().as_ref() {
-            return Some(obj.clone());
+        if let Some(obj) = self.body_stream_object(&ctx) {
+            return Some(obj);
         }
+        let cache = |obj: &JSObject| {
+            if let Ok(held) = Held::new(&this, obj.clone()) {
+                self.body_stream.replace(Some(held));
+            }
+        };
 
         // Create and cache a stream based on the current body kind
         match &self.body {
@@ -264,7 +284,7 @@ impl Response {
                 if let Ok(jsrs) = JSReadableStream::from_shared_receiver(&ctx, inner.shared_slot())
                 {
                     let obj = jsrs.into_object();
-                    self.body_stream.replace(Some(obj.clone()));
+                    cache(&obj);
                     Some(obj)
                 } else {
                     None
@@ -278,7 +298,7 @@ impl Response {
                 });
                 if let Ok(jsrs) = JSReadableStream::from_receiver(&ctx, rx) {
                     let obj = jsrs.into_object();
-                    self.body_stream.replace(Some(obj.clone()));
+                    cache(&obj);
                     Some(obj)
                 } else {
                     None
@@ -288,8 +308,9 @@ impl Response {
                 // Materialize JS body into a one-shot stream
                 let (tx, rx) = mpsc::channel::<Result<Bytes, String>>(1);
                 let body_clone = body.clone();
-                rong::spawn_local(async move {
-                    match body_clone.bytes().await {
+                let body_ctx = ctx.clone();
+                ctx.spawn_task(async move {
+                    match body_clone.bytes(&body_ctx).await {
                         Ok(bytes) => {
                             let _ = tx.send(Ok(bytes)).await;
                         }
@@ -300,7 +321,7 @@ impl Response {
                 });
                 if let Ok(jsrs) = JSReadableStream::from_receiver(&ctx, rx) {
                     let obj = jsrs.into_object();
-                    self.body_stream.replace(Some(obj.clone()));
+                    cache(&obj);
                     Some(obj)
                 } else {
                     None
@@ -311,13 +332,14 @@ impl Response {
     }
 
     async fn body_to_bytes_parts(
+        ctx: &JSContext,
         body: Option<&BodyKind>,
         headers: http::HeaderMap,
         body_stream: Option<JSObject>,
         abort_receiver: Option<AbortReceiver>,
     ) -> JSResult<Bytes> {
         match body {
-            Some(BodyKind::JS(body)) => body.bytes().await,
+            Some(BodyKind::JS(body)) => body.bytes(ctx).await,
             Some(BodyKind::Buffered(bytes)) => {
                 crate::body::decompress_bytes(bytes.clone(), &headers)
             }
@@ -355,7 +377,7 @@ impl Response {
                         loop {
                             tokio::select! {
                                 biased;
-                                abort_reason = receiver.recv() => {
+                                abort_reason = receiver.recv(ctx) => {
                                     return Err(RongJSError::from_thrown_value(abort_reason));
                                 }
                                 chunk = rx.recv() => {
@@ -389,12 +411,10 @@ impl Response {
         }
     }
 
-    async fn body_to_bytes(&self) -> JSResult<Bytes> {
-        let body_stream = {
-            let body_stream = self.body_stream.borrow();
-            body_stream.as_ref().cloned()
-        };
+    async fn body_to_bytes(&self, ctx: &JSContext) -> JSResult<Bytes> {
+        let body_stream = self.body_stream_object(ctx);
         Self::body_to_bytes_parts(
+            ctx,
             self.body.as_ref(),
             self.headers.as_header_map().clone(),
             body_stream,
@@ -404,8 +424,8 @@ impl Response {
     }
 
     #[js_method]
-    async fn text(&self) -> JSResult<String> {
-        if self.body_used() {
+    async fn text(&self, ctx: JSContext) -> JSResult<String> {
+        if self.body_used(ctx.clone()) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "body used already for: text",
@@ -414,13 +434,13 @@ impl Response {
             .into());
         }
         self.consumed.set(true);
-        let bytes = self.body_to_bytes().await?;
+        let bytes = self.body_to_bytes(&ctx).await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     #[js_method]
     async fn json(&self, ctx: JSContext) -> JSResult<JSValue> {
-        if self.body_used() {
+        if self.body_used(ctx.clone()) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "body used already for: json",
@@ -429,14 +449,14 @@ impl Response {
             .into());
         }
         self.consumed.set(true);
-        let bytes = self.body_to_bytes().await?;
+        let bytes = self.body_to_bytes(&ctx).await?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         text.as_str().json_to_js_value(&ctx)
     }
 
     #[js_method]
-    async fn blob(&self) -> JSResult<Blob> {
-        if self.body_used() {
+    async fn blob(&self, ctx: JSContext) -> JSResult<Blob> {
+        if self.body_used(ctx.clone()) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "body used already for: blob",
@@ -445,7 +465,7 @@ impl Response {
             .into());
         }
         self.consumed.set(true);
-        let bytes = self.body_to_bytes().await?;
+        let bytes = self.body_to_bytes(&ctx).await?;
         let mime = self
             .headers
             .get(Coerced("Content-Type".to_string()))?
@@ -455,7 +475,7 @@ impl Response {
 
     #[js_method(rename = "arrayBuffer")]
     async fn array_buffer(&self, ctx: JSContext) -> JSResult<JSArrayBuffer> {
-        if self.body_used() {
+        if self.body_used(ctx.clone()) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "body used already for: arrayBuffer",
@@ -464,13 +484,13 @@ impl Response {
             .into());
         }
         self.consumed.set(true);
-        let bytes = self.body_to_bytes().await?;
+        let bytes = self.body_to_bytes(&ctx).await?;
         JSArrayBuffer::from_bytes(&ctx, &bytes)
     }
 
     #[js_method(rename = "formData")]
     async fn form_data(&self, ctx: JSContext) -> JSResult<JSObject> {
-        if self.body_used() {
+        if self.body_used(ctx.clone()) {
             return Err(HostError::new(
                 rong::error::E_INVALID_STATE,
                 "body used already for: formData",
@@ -480,7 +500,7 @@ impl Response {
         }
         self.consumed.set(true);
 
-        let bytes = self.body_to_bytes().await?;
+        let bytes = self.body_to_bytes(&ctx).await?;
         let content_type = self
             .headers
             .get(Coerced("Content-Type".to_string()))?
@@ -534,28 +554,6 @@ impl Response {
             type_: "default".to_string(),
             ..Default::default()
         })
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        // Mark the JS values this Response holds a reference of its own to:
-        // - BodyKind::JS holds an HttpBody which wraps a JSValue
-        // - Cached body_stream JSObject if created
-        // Not the abort reason in `abort_receiver`: the watch channel owns
-        // that one reference, and every receiver of it — a cloned Response
-        // shares the channel — marking it again made a GC cycle count it
-        // more than once and free it early. The channel keeps it alive.
-        let mut mark_fn = mark_fn;
-        if let Some(BodyKind::JS(js_body)) = &self.body {
-            mark_fn(&js_body.0);
-        }
-
-        if let Some(obj) = self.body_stream.borrow().as_ref() {
-            mark_fn(obj);
-        }
     }
 }
 
@@ -668,7 +666,7 @@ impl Response {
                 response.status,
                 response.headers.as_header_map().clone(),
                 response.body.clone(),
-                response.body_stream.borrow().as_ref().cloned(),
+                response.body_stream_object(&obj.context()),
                 response.abort_receiver.clone(),
             )
         };
@@ -680,7 +678,7 @@ impl Response {
                 HostBody::Stream(HostBodyStream::from_shared_slot(inner.shared_slot()))
             }
             Some(BodyKind::JS(body)) => {
-                if let Some(obj) = body.0.clone().into_object()
+                if let Some(obj) = body.object(&obj.context())
                     && let Ok(stream) = obj.borrow::<ReadableStream>()
                 {
                     let receiver = readable_stream_take_receiver(&stream).ok_or_else(|| {
@@ -692,6 +690,7 @@ impl Response {
                     HostBody::Stream(HostBodyStream::from_receiver(receiver))
                 } else {
                     let bytes = Self::body_to_bytes_parts(
+                        &obj.context(),
                         Some(&BodyKind::JS(body.clone())),
                         headers.clone(),
                         body_stream,

@@ -6,6 +6,33 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Host-held values
+
+- A JS value a host object kept from Rust (a listener, a signal's reason, a
+  body, a sink, a cached getter result) rooted that value. A value that led
+  back to its holder was never collected, and on JavaScriptCore any held
+  value, even a number, kept its whole context alive: AbortController,
+  EventTarget listeners, CustomEvent, Request/Response bodies and signals,
+  WritableStream, (De)CompressionStream, CryptoKey, `Rong.spawn` and Worker
+  handlers all pinned their context.
+- New `Held<T>`: the value lives in a runtime-wide JS `WeakMap` keyed by an
+  owner object, so the engine sees it exactly while the owner is reachable
+  and collects cycles through it. Rust keeps only a weak reference.
+  `Held::new(owner, v)`, `Held::unowned(ctx, v)` + `adopt(owner)`,
+  `get(ctx) -> Option<T>` (`None` once the owner is gone), `set(ctx, v)`.
+- Breaking: `JSClass::gc_mark_with` and `#[js_method(gc_mark)]` are removed.
+  Classes implement `JSClass::adopt(&self, owner)` / `#[js_method(adopt)]`,
+  called once when the instance object is created, to hand unowned `Held`
+  values to it. QuickJS classes no longer register a mark function.
+- Breaking, module APIs that now take the context because values are read
+  through `Held`: `AbortSignal::new()` (no context), `AbortSignal::reason(ctx)`,
+  `AbortReceiver::recv(ctx)` (new `aborted()` when no reason is needed),
+  `EventEmitter::has_listeners(ctx, key)` / `get_listener(ctx, key)`,
+  `WritableStream::get_writer(ctx)`, `Request::new(ctx, ..)`.
+- Closures that need their own object take `This<JSObject>` instead of
+  capturing it; `Rong.spawn` tasks use `ctx.spawn_task` and stop with the
+  context.
+
 ### HTTP
 
 - `Rong.SSE` takes `method` and `body` (string, ArrayBuffer or Uint8Array), and

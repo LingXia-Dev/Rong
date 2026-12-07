@@ -63,7 +63,7 @@ const PINNED: usize = 1;
 #[js_class]
 struct Probe {
     counter: usize,
-    held: Option<JSObject>,
+    held: Option<Held<JSObject>>,
 }
 
 impl Drop for Probe {
@@ -85,21 +85,13 @@ impl JSClass<JSEngineValue> for Probe {
     fn class_setup(class: &ClassSetup<JSEngineValue>) -> JSResult<()> {
         class.method(
             "hold",
-            |this: ThisMut<Probe>, value: JSObject| -> JSResult<()> {
-                this.borrow_mut()?.held = Some(value);
+            |this: This<JSObject>, value: JSObject| -> JSResult<()> {
+                let held = Held::new(&this, value)?;
+                this.borrow_mut::<Probe>()?.held = Some(held);
                 Ok(())
             },
         )?;
         Ok(())
-    }
-
-    fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        if let Some(held) = &self.held {
-            mark_fn(held.as_js_value());
-        }
     }
 }
 
@@ -107,10 +99,8 @@ impl JSClass<JSEngineValue> for Probe {
 /// drop each one.
 ///
 /// One probe is reachable from the global object, in a closure cycle. The
-/// other is unreachable but holds a value of its context from Rust, which on
-/// JavaScriptCore keeps the whole context alive until the engine finalizes
-/// the probe: a full collection and a sweep have to run before the context
-/// can go.
+/// other is unreachable and holds a value of its context, through the `Held`
+/// store: a full collection and a sweep have to run before either goes.
 fn retire_contexts(runtime: &JSRuntime, counter: usize) -> JSResult<()> {
     let script = format!(
         r#"(() => {{

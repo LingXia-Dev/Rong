@@ -2,6 +2,7 @@ mod class;
 mod context;
 pub mod error;
 pub mod function;
+mod held;
 mod interrupt;
 mod invoke;
 mod iterator;
@@ -37,6 +38,7 @@ pub use class::{Class, ClassSetup, JSClass};
 pub use context::{JSContext, PromiseHandlerRegistration, TaskScope};
 pub use error::{HostError, JSResult, RongJSError, illegal_constructor};
 pub use function::Constructor;
+pub use held::Held;
 pub use interrupt::{InterruptGuard, InterruptHandle, InterruptMode, InterruptSignal};
 pub use iterator::{
     IntoJSAsyncIteratorExt, IntoJSIteratorExt, JSAsyncIterator, JSIterator,

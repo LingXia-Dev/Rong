@@ -1,5 +1,5 @@
 use rong::{function::*, *};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -87,12 +87,57 @@ impl IntoJSValue<JSEngineValue> for EventKey {
 // blanket implementing to make EventKey can be as extracted from JSFunc
 impl rong::function::JSParameterType for EventKey {}
 
-/// Represents an event listener
-#[derive(Clone, PartialEq)]
-pub struct EventListener {
-    listener: JSFunc,
+/// A listener, kept alive by the emitter's JS object rather than from Rust.
+#[derive(Clone)]
+struct EventListener {
+    listener: Held<JSFunc>,
     // A boolean indicating the listener should be invoked at most once
     once: bool,
+}
+
+impl EventListener {
+    fn get(&self, ctx: &JSContext) -> Option<JSFunc> {
+        self.listener.get(ctx).ok().flatten()
+    }
+
+    fn is(&self, ctx: &JSContext, listener: &JSFunc) -> bool {
+        self.get(ctx).is_some_and(|held| &held == listener)
+    }
+}
+
+/// An event name as stored: a symbol is held by the emitter's JS object.
+#[derive(Clone)]
+enum StoredKey {
+    String(String),
+    Symbol(Held<JSSymbol>),
+}
+
+impl StoredKey {
+    fn new(owner: &JSObject, key: EventKey) -> JSResult<Self> {
+        Ok(match key {
+            EventKey::String(name) => StoredKey::String(name),
+            EventKey::Symbol(symbol) => StoredKey::Symbol(Held::new(owner, symbol)?),
+        })
+    }
+
+    fn matches(&self, ctx: &JSContext, key: &EventKey) -> bool {
+        match (self, key) {
+            (StoredKey::String(stored), EventKey::String(key)) => stored == key,
+            (StoredKey::Symbol(stored), EventKey::Symbol(key)) => stored
+                .get(ctx)
+                .ok()
+                .flatten()
+                .is_some_and(|stored| &stored == key),
+            _ => false,
+        }
+    }
+
+    fn key(&self, ctx: &JSContext) -> Option<EventKey> {
+        match self {
+            StoredKey::String(name) => Some(EventKey::String(name.clone())),
+            StoredKey::Symbol(symbol) => symbol.get(ctx).ok().flatten().map(EventKey::Symbol),
+        }
+    }
 }
 
 /// Trait for objects that can emit events
@@ -306,7 +351,7 @@ where
     ) -> JSResult<()> {
         let target = this.borrow::<Self>()?;
         let events = target.get_event_emitter();
-        let is_new = events.add_listener(key.clone(), listener, prepend, once)?;
+        let is_new = events.add_listener(&this, key.clone(), listener, prepend, once)?;
         if is_new {
             target.on_event_changed(key, true)?;
         }
@@ -320,14 +365,14 @@ where
     ) -> JSResult<()> {
         let target = this.borrow::<Self>()?;
         let events = target.get_event_emitter();
-        events.remove_listener(key, listener);
+        events.remove_listener(&this.context(), key, listener);
         Ok(())
     }
 
     fn event_names(this: This<JSObject>) -> JSResult<Vec<EventKey>> {
         let target = this.borrow::<Self>()?;
         let events = target.get_event_emitter();
-        events.event_names()
+        events.event_names(&this.context())
     }
 
     /// Emits an event with the given key and arguments.
@@ -384,7 +429,7 @@ where
         };
         let target = this.borrow::<Self>()?;
         let events = target.get_event_emitter();
-        events.remove_all_listeners(key)?;
+        events.remove_all_listeners(&this.context(), key)?;
         Ok(())
     }
 
@@ -395,41 +440,44 @@ where
     ) -> JSResult<u32> {
         let target = this.borrow::<Self>()?;
         let events = target.get_event_emitter();
-        events.listener_count(key, listener.0)
+        events.listener_count(&this.context(), key, listener.0)
+    }
+}
+
+impl EventEmitterInner {
+    fn find(&self, ctx: &JSContext, key: &EventKey) -> Option<usize> {
+        self.listeners
+            .iter()
+            .position(|(stored, _)| stored.matches(ctx, key))
     }
 }
 
 impl EventEmitter {
-    /// Returns whether this emitter currently has any listeners for `key`.
-    pub fn has_listeners(&self, key: &EventKey) -> bool {
+    fn lock(&self) -> JSResult<std::sync::MutexGuard<'_, EventEmitterInner>> {
         self.inner
             .lock()
+            .map_err(|_| HostError::new(rong::error::E_INTERNAL, "EventEmitter is poisoned").into())
+    }
+
+    /// Returns whether this emitter currently has any listeners for `key`.
+    pub fn has_listeners(&self, ctx: &JSContext, key: &EventKey) -> bool {
+        self.lock()
             .map(|events| {
                 events
-                    .listeners
-                    .get(key)
-                    .is_some_and(|listeners| !listeners.is_empty())
+                    .find(ctx, key)
+                    .is_some_and(|index| !events.listeners[index].1.is_empty())
             })
             .unwrap_or(false)
     }
 
     /// Returns the first listener function for the given event key, or None if no listeners exist
-    pub fn get_listener(&self, key: &EventKey) -> Option<JSFunc> {
-        self.inner.lock().ok().and_then(|inner| {
-            inner
-                .listeners
-                .get(key)
-                .and_then(|listeners| listeners.front().map(|l| l.listener.clone()))
-        })
+    pub fn get_listener(&self, ctx: &JSContext, key: &EventKey) -> Option<JSFunc> {
+        let events = self.lock().ok()?;
+        let index = events.find(ctx, key)?;
+        events.listeners[index].1.front()?.get(ctx)
     }
 
-    /// Adds an event listener
-    ///
-    /// # Arguments
-    /// - `key`: The event key
-    /// - `listener`: The event listener of JS Function
-    /// - `prepend`: Whether to add to the beginning of the listener list
-    /// - `once`: Whether the listener should only execute once
+    /// Adds an event listener, held by `owner`: the emitter's JS object.
     ///
     /// # Returns
     /// Returns a JSResult<bool> indicating if this is a new event type
@@ -438,23 +486,18 @@ impl EventEmitter {
     /// Returns an error if the listener count exceeds the maximum limit
     fn add_listener(
         &self,
+        owner: &JSObject,
         key: EventKey,
         listener: JSFunc,
         prepend: bool,
         once: bool,
     ) -> JSResult<bool> {
-        let mut events = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let is_new = !events.listeners.contains_key(&key);
+        let ctx = owner.context();
+        let mut events = self.lock()?;
+        let index = events.find(&ctx, &key);
+        let current_len = index.map_or(0, |index| events.listeners[index].1.len());
 
-        let max_listener = events.max_listener;
-
-        let current_len = events
-            .listeners
-            .get(&key)
-            .map(|listeners| listeners.len())
-            .unwrap_or(0);
-
-        if current_len as u32 >= max_listener {
+        if current_len as u32 >= events.max_listener {
             let warning = format!(
                 "EventEmitter overflow: {} listeners added. Use setMaxListeners() to increase limit",
                 current_len + 1,
@@ -462,31 +505,47 @@ impl EventEmitter {
             return Err(HostError::new(rong::error::E_INVALID_STATE, warning).into());
         }
 
-        let listener = EventListener { listener, once };
-        let listeners = events.listeners.entry(key).or_default();
+        let listener = EventListener {
+            listener: Held::new(owner, listener)?,
+            once,
+        };
+        let index = match index {
+            Some(index) => index,
+            None => {
+                events
+                    .listeners
+                    .push((StoredKey::new(owner, key)?, VecDeque::new()));
+                events.listeners.len() - 1
+            }
+        };
+        let listeners = &mut events.listeners[index].1;
         if prepend {
             listeners.push_front(listener);
         } else {
             listeners.push_back(listener);
         }
 
-        Ok(is_new)
+        Ok(current_len == 0)
     }
 
-    fn remove_listener(&self, key: EventKey, listener: JSFunc) {
-        let mut events = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        events
+    fn remove_listener(&self, ctx: &JSContext, key: EventKey, listener: JSFunc) {
+        let Ok(mut events) = self.lock() else {
+            return;
+        };
+        if let Some(index) = events.find(ctx, &key) {
+            events.listeners[index]
+                .1
+                .retain(|held| !held.is(ctx, &listener));
+        }
+    }
+
+    fn event_names(&self, ctx: &JSContext) -> JSResult<Vec<EventKey>> {
+        let events = self.lock()?;
+        Ok(events
             .listeners
-            .entry(key)
-            .and_modify(|listeners| listeners.retain(|l| l.listener != listener));
-    }
-
-    fn event_names(&self) -> JSResult<Vec<EventKey>> {
-        let events = self
-            .inner
-            .lock()
-            .map_err(|_| HostError::new(rong::error::E_INTERNAL, "EventEmitter is poisoned"))?;
-        Ok(events.listeners.keys().cloned().collect::<Vec<_>>())
+            .iter()
+            .filter_map(|(key, _)| key.key(ctx))
+            .collect())
     }
 
     fn do_emit(
@@ -496,116 +555,84 @@ impl EventEmitter {
         args: Vec<JSValue>,
         is_empty: &mut bool,
     ) -> JSResult<bool> {
-        // Capture the listeners in a temporary vector so callback execution does not hold the lock.
-        let listeners_snapshot = {
-            let events = self
-                .inner
-                .lock()
-                .map_err(|_| HostError::new(rong::error::E_INTERNAL, "EventEmitter is poisoned"))?;
-            match events.listeners.get(&key) {
-                Some(listeners) if !listeners.is_empty() => {
-                    let mut snapshot = Vec::with_capacity(listeners.len());
-                    snapshot.extend(listeners.iter().cloned());
-                    snapshot
+        let ctx = this.context();
+        // Snapshot the listeners so callback execution does not hold the lock.
+        let snapshot: Vec<EventListener> = {
+            let events = self.lock()?;
+            match events.find(&ctx, &key) {
+                Some(index) if !events.listeners[index].1.is_empty() => {
+                    events.listeners[index].1.iter().cloned().collect()
                 }
                 _ => return Ok(false),
             }
         };
 
-        let mut once_listeners_to_remove: Vec<JSFunc> = Vec::new();
+        let mut fired_once: Vec<JSFunc> = Vec::new();
+        let mut outcome = Ok(true);
 
         // Execute callbacks without holding the mutex to avoid deadlocks when listeners mutate state.
-        for listener in listeners_snapshot.iter() {
+        for listener in &snapshot {
+            let Some(function) = listener.get(&ctx) else {
+                continue;
+            };
             if listener.once {
-                once_listeners_to_remove.push(listener.listener.clone());
+                fired_once.push(function.clone());
             }
 
             // Propagate exceptions to JS (throw/reject).
-            if let Err(e) = listener
-                .listener
-                .call::<_, ()>(Some(this.clone()), (args.clone(),))
-            {
-                if !once_listeners_to_remove.is_empty() {
-                    let mut events = self.inner.lock().map_err(|_| {
-                        HostError::new(rong::error::E_INTERNAL, "EventEmitter is poisoned")
-                    })?;
-                    if let Some(listeners) = events.listeners.get_mut(&key) {
-                        listeners.retain(|l| !once_listeners_to_remove.contains(&l.listener));
-                        if listeners.is_empty() {
-                            events.listeners.remove(&key);
-                            *is_empty = true;
-                        }
-                    } else {
-                        *is_empty = true;
-                    }
-                }
-
-                return Err(e);
+            if let Err(e) = function.call::<_, ()>(Some(this.clone()), (args.clone(),)) {
+                outcome = Err(e);
+                break;
             }
         }
 
-        let mut events = self
-            .inner
-            .lock()
-            .map_err(|_| HostError::new(rong::error::E_INTERNAL, "EventEmitter is poisoned"))?;
-        let mut should_mark_empty = false;
-
-        {
-            if let Some(listeners) = events.listeners.get_mut(&key) {
-                if !once_listeners_to_remove.is_empty() {
-                    listeners.retain(|l| !once_listeners_to_remove.contains(&l.listener));
+        let mut events = self.lock()?;
+        match events.find(&ctx, &key) {
+            Some(index) => {
+                let listeners = &mut events.listeners[index].1;
+                if !fired_once.is_empty() {
+                    listeners.retain(|held| !fired_once.iter().any(|f| held.is(&ctx, f)));
                 }
-
                 if listeners.is_empty() {
-                    should_mark_empty = true;
+                    events.listeners.remove(index);
+                    *is_empty = true;
                 }
-            } else {
-                should_mark_empty = true;
             }
+            None => *is_empty = true,
         }
 
-        if should_mark_empty {
-            events.listeners.remove(&key);
-            *is_empty = true;
-        }
-
-        Ok(true)
+        outcome
     }
 
-    fn remove_all_listeners(&self, key: Option<EventKey>) -> JSResult<()> {
-        let mut events = self
-            .inner
-            .lock()
-            .map_err(|_| HostError::new(rong::error::E_INTERNAL, "EventEmitter is poisoned"))?;
+    fn remove_all_listeners(&self, ctx: &JSContext, key: Option<EventKey>) -> JSResult<()> {
+        let mut events = self.lock()?;
         match key {
             Some(key) => {
-                events.listeners.remove(&key);
-            }
-            None => {
-                // Clear all listeners and ensure proper cleanup
-                for listeners in events.listeners.values_mut() {
-                    // Use drain to ensure each listener is properly dropped
-                    listeners.drain(..).for_each(|_| {});
+                if let Some(index) = events.find(ctx, &key) {
+                    events.listeners.remove(index);
                 }
-                events.listeners.clear();
             }
+            None => events.listeners.clear(),
         }
         Ok(())
     }
 
-    fn listener_count(&self, key: EventKey, listener: Option<JSFunc>) -> JSResult<u32> {
-        let events = self
-            .inner
-            .lock()
-            .map_err(|_| HostError::new(rong::error::E_INTERNAL, "EventEmitter is poisoned"))?;
-        let count = if let Some(listeners) = events.listeners.get(&key) {
-            if let Some(listener) = listener {
-                listeners.iter().filter(|l| l.listener == listener).count()
-            } else {
-                listeners.len()
+    fn listener_count(
+        &self,
+        ctx: &JSContext,
+        key: EventKey,
+        listener: Option<JSFunc>,
+    ) -> JSResult<u32> {
+        let events = self.lock()?;
+        let count = match events.find(ctx, &key) {
+            Some(index) => {
+                let listeners = &events.listeners[index].1;
+                match listener {
+                    Some(listener) => listeners.iter().filter(|l| l.is(ctx, &listener)).count(),
+                    None => listeners.len(),
+                }
             }
-        } else {
-            0
+            None => 0,
         };
         Ok(count as _)
     }
@@ -640,25 +667,16 @@ pub struct EventEmitter {
 }
 
 struct EventEmitterInner {
-    listeners: HashMap<EventKey, VecDeque<EventListener>>,
+    /// In the order event names were first added.
+    listeners: Vec<(StoredKey, VecDeque<EventListener>)>,
     max_listener: u32,
-}
-
-// Ensure EventEmitter releases resources when dropped
-impl Drop for EventEmitter {
-    fn drop(&mut self) {
-        let count = Rc::strong_count(&self.inner);
-        if count == 1 {
-            let _ = self.remove_all_listeners(None);
-        }
-    }
 }
 
 impl Default for EventEmitter {
     fn default() -> Self {
         Self {
             inner: Rc::new(Mutex::new(EventEmitterInner {
-                listeners: HashMap::new(),
+                listeners: Vec::new(),
                 max_listener: 10,
             })),
         }
@@ -670,24 +688,6 @@ impl EventEmitter {
     #[js_method(constructor)]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    #[js_method(gc_mark)]
-    pub fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        if let Ok(events) = self.inner.lock() {
-            for (key, listeners) in &events.listeners {
-                if let EventKey::Symbol(symbol) = key {
-                    mark_fn(symbol.as_js_value());
-                }
-
-                for listener in listeners {
-                    mark_fn(listener.listener.as_js_value());
-                }
-            }
-        }
     }
 }
 

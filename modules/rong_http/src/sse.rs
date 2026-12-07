@@ -192,7 +192,7 @@ impl SSE {
                     let (tx, rx) = oneshot::channel::<()>();
                     abort_rx = Some(rx);
                     tokio::task::spawn_local(async move {
-                        receiver.recv().await;
+                        receiver.aborted().await;
                         let _ = tx.send(());
                     });
                 }
@@ -374,13 +374,6 @@ impl SSE {
     async fn r#return(&self, ctx: JSContext) -> JSResult<JSObject> {
         self.close();
         Self::done_result(&ctx)
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
     }
 }
 

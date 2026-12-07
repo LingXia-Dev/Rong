@@ -3,7 +3,7 @@ use flate2::Compression;
 use flate2::write::{
     DeflateDecoder, DeflateEncoder, GzDecoder, GzEncoder, ZlibDecoder, ZlibEncoder,
 };
-use rong::{HostError, JSContext, JSObject, JSResult, JSValue, js_class, js_method};
+use rong::{Held, HostError, JSContext, JSObject, JSResult, js_class, js_method};
 use std::io::{self, Write};
 use tokio::sync::mpsc;
 
@@ -248,10 +248,11 @@ fn build_transform_pair(
     Ok((readable, writable))
 }
 
+/// Its two halves are held by its JS object.
 #[js_class]
 pub struct CompressionStream {
-    readable: JSObject,
-    writable: JSObject,
+    readable: Held<JSObject>,
+    writable: Held<JSObject>,
 }
 
 #[js_class]
@@ -260,33 +261,34 @@ impl CompressionStream {
     fn constructor(ctx: JSContext, format: String) -> JSResult<Self> {
         let format = CompressionFormat::parse(&format)?;
         let (readable, writable) = build_transform_pair(&ctx, format, false)?;
-        Ok(Self { readable, writable })
+        Ok(Self {
+            readable: Held::unowned(&ctx, readable),
+            writable: Held::unowned(&ctx, writable),
+        })
+    }
+
+    #[js_method(adopt)]
+    fn adopt(&self, owner: &JSObject) -> JSResult<()> {
+        self.readable.adopt(owner)?;
+        self.writable.adopt(owner)
     }
 
     #[js_method(getter)]
-    fn readable(&self) -> JSObject {
-        self.readable.clone()
+    fn readable(&self, ctx: JSContext) -> JSResult<Option<JSObject>> {
+        self.readable.get(&ctx)
     }
 
     #[js_method(getter)]
-    fn writable(&self) -> JSObject {
-        self.writable.clone()
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        mark_fn(self.readable.as_js_value());
-        mark_fn(self.writable.as_js_value());
+    fn writable(&self, ctx: JSContext) -> JSResult<Option<JSObject>> {
+        self.writable.get(&ctx)
     }
 }
 
+/// Its two halves are held by its JS object.
 #[js_class]
 pub struct DecompressionStream {
-    readable: JSObject,
-    writable: JSObject,
+    readable: Held<JSObject>,
+    writable: Held<JSObject>,
 }
 
 #[js_class]
@@ -295,26 +297,26 @@ impl DecompressionStream {
     fn constructor(ctx: JSContext, format: String) -> JSResult<Self> {
         let format = CompressionFormat::parse(&format)?;
         let (readable, writable) = build_transform_pair(&ctx, format, true)?;
-        Ok(Self { readable, writable })
+        Ok(Self {
+            readable: Held::unowned(&ctx, readable),
+            writable: Held::unowned(&ctx, writable),
+        })
+    }
+
+    #[js_method(adopt)]
+    fn adopt(&self, owner: &JSObject) -> JSResult<()> {
+        self.readable.adopt(owner)?;
+        self.writable.adopt(owner)
     }
 
     #[js_method(getter)]
-    fn readable(&self) -> JSObject {
-        self.readable.clone()
+    fn readable(&self, ctx: JSContext) -> JSResult<Option<JSObject>> {
+        self.readable.get(&ctx)
     }
 
     #[js_method(getter)]
-    fn writable(&self) -> JSObject {
-        self.writable.clone()
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        mark_fn(self.readable.as_js_value());
-        mark_fn(self.writable.as_js_value());
+    fn writable(&self, ctx: JSContext) -> JSResult<Option<JSObject>> {
+        self.writable.get(&ctx)
     }
 }
 

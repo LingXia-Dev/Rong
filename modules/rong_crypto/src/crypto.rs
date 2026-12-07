@@ -1,8 +1,6 @@
 //! The `Crypto` interface: `globalThis.crypto`.
 
-use rong::{
-    AnyJSTypedArray, JSContext, JSObject, JSResult, JSTypedArrayKind, JSValue, js_class, js_method,
-};
+use rong::{AnyJSTypedArray, JSContext, JSObject, JSResult, JSTypedArrayKind, js_class, js_method};
 
 use crate::error;
 
@@ -102,13 +100,6 @@ impl Crypto {
         let mut bytes = [0u8; 16];
         fill_random(&mut bytes)?;
         Ok(format_uuid_v4(bytes))
-    }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
     }
 }
 

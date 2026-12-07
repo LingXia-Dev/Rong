@@ -64,7 +64,7 @@ pub fn extract_impl(input: &ItemImpl) -> syn::Result<Option<Item>> {
     let mut constructor = None;
     let mut constructor_docs = Vec::new();
     let mut private_constructor = false;
-    let mut gc_mark_seen = false;
+    let mut adopt_seen = false;
     let mut members = Vec::new();
 
     // Parse each method's options once.
@@ -78,7 +78,7 @@ pub fn extract_impl(input: &ItemImpl) -> syn::Result<Option<Item>> {
         .collect::<syn::Result<_>>()?;
     let mut js_members = HashMap::<(bool, String), (bool, bool, bool)>::new();
     for (method, options) in &parsed {
-        if options.constructor || options.gc_mark {
+        if options.constructor || options.adopt {
             continue;
         }
         let key = (method.sig.receiver().is_none(), js_name(method, options));
@@ -118,14 +118,14 @@ pub fn extract_impl(input: &ItemImpl) -> syn::Result<Option<Item>> {
     for (m, opts) in &parsed {
         let m = *m;
         validate_js_method_signature(m, opts)?;
-        if opts.gc_mark {
-            if gc_mark_seen {
+        if opts.adopt {
+            if adopt_seen {
                 return Err(syn::Error::new_spanned(
                     m,
-                    "a js_class cannot declare more than one gc_mark method",
+                    "a js_class cannot declare more than one adopt method",
                 ));
             }
-            gc_mark_seen = true;
+            adopt_seen = true;
             continue;
         }
         let is_async = m.sig.asyncness.is_some();
@@ -605,8 +605,8 @@ mod tests {
                 #[js_method(getter, rename = "inTransaction")]
                 fn in_transaction(&self) -> JSResult<bool> { unimplemented!() }
 
-                #[js_method(gc_mark)]
-                fn gc(&self, _f: F) {}
+                #[js_method(adopt)]
+                fn adopt(&self, _owner: &JSObject) -> JSResult<()> { Ok(()) }
             }
         });
 
@@ -618,7 +618,7 @@ mod tests {
         assert!(ctor.params[0].optional);
         assert_eq!(ctor.params[0].ts_type, "string");
 
-        assert_eq!(c.members.len(), 2); // gc_mark skipped
+        assert_eq!(c.members.len(), 2); // adopt skipped
 
         let exec = &c.members[0];
         assert_eq!(exec.kind, MemberKind::Method);

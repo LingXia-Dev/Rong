@@ -7,7 +7,7 @@ use std::cell::Ref;
 struct Point {
     x: i32,
     y: i32,
-    jsobj: Option<JSObject>,
+    jsobj: Option<Held<JSObject>>,
 }
 
 impl Point {
@@ -27,8 +27,8 @@ impl Point {
         }
     }
 
-    fn set_jsobj(&mut self, obj: JSObject) {
-        self.jsobj = Some(obj);
+    fn set_jsobj(&mut self, held: Held<JSObject>) {
+        self.jsobj = Some(held);
     }
 }
 
@@ -94,24 +94,15 @@ impl JSClass<JSEngineValue> for Point {
 
         class.method(
             "setJSObj",
-            |this: ThisMut<Point>, callback: JSObject| -> JSResult<()> {
-                let mut point = this.borrow_mut()?;
-                point.set_jsobj(callback);
+            |this: This<JSObject>, callback: JSObject| -> JSResult<()> {
+                let held = Held::new(&this, callback)?;
+                this.borrow_mut::<Point>()?.set_jsobj(held);
                 Ok(())
             },
         )?;
 
         class.static_method("sadd", |x: i32, y: i32| Self::sadd(x, y))?;
         Ok(())
-    }
-
-    fn gc_mark_with<F>(&self, mut mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-        if let Some(obj) = &self.jsobj {
-            mark_fn(obj.as_js_value());
-        }
     }
 }
 

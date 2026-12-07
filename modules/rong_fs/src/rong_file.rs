@@ -156,13 +156,6 @@ impl RongFile {
     async fn writer(&self, options: Optional<FileSinkOptions>) -> JSResult<FileSink> {
         FileSink::create(&self.resolved, &self.path, options.0).await
     }
-
-    #[js_method(gc_mark)]
-    fn gc_mark_with<F>(&self, _mark_fn: F)
-    where
-        F: FnMut(&JSValue),
-    {
-    }
 }
 
 pub(crate) fn file(path: String) -> JSResult<RongFile> {

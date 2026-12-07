@@ -1,14 +1,14 @@
 pub use rong_core::err_data;
 pub use rong_core::{
     AnyJSTypedArray as CoreAnyJSTypedArray, Class as CoreClass, ClassSetup, Coerced, FromJSValue,
-    HostError, InterruptGuard, InterruptHandle, InterruptMode, IntoJSAsyncIteratorExt,
-    IntoJSIteratorExt, IntoJSValue, JSArray as CoreJSArray, JSArrayBuffer as CoreJSArrayBuffer,
-    JSAsyncIterator, JSBytes as CoreJSBytes, JSClass, JSContext as CoreJSContext, JSContextService,
-    JSDate as CoreJSDate, JSEngine, JSException as CoreJSException, JSFunc as CoreJSFunc,
-    JSIterator, JSObject as CoreJSObject, JSProxy as CoreJSProxy, JSResult,
-    JSRuntime as CoreJSRuntime, JSRuntimeService, JSSymbol as CoreJSSymbol,
-    JSTypedArray as CoreJSTypedArray, JSTypedArrayKind, JSValue as CoreJSValue, JSValueType,
-    JsonToJSValue, MemoryUsage, Promise as CorePromise,
+    Held as CoreHeld, HostError, InterruptGuard, InterruptHandle, InterruptMode,
+    IntoJSAsyncIteratorExt, IntoJSIteratorExt, IntoJSValue, JSArray as CoreJSArray,
+    JSArrayBuffer as CoreJSArrayBuffer, JSAsyncIterator, JSBytes as CoreJSBytes, JSClass,
+    JSContext as CoreJSContext, JSContextService, JSDate as CoreJSDate, JSEngine,
+    JSException as CoreJSException, JSFunc as CoreJSFunc, JSIterator, JSObject as CoreJSObject,
+    JSProxy as CoreJSProxy, JSResult, JSRuntime as CoreJSRuntime, JSRuntimeService,
+    JSSymbol as CoreJSSymbol, JSTypedArray as CoreJSTypedArray, JSTypedArrayKind,
+    JSValue as CoreJSValue, JSValueType, JsonToJSValue, MemoryUsage, Promise as CorePromise,
     PropertyDescriptor as CorePropertyDescriptor, RejectionEvent as CoreRejectionEvent,
     RejectionEvents, RongJSError, SharedBytes, Source, SourceKind, TaskScope, Uint8Clamped, error,
     illegal_constructor, install_async_iterator_symbol, install_iterator_symbol,
@@ -68,6 +68,7 @@ macro_rules! engine_api {
         pub type JSSymbol = $crate::CoreJSSymbol<JSEngineValue>;
         pub type JSFunc = $crate::CoreJSFunc<JSEngineValue>;
         pub type JSDate = $crate::CoreJSDate<JSEngineValue>;
+        pub type Held<T> = $crate::CoreHeld<T, JSEngineValue>;
         pub type Class = $crate::CoreClass<JSEngineValue>;
         pub type Promise = $crate::CorePromise<JSEngineValue>;
         pub type RejectionEvent = $crate::CoreRejectionEvent<JSEngineValue>;
@@ -205,9 +206,9 @@ use default_primary as primary;
 
 #[cfg(any(feature = "quickjs", feature = "jscore", feature = "jsvm"))]
 pub use primary::{
-    AnyJSTypedArray, Class, JSArray, JSArrayBuffer, JSBytes, JSContext, JSDate, JSEngineContext,
-    JSEngineValue, JSException, JSFunc, JSObject, JSProxy, JSRuntime, JSSymbol, JSTypedArray,
-    JSValue, Promise, PropertyDescriptor, RejectionEvent, RongJS,
+    AnyJSTypedArray, Class, Held, JSArray, JSArrayBuffer, JSBytes, JSContext, JSDate,
+    JSEngineContext, JSEngineValue, JSException, JSFunc, JSObject, JSProxy, JSRuntime, JSSymbol,
+    JSTypedArray, JSValue, Promise, PropertyDescriptor, RejectionEvent, RongJS,
 };
 
 // re-export macro public symbols to rong
