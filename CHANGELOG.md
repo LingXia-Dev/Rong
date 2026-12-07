@@ -17,7 +17,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   handlers all pinned their context.
 - New `Held<T>`: the value lives in a runtime-wide JS `WeakMap` keyed by an
   owner object, so the engine sees it exactly while the owner is reachable
-  and collects cycles through it. Rust keeps only a weak reference.
+  and collects cycles through it. Rust keeps only a slot id: no JS value, and
+  the store does not keep its runtime alive.
   `Held::new(owner, v)`, `Held::unowned(ctx, v)` + `adopt(owner)`,
   `get(ctx) -> Option<T>` (`None` once the owner is gone), `set(ctx, v)`.
 - Breaking: `JSClass::gc_mark_with` and `#[js_method(gc_mark)]` are removed.
@@ -27,6 +28,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Breaking, module APIs that now take the context because values are read
   through `Held`: `AbortSignal::new()` (no context), `AbortSignal::reason(ctx)`,
   `AbortReceiver::recv(ctx)` (new `aborted()` when no reason is needed),
+  `AbortReceiver::keep_signal(&object)` for a receiver that reports the reason
+  after its caller let go of the signal (`adopt(owner)`, `detached(ctx)`),
   `EventEmitter::has_listeners(ctx, key)` / `get_listener(ctx, key)`,
   `WritableStream::get_writer(ctx)`, `Request::new(ctx, ..)`.
 - Closures that need their own object take `This<JSObject>` instead of
