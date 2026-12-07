@@ -102,17 +102,17 @@ describe("Buffer", () => {
       assert.equal((await slice.arrayBuffer()).byteLength, 5);
     });
 
-    test("should reject text() on invalid UTF-8", async () => {
-      const read = new Blob([new Uint8Array([0x48, 0xff, 0xfe])]).text();
+    test("should replace invalid UTF-8 in text()", async () => {
+      const read = new Blob([new Uint8Array([0x48, 0xff, 0xe4, 0xbd, 0x49, 0xc3])]).text();
       assert(read instanceof Promise);
-      let error;
-      try {
-        await read;
-      } catch (e) {
-        error = e;
-      }
-      assert(error instanceof Error, "text() should reject");
-      assert.equal(error.code, "E_INVALID_DATA");
+      // One U+FFFD per maximal invalid subpart, including a truncated tail.
+      assert.equal(await read, "H\uFFFD\uFFFDI\uFFFD");
+    });
+
+    test("should strip only a leading BOM in text()", async () => {
+      const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+      assert.equal(await new Blob([bom, "A", bom, "B"]).text(), "A\uFEFFB");
+      assert.equal(await new Blob(["\uFEFF\uFEFFC"]).text(), "\uFEFFC");
     });
 
     test("should settle reads asynchronously", async () => {
@@ -199,16 +199,9 @@ describe("Buffer", () => {
       assert.equal(Array.from(bytes).join(), "1,2,3");
     });
 
-    test("should reject text() on invalid UTF-8", async () => {
-      const file = new File([new Uint8Array([0xc3])], "bad.txt");
-      let error;
-      try {
-        await file.text();
-      } catch (e) {
-        error = e;
-      }
-      assert(error instanceof Error, "text() should reject");
-      assert.equal(error.code, "E_INVALID_DATA");
+    test("should decode text() like a Blob", async () => {
+      const file = new File([new Uint8Array([0xef, 0xbb, 0xbf, 0x41, 0xc3])], "bad.txt");
+      assert.equal(await file.text(), "A\uFFFD");
     });
 
     test("should read a slice of a file", async () => {

@@ -90,7 +90,7 @@ impl Blob {
     /// Returns a promise that resolves with a text representation of the blob's data
     #[js_method]
     pub(crate) fn text(&self, ctx: JSContext) -> JSResult<Promise> {
-        Promise::settled(&ctx, self.decode_text())
+        Promise::settled(&ctx, Ok(self.decode_text()))
     }
 
     /// Returns a new Blob containing a subset of this blob's data
@@ -151,14 +151,13 @@ impl Blob {
 
     // Reads settle at once: the data is in memory, and a spawned read would
     // need a task executor that a host pumping its own microtasks lacks.
-    fn decode_text(&self) -> JSResult<String> {
-        String::from_utf8(self.data.to_vec()).map_err(|e| {
-            HostError::new(
-                rong::error::E_INVALID_DATA,
-                format!("Invalid UTF-8 sequence: {}", e),
-            )
-            .into()
-        })
+    // Text is Encoding's "UTF-8 decode": drop a leading BOM, replace invalid bytes.
+    fn decode_text(&self) -> String {
+        let bytes = self
+            .data
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .unwrap_or(&self.data[..]);
+        String::from_utf8_lossy(bytes).into_owned()
     }
 }
 
