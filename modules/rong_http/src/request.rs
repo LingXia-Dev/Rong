@@ -55,7 +55,7 @@ impl Request {
         Ok(Some(signal.clone()))
     }
 
-    fn signal_object(&self, ctx: &JSContext) -> JSResult<Option<JSObject>> {
+    pub(crate) fn signal_object(&self, ctx: &JSContext) -> JSResult<Option<JSObject>> {
         Ok(match &self.signal {
             Some(signal) => signal.get(ctx)?,
             None => None,

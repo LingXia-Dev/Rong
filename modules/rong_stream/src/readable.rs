@@ -95,7 +95,8 @@ struct PipeToOptions {
     prevent_abort: Option<bool>,
     #[js_name = "preventCancel"]
     prevent_cancel: Option<bool>,
-    signal: Option<AbortSignal>,
+    /// The signal's object: it holds the abort reason, so the pipe keeps it.
+    signal: Option<JSObject>,
 }
 
 #[js_class]
@@ -193,7 +194,11 @@ impl ReadableStream {
         let prevent_close = opts.prevent_close.unwrap_or(false);
         let prevent_abort = opts.prevent_abort.unwrap_or(false);
         let prevent_cancel = opts.prevent_cancel.unwrap_or(false);
-        let mut pipe_err = if let Some(sig) = &opts.signal
+        let signal = match &opts.signal {
+            Some(object) => Some(object.borrow::<AbortSignal>()?.clone()),
+            None => None,
+        };
+        let mut pipe_err = if let Some(sig) = &signal
             && sig.aborted()
         {
             Some(RongJSError::from_thrown_value(sig.reason(&ctx)?))
@@ -209,7 +214,7 @@ impl ReadableStream {
                 crate::writable::WritableStreamDefaultWriter::take_channel(&mut writer)
             && let Some(mut rx) = reader.take_channel()
         {
-            let mut abort_rx = opts.signal.as_ref().map(|s| s.subscribe());
+            let mut abort_rx = signal.as_ref().map(|s| s.subscribe());
 
             // Pump in Rust
             loop {
@@ -271,7 +276,7 @@ impl ReadableStream {
         }
 
         // Fallback: JS-level pump
-        let mut abort_rx = opts.signal.as_ref().map(|s| s.subscribe());
+        let mut abort_rx = signal.as_ref().map(|s| s.subscribe());
         while pipe_err.is_none() {
             // Race read vs abort (if provided)
             let res_obj = if let Some(rx) = &mut abort_rx {
@@ -289,7 +294,7 @@ impl ReadableStream {
                 }
                 let chunk = r.get::<_, JSValue>("value")?;
                 // Also honor abort between read and write
-                if let Some(sig) = &opts.signal
+                if let Some(sig) = &signal
                     && sig.aborted()
                 {
                     pipe_err = Some(RongJSError::from_thrown_value(sig.reason(&ctx)?));

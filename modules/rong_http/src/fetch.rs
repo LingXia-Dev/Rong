@@ -138,7 +138,16 @@ pub async fn fetch(
     }
 
     // Get abort signal if present
-    let mut abort_receiver = request.abort_signal(&ctx)?.map(|signal| signal.subscribe());
+    // The receiver keeps the signal's object: the response reports the abort
+    // reason while its body is read, after this call and its request are gone.
+    let signal_object = request.signal_object(&ctx)?;
+    let mut abort_receiver = request.abort_signal(&ctx)?.map(|signal| {
+        let receiver = signal.subscribe();
+        match &signal_object {
+            Some(object) => receiver.keep_signal(object),
+            None => receiver,
+        }
+    });
 
     let mut redirect_count = 0;
     const MAX_REDIRECTS: u32 = 20;

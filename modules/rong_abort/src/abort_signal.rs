@@ -34,6 +34,9 @@ struct AbortSignalInner {
 #[derive(Clone, Debug)]
 pub struct AbortReceiver {
     inner: watch::Receiver<Option<Option<Held<JSValue>>>>,
+    /// The signal's JS object, when this receiver keeps it: see
+    /// [`keep_signal`](Self::keep_signal).
+    signal: Option<Held<JSObject>>,
 }
 
 impl Default for AbortSignal {
@@ -71,6 +74,7 @@ impl AbortSignal {
     pub fn subscribe(&self) -> AbortReceiver {
         AbortReceiver {
             inner: self.lock_inner().sender.subscribe(),
+            signal: None,
         }
     }
 
@@ -105,6 +109,41 @@ impl AbortSignal {
 }
 
 impl AbortReceiver {
+    /// Keeps the signal's JS object for as long as this receiver. The object
+    /// holds the abort reason, and often nothing else keeps it: a signal made
+    /// for one call, as in `fetch(url, { signal: AbortSignal.timeout(ms) })`,
+    /// is gone once it has fired. A receiver that reports the reason needs
+    /// this; one that only waits ([`aborted`](Self::aborted)) does not.
+    ///
+    /// Held from Rust until [`adopt`](Self::adopt) hands it to a host object.
+    #[must_use]
+    pub fn keep_signal(mut self, signal: &JSObject) -> Self {
+        self.signal = Some(Held::unowned(&signal.context(), signal.clone()));
+        self
+    }
+
+    /// Hands the kept signal to `owner`: the JS object of whatever holds this
+    /// receiver past the call that made it.
+    pub fn adopt(&self, owner: &JSObject) -> JSResult<()> {
+        match &self.signal {
+            Some(signal) => signal.adopt(owner),
+            None => Ok(()),
+        }
+    }
+
+    /// The same receiver with a hold of its own on the signal, for another
+    /// owner: clones share one hold, and its one owner.
+    pub fn detached(&self, ctx: &JSContext) -> JSResult<Self> {
+        let signal = match &self.signal {
+            Some(signal) => signal.get(ctx)?.map(|signal| Held::unowned(ctx, signal)),
+            None => None,
+        };
+        Ok(Self {
+            inner: self.inner.clone(),
+            signal,
+        })
+    }
+
     /// Waits for the abort and returns its reason.
     pub async fn recv(&mut self, ctx: &JSContext) -> JSValue {
         match self.wait().await.map(|reason| reason.get(ctx)) {
