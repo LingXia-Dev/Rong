@@ -6,7 +6,9 @@
 //   resolved  resolvedOptions()
 //   style     a component's part is digits (2 of them for 2-digit) or the
 //             name V8 writes, as the option asked
-//   value     an exact answer: a plural category, a case mapping, a tag list
+//   value     an exact answer: a plural category, a case mapping, a tag list, a
+//             normalization, a collator's order
+//   localeCompare  localeCompare orders differently from the Collator it stands for
 //   throws    one side threw
 (function (api, fixture) {
   const out = [];
@@ -108,10 +110,11 @@
         case 'string': return { value: c.s[c.method](c.locale) };
         case 'date': return { value: new Date(c.t)[c.method](c.locale, Object.assign({ timeZone: 'UTC' }, c.options)) };
         case 'number': return { value: Number(c.x).toLocaleString(c.locale) };
+        case 'normalize': return { value: c.s.normalize(c.form) };
         default: return { value: Intl.getCanonicalLocales(c.tag) };
       }
     });
-    const exact = c.kind === 'string' || c.kind === 'canonical';
+    const exact = c.kind === 'string' || c.kind === 'canonical' || c.kind === 'normalize';
     if (got.throws || c.want.throws) {
       if (got.throws !== c.want.throws) differ(c.id, 'throws', got, c.want);
     } else if (!sameJSON(got.value, c.want.value)) {
@@ -119,9 +122,35 @@
     }
   }
 
+  // The words in a collator's order, `=` marking one equal to the one before it.
+  const arrange = (words, compare) => {
+    const order = words.slice().sort(compare);
+    return order.map((w, i) => (i > 0 && compare(order[i - 1], w) === 0 ? '=' + w : w));
+  };
+
+  // A collator's resolved options and order; localeCompare with the same arguments must give
+  // the same order.
+  function collator(c) {
+    const id = c.locale + ' ' + JSON.stringify(c.options);
+    const f = attempt(() => new Intl.Collator(c.locale, c.options));
+    if (f.throws || c.want.throws) {
+      if (f.throws !== c.want.throws) differ(id, 'throws', f.throws ? f : 'constructed', c.want);
+      return;
+    }
+    if (!sameJSON(f.resolvedOptions(), c.want.resolved)) differ(id, 'resolved', f.resolvedOptions(), c.want.resolved);
+    const got = arrange(c.inputs, f.compare);
+    if (!sameJSON(got, c.want.order)) differ(id, 'value', got.join(' '), c.want.order.join(' '));
+    const viaLocaleCompare = arrange(c.inputs, (x, y) => x.localeCompare(y, c.locale, c.options));
+    if (!sameJSON(viaLocaleCompare, got)) differ(id, 'localeCompare', viaLocaleCompare.join(' '), got.join(' '));
+  }
+
   for (const c of fixture.cases) {
     if (api === 'toLocale') {
       toLocale(c);
+      continue;
+    }
+    if (api === 'co') {
+      collator(c);
       continue;
     }
     const id = c.locale + ' ' + JSON.stringify(c.options) + (c.range ? ' range' : '');

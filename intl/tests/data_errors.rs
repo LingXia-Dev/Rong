@@ -8,6 +8,8 @@ use std::sync::{Mutex, OnceLock};
 
 /// Locale services only: no plural data at all.
 const NO_PLURALS: &[u8] = include_bytes!("data/locale-services.postcard");
+/// Number and date data for `en` and `haw`, no collation data.
+const NO_COLLATION: &[u8] = include_bytes!("data/likely-common.postcard");
 /// 45 locales; no `sw`.
 const TEST_BLOB: &[u8] = include_bytes!("data/intl-test.postcard");
 
@@ -202,5 +204,29 @@ fn missing_break_rules_fall_back_and_are_reported_once() -> Result<(), String> {
     assert_eq!(lines_with("no grapheme break rules").len(), 1);
     assert_eq!(lines_with("no word break rules").len(), 1);
     assert_eq!(lines_with("no sentence break rules").len(), 1);
+    Ok(())
+}
+
+/// A blob without collation data: a language CLDR tailors (`haw`) is not available, so it
+/// resolves to a locale that is; one whose order is the root's (`en`) still is, and compares by
+/// code point, reported once.
+#[test]
+fn missing_collation_data_resolves_honestly_and_is_reported() -> Result<(), String> {
+    let rt = RongJS::runtime();
+    let data =
+        rong_intl::IntlData::try_from_static_blob(NO_COLLATION).map_err(|e| e.to_string())?;
+    let Some(ctx) = context(&rt, data, "en-US")? else {
+        return Ok(());
+    };
+    let got = eval(
+        &ctx,
+        "[new Intl.Collator('haw').resolvedOptions().locale, \
+          Intl.Collator.supportedLocalesOf(['haw', 'en']).join('+'), \
+          new Intl.Collator('en').compare('b', 'a'), 'a'.localeCompare('B', 'en'), \
+          'a'.localeCompare('b')].join()",
+    )?;
+    assert_eq!(got, "en-US,en,1,1,-1");
+    let lines = lines_with("no collation data");
+    assert_eq!(lines.len(), 1, "{lines:?}");
     Ok(())
 }

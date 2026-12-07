@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 const BLOB: &[u8] = include_bytes!("data/intl-test.postcard");
-/// The Chinese and Japanese word dictionary, as a supplement to the blob.
+/// The word dictionaries and the NFC compositions, as a supplement to the blob.
 const DICTIONARIES: &[u8] = include_bytes!("data/dictionaries.postcard");
 const HARNESS: &str = include_str!("conformance/harness.js");
 const FILES: &[(&str, &str)] = &[
@@ -38,6 +38,7 @@ const FILES: &[(&str, &str)] = &[
     ("robustness.js", include_str!("conformance/robustness.js")),
     ("regressions.js", include_str!("conformance/regressions.js")),
     ("segmenter.js", include_str!("conformance/segmenter.js")),
+    ("collator.js", include_str!("conformance/collator.js")),
 ];
 
 fn log(line: &str) {
@@ -424,5 +425,45 @@ fn default_to_locale_follows_settings() -> Result<(), String> {
         "(1234.5).toLocaleString('en') + ' ' + new Date(0).toLocaleTimeString('de', { timeZone: 'UTC' })",
     )?;
     assert_eq!(explicit, "1,234.5 00:00:00");
+    Ok(())
+}
+
+/// `String.prototype.normalize` is replaced only where the engine's is missing or partial, as on
+/// HarmonyOS's JSVM (a V8 without ICU), whose normalize returns the text unchanged.
+#[test]
+fn a_partial_normalize_is_replaced_and_a_full_one_kept() -> Result<(), String> {
+    let rt = RongJS::runtime();
+    let ctx = rt.context();
+    let native: bool = eval(&ctx, "typeof globalThis.Intl !== 'undefined'")?;
+    if native {
+        log("normalize: skipped on the reference, whose Intl is the engine's");
+        return Ok(());
+    }
+    eval::<()>(
+        &ctx,
+        "var full = String.prototype.normalize;
+         String.prototype.normalize = function normalize() { return String(this); };",
+    )?;
+    install_intl(&ctx, None)?;
+    let forms: String = eval(
+        &ctx,
+        "String.prototype.normalize !== full && ['NFC', 'NFD', 'NFKC', 'NFKD']
+           .map((f) => escape('\\u1e9b\\u0323'.normalize(f))).join(' ')",
+    )?;
+    assert_eq!(
+        forms, "%u1E9B%u0323 %u017F%u0323%u0307 %u1E69 s%u0323%u0307",
+        "the four forms"
+    );
+    let same: bool = eval(
+        &ctx,
+        "'\\ud800\\u0301e\\u0301'.normalize() === '\\ud800\\u0301\\u00e9' && 'A\\u030a'.normalize() === '\\u00c5'",
+    )?;
+    assert!(same, "a lone surrogate stays and splits the text");
+
+    let ctx = rt.context();
+    eval::<()>(&ctx, "var full = String.prototype.normalize;")?;
+    install_intl(&ctx, None)?;
+    let kept: bool = eval(&ctx, "String.prototype.normalize === full")?;
+    assert!(kept, "the engine's full normalize is kept");
     Ok(())
 }

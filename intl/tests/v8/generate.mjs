@@ -310,6 +310,37 @@ function listCases() {
   return cases;
 }
 
+// Collator and localeCompare -----------------------------------------
+
+// The words each collator puts in order, each one marked `=` when it compares equal to the one
+// before it, so an order and the equalities it holds are both checked.
+const WORDS = ['', 'a', 'A', '\u00e1', '\u00e4', 'a\u0308', '\u00e5', 'b', 'B', 'ch', 'cz', 'c', '\u00e7', 'd', 'h', 'i',
+  '\u0131', 'I', '\u0130', 'o', '\u00f6', 'oe', 'z', 'Z', '\u00df', 'ss', 'a-b', 'ab', 'a b', 'a_b', '1', '2', '10', 'a1', 'a2', 'a10',
+  '-1', '\u00bd', '\u0430', '\u0451', '\u0435', '\u03b1', '\u05d0', '\u0627', '\u0e01', '\u0e40\u0e01', '\u4e2d', '\u963f',
+  '\u7238', '\u957f', '\u3042', '\u30a2', '\uac00', '\u1100\u1161', '\u{1f600}', '$', '\u20ac', '@', '\ufb01', 'fi'];
+const COLLATOR_LOCALES = [...LOCALES, 'sv', 'da', 'cs', 'lt', 'es-u-co-trad', 'de-u-co-phonebk', 'zh-u-co-stroke'];
+const COLLATOR_OPTIONS = [{}, { sensitivity: 'base' }, { sensitivity: 'accent' }, { sensitivity: 'case' },
+  { numeric: true }, { caseFirst: 'upper' }, { caseFirst: 'lower' }, { ignorePunctuation: true }, { usage: 'search' }];
+
+const arrange = (words, compare) => {
+  const order = words.slice().sort(compare);
+  return order.map((w, i) => (i > 0 && compare(order[i - 1], w) === 0 ? '=' + w : w));
+};
+
+function collatorCases() {
+  const cases = [];
+  for (const locale of COLLATOR_LOCALES) {
+    for (const options of COLLATOR_OPTIONS) {
+      cases.push({ locale, options, inputs: WORDS,
+        want: run(() => {
+          const f = new Intl.Collator(locale, options);
+          return { resolved: f.resolvedOptions(), order: arrange(WORDS, f.compare) };
+        }) });
+    }
+  }
+  return cases;
+}
+
 // toLocale* and the locale list -----------------------------------------
 
 function toLocaleCases() {
@@ -336,6 +367,13 @@ function toLocaleCases() {
     cases.push({ id, kind: 'number', locale, x: '-1234567.891',
       want: run(() => ({ value: (-1234567.891).toLocaleString(locale) })) });
   }
+  const texts = ['A\u030a', '\u00c5', '\u212b', '\ufb01', '\u1e9b\u0323', '\u1e0b\u0323', 'q\u0307\u0323', '\uac00', '\u1100\u1161\u11a8',
+    '\u2126', '\u00bd', '\u2460', '\u3300', '\uff21', 'e\u0301\u0302', 'e\u0302\u0301', '\u0f73', '\u{1d15e}', 'Stra\u00dfe \u01c5'];
+  for (const s of texts) {
+    for (const form of ['NFC', 'NFD', 'NFKC', 'NFKD']) {
+      cases.push({ id: `normalize ${form} ${JSON.stringify(s)}`, kind: 'normalize', form, s, want: run(() => ({ value: s.normalize(form) })) });
+    }
+  }
   const tags = ['EN-us', 'zh-hant-tw', 'sr-latn-rs', 'de-DE-u-co-phonebk', 'und', 'iw', 'in-ID', 'sh', 'zh-min-nan',
     'x-private', 'en-u-ca-gregory-nu-latn', 'en-US-u-va-posix', 'ja-JP-u-ca-japanese-x-foo', 'art-lojban', 'cel-gaulish',
     'mo', 'aar', 'hy-arevela', 'en-GB-oed', 'sgn-GR', 'ji'];
@@ -353,6 +391,7 @@ const FILES = {
   'relative-time-format.json': relativeTimeCases,
   'list-format.json': listCases,
   'to-locale.json': toLocaleCases,
+  'collator.json': collatorCases,
 };
 const reference = { node: process.version, v8: process.versions.v8, icu: process.versions.icu, cldr: process.versions.cldr, tz: process.versions.tz };
 for (const [file, make] of Object.entries(FILES)) {

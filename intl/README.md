@@ -28,7 +28,7 @@ QuickJS and none of this code or data.
 | (`NumberFormat`, currency, unit, notation & range) | `style: "currency"` and `"unit"`, `scientific`/`engineering`/`compact` notation, `formatRange`/`formatRangeToParts`, CLDR unit table (`src/cldr_units.rs`) | to be measured | | | | |
 | (`RelativeTimeFormat`, `ListFormat`) | `Intl.RelativeTimeFormat` and `Intl.ListFormat` (`format`, `formatToParts`, `resolvedOptions`, `supportedLocalesOf`) | to be measured | | | | |
 | (`Segmenter`) | `Intl.Segmenter` (`segment`, `containing`, the segment iterator, `resolvedOptions`, `supportedLocalesOf`) over ICU4X's grapheme, word and sentence segmenters | to be measured | | | | |
-| `intl-collator` (planned, with `Collator`) | `Collator` code; its data is a separate optional blob (about 585 KB at root) | to be measured | | | | |
+| (`Collator`, `localeCompare`, `normalize`) | `Intl.Collator` (`compare`, `resolvedOptions`, `supportedLocalesOf`) over ICU4X's collator; `String.prototype.localeCompare` through it; `String.prototype.normalize` where the engine's is missing or partial | to be measured | | | | |
 
 Sizes are added to a stripped release `cdylib` (`opt-level = "s"`, LTO, one
 codegen unit) that runs one QuickJS script; KB is 1,024 bytes. Linux is
@@ -55,11 +55,18 @@ How the tag list maps to what is exported:
   exports about 100 English locales (`en-001`, `en-150`, `en-GB`, ...),
   263 KB against 103 KB for `en-US`. Name the regions the app needs instead.
 - `none` exports only root data; `modern` exports every modern locale.
-- Collation is large (about 585 KB at root) and will be its own optional
-  blob. `Collator` is not implemented yet; the plan is that without the
-  collation data it compares in code-point order after NFC normalization and
-  says so once in the log, and cannot honour `sensitivity: "base"` or
-  `"accent"`.
+- `Intl.Collator` and `localeCompare` read `CollationRootV1`, `CollationTailoringV1`,
+  `CollationDiacriticsV1`, `CollationJamoV1`, `CollationMetadataV1`, `CollationReorderingV1`,
+  `CollationSpecialPrimariesV1`, `NormalizerNfdDataV1` and `NormalizerNfdTablesV1`. Any language
+  brings the root and the Chinese tailorings (`und-Hans`, `und-Hant`): 586 KB (253 KB gzipped)
+  for `en`. A language's own tailoring adds little (`sv`, `de`, `es`, `vi`, `tr`, `cs`: 2 KB or
+  less; `ar` 9 KB) but for Japanese (93 KB) and Korean (223 KB); Chinese adds nothing more. A
+  language CLDR tailors is available only when the blob holds its tailoring: without it the
+  locale resolves to one that is available, and never sorts by the root under its own name. A
+  blob without the root compares by code point and says so once.
+- `String.prototype.normalize` is replaced only where the engine's fails one case of each form
+  (JSVM's returns the text unchanged); it reads the NFD data above and `NormalizerNfkdDataV1`,
+  `NormalizerNfkdTablesV1` and `NormalizerNfcV1`: 99 KB (28 KB gzipped) for the five.
 - `Intl.Segmenter` reads `SegmenterBreakGraphemeClusterV1`, `SegmenterBreakWordV1`,
   `SegmenterBreakWordOverrideV1`, `SegmenterBreakSentenceV1` and
   `SegmenterBreakSentenceOverrideV1`: 42 KB (11 KB gzipped) on a `full` blob. Without them it
