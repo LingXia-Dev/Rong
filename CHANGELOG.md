@@ -6,6 +6,15 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Encoding
+
+- Behaviour change: `btoa` and `atob` work on binary strings, one code unit
+  per byte. `btoa("é")` is `"6Q=="` (it was the base64 of UTF-8), a code
+  unit above 0xFF throws `InvalidCharacterError`, and `atob` returns bytes
+  as Latin-1 code units instead of decoding UTF-8. `atob` is forgiving:
+  ASCII whitespace and missing padding are accepted; malformed input throws
+  `InvalidCharacterError` (it threw `TypeError`).
+
 ### Blob reads
 
 - `Blob` and `File` `text()`, `arrayBuffer()` and `bytes()` return an

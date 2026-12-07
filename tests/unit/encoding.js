@@ -75,45 +75,74 @@ describe("TextDecoder", () => {
   });
 });
 
+function thrownName(fn) {
+  try {
+    fn();
+  } catch (e) {
+    return e.name;
+  }
+  return "no error";
+}
+
 describe("Base64 Encoding", () => {
   test("should encode a string to base64", () => {
-    const input = "Hello, World!";
-    const encoded = btoa(input);
-    expect(encoded).toBe("SGVsbG8sIFdvcmxkIQ==");
+    expect(btoa("Hello, World!")).toBe("SGVsbG8sIFdvcmxkIQ==");
   });
 
   test("should decode a base64 string", () => {
-    const input = "SGVsbG8sIFdvcmxkIQ==";
-    const decoded = atob(input);
-    expect(decoded).toBe("Hello, World!");
+    expect(atob("SGVsbG8sIFdvcmxkIQ==")).toBe("Hello, World!");
   });
 
-  test("should handle empty string encoding", () => {
-    const input = "";
-    const encoded = btoa(input);
-    expect(encoded).toBe("");
+  test("should handle empty strings", () => {
+    expect(btoa("")).toBe("");
+    expect(atob("")).toBe("");
   });
 
-  test("should handle empty string decoding", () => {
-    const input = "";
-    const decoded = atob(input);
-    expect(decoded).toBe("");
+  test("should round-trip all 256 byte values as a binary string", () => {
+    let binary = "";
+    for (let i = 0; i < 256; i++) binary += String.fromCharCode(i);
+    const encoded = btoa(binary);
+    expect(encoded.slice(0, 8)).toBe("AAECAwQF");
+    const decoded = atob(encoded);
+    expect(decoded.length).toBe(256);
+    for (let i = 0; i < 256; i++) {
+      if (decoded.charCodeAt(i) !== i) {
+        throw new Error(`byte ${i} decoded as ${decoded.charCodeAt(i)}`);
+      }
+    }
   });
 
-  test("should throw error when decoding invalid base64", () => {
-    const input = "InvalidBase64!";
-    expect(() => atob(input)).toThrow(/Failed to decode base64/);
+  test("should encode Latin-1 code units as single bytes", () => {
+    expect(btoa("é")).toBe("6Q==");
+    expect(atob("6Q==")).toBe("é");
+    // UTF-8 bytes stay bytes: atob never decodes them as UTF-8.
+    expect(atob("5L2g")).toBe("\u00e4\u00bd\u00a0");
   });
 
-  test("should handle non-ASCII characters in encoding", () => {
-    const input = "你好";
-    const encoded = btoa(input);
-    expect(encoded).toBe("5L2g5aW9");
+  test("should throw InvalidCharacterError for code units above 0xFF", () => {
+    expect(thrownName(() => btoa("€"))).toBe("InvalidCharacterError");
+    expect(thrownName(() => btoa("你好"))).toBe("InvalidCharacterError");
+    expect(thrownName(() => btoa("\ud800"))).not.toBe("no error");
   });
 
-  test("should handle non-ASCII characters in decoding", () => {
-    const input = "5L2g5aW9";
-    const decoded = atob(input);
-    expect(decoded).toBe("你好");
+  test("should accept whitespace and missing padding", () => {
+    expect(atob(" SGVs\tbG8s\nIFdv\fcmxk\rIQ ")).toBe("Hello, World!");
+    expect(atob("SGVsbG8sIFdvcmxkIQ")).toBe("Hello, World!");
+    expect(atob("YQ")).toBe("a");
+    expect(atob("YWI")).toBe("ab");
+    expect(atob("YWI=")).toBe("ab");
+    // Nonzero leftover bits are discarded, not rejected.
+    expect(atob("YR==")).toBe("a");
+    expect(atob("YQ= =")).toBe("a");
+  });
+
+  test("should throw InvalidCharacterError for malformed input", () => {
+    const malformed = [
+      "InvalidBase64!", "Y", "=", "YQ=", "YQ===", "abc==",
+      "Y=Q=", "ab=c", "YQ==YQ==", "-_8=", "6Q\u00e9=",
+    ];
+    for (const bad of malformed) {
+      expect(thrownName(() => atob(bad))).toBe("InvalidCharacterError");
+    }
   });
 });
