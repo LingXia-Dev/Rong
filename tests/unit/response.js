@@ -153,6 +153,15 @@ describe("Response", () => {
       }
     });
 
+    test("should decode text and json like the Encoding standard", async () => {
+      const bom = [0xef, 0xbb, 0xbf];
+      const text = await new Response(new Uint8Array([...bom, 0x41, ...bom, 0xff])).text();
+      expect(text).toBe("A\uFEFF\uFFFD");
+      const json = await new Response(new Uint8Array([...bom, ...new TextEncoder().encode('{"ok":1}')])).json();
+      expect(json.ok).toBe(1);
+      expect(await new Response("\uFEFFhi").text()).toBe("hi");
+    });
+
     test("should parse formData from urlencoded body", async () => {
       const params = new URLSearchParams();
       params.append("name", "Alice");

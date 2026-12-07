@@ -27,6 +27,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Behaviour change: `Blob` and `File` `text()` decode like the Encoding
   standard: a leading BOM is dropped and invalid UTF-8 becomes U+FFFD; they
   rejected with `E_INVALID_DATA`.
+- `Request` and `Response` `text()` and `json()` drop a leading UTF-8 BOM.
 
 ### Blob reads
 

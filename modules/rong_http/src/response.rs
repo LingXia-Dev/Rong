@@ -6,7 +6,7 @@ use rong::{
     *,
 };
 
-use crate::body::{BodyKind, HostBody, HostBodyStream, HttpBody};
+use crate::body::{BodyKind, HostBody, HostBodyStream, HttpBody, utf8_decode};
 use crate::formdata::FormData;
 use crate::header::Headers;
 use rong_abort::AbortReceiver;
@@ -447,7 +447,7 @@ impl Response {
         }
         self.consumed.set(true);
         let bytes = self.body_to_bytes(&ctx).await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(utf8_decode(&bytes))
     }
 
     #[js_method]
@@ -462,7 +462,7 @@ impl Response {
         }
         self.consumed.set(true);
         let bytes = self.body_to_bytes(&ctx).await?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = utf8_decode(&bytes);
         text.as_str().json_to_js_value(&ctx)
     }
 
