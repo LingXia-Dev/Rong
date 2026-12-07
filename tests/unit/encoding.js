@@ -20,6 +20,12 @@ describe("TextEncoder", () => {
     expect(encoded).toEqual(expected);
   });
 
+  test("should encode null as the string \"null\"", () => {
+    const encoder = new TextEncoder();
+    expect(encoder.encode(null)).toEqual(new Uint8Array([110, 117, 108, 108]));
+    expect(encoder.encode()).toEqual(new Uint8Array([]));
+  });
+
   test("should encode special characters (e.g., emoji) to Uint8Array", () => {
     const encoder = new TextEncoder();
     const encoded = encoder.encode("😊");
@@ -162,6 +168,27 @@ describe("TextDecoder", () => {
     expect(decoder.decode(new Uint8Array([0xe4]), { stream: 0 })).toBe("\uFFFD");
     expect(decoder.decode(new Uint8Array([0x41]), null)).toBe("A");
     expect(() => decoder.decode(new Uint8Array([0x41]), 1)).toThrow(TypeError);
+  });
+
+  test("should accept every UTF-8 label and reject others with RangeError", () => {
+    for (const label of ["utf-8", " UTF8 ", "unicode-1-1-utf-8", "x-unicode20utf8"]) {
+      expect(new TextDecoder(label).encoding).toBe("utf-8");
+    }
+    expect(() => new TextDecoder("")).toThrow(RangeError);
+    expect(() => new TextDecoder("latin2-nonsense")).toThrow(RangeError);
+  });
+
+  test("should convert constructor options with ToBoolean and accept null", () => {
+    const decoder = new TextDecoder("utf-8", { fatal: 1, ignoreBOM: "yes" });
+    expect(decoder.fatal).toBe(true);
+    expect(decoder.ignoreBOM).toBe(true);
+    expect(() => decoder.decode(new Uint8Array([0xff]))).toThrow(TypeError);
+    const lenient = new TextDecoder("utf-8", { fatal: 0, ignoreBOM: "" });
+    expect(lenient.fatal).toBe(false);
+    expect(lenient.ignoreBOM).toBe(false);
+    expect(new TextDecoder("utf-8", null).fatal).toBe(false);
+    expect(new TextDecoder(undefined, undefined).encoding).toBe("utf-8");
+    expect(() => new TextDecoder("utf-8", true)).toThrow(TypeError);
   });
 });
 

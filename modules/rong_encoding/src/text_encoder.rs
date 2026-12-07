@@ -9,14 +9,11 @@
 //! - **Efficient Encoding**: Provides both `encode` and `encodeInto` methods for different use cases.
 //! - **Streaming Support**: `encodeInto` allows partial encoding into existing buffers.
 //!
-//! ## Limitations
-//! - Only UTF-8 encoding is supported. Other encodings will result in a `TypeError`.
-//!
 //! ## Performance Considerations
 //! - `encode` creates a new `Uint8Array` for each call, which may allocate memory.
 //! - `encodeInto` allows reusing existing buffers, reducing allocations for repeated operations.
 
-use rong::*;
+use rong::{function::Optional, *};
 
 /// Implementation of the JavaScript `TextEncoder` interface.
 /// Encodes strings into UTF-8 byte sequences. Currently supports only UTF-8 encoding.
@@ -47,12 +44,11 @@ impl TextEncoder {
     ///
     /// A `Uint8Array` containing the UTF-8 encoded bytes of the input string.
     #[js_method]
-    fn encode(&self, ctx: JSContext, input: JSValue) -> JSResult<JSTypedArray> {
-        let input = if input.is_undefined() || input.is_null() {
-            String::new()
-        } else {
-            // The input is a USVString.
-            input.to_string_coerced()?
+    fn encode(&self, ctx: JSContext, input: Optional<JSValue>) -> JSResult<JSTypedArray> {
+        // `input` defaults to "" only when omitted; `null` is the string "null".
+        let input = match input.0 {
+            Some(input) if !input.is_undefined() => input.to_string_coerced()?,
+            _ => String::new(),
         };
         // Convert the string to UTF-8 bytes
         let bytes = input.as_bytes();
