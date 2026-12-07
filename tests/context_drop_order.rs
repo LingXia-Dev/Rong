@@ -2,6 +2,7 @@
 //! creation: an embedder that makes a context per task drops the older one
 //! whenever its last value goes, which can be after a newer one started.
 
+use rong_test::context_release::scrub_stack;
 use rong_test::*;
 
 fn tag(ctx: &JSContext, name: &str) -> JSResult<()> {
@@ -74,10 +75,12 @@ fn a_context_can_end_inside_a_collection() -> JSResult<()> {
     // collecting it finalizes its closure, which releases the first context.
     drop(first);
     second.eval::<()>(Source::from_bytes("delete globalThis.readFirst;"))?;
+    scrub_stack();
     rt.run_gc();
     second.eval::<()>(Source::from_bytes(
         "for (let i = 0; i < 1000; i++) { globalThis.kept = { from: 'second', i }; }",
     ))?;
+    scrub_stack();
     rt.run_gc();
     assert_eq!(read(&second)?, "second");
     Ok(())

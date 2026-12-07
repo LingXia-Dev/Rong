@@ -27,6 +27,7 @@
 ))]
 
 use rong_macro::js_class;
+use rong_test::context_release::in_deep_frames;
 use rong_test::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -152,7 +153,7 @@ fn a_shared_worker_reclaims_dropped_contexts() {
         .unwrap();
 
     rong.call_blocking_with_timeout(TASK_TIMEOUT, |runtime: JSRuntime, _receiver| async move {
-        retire_contexts(&runtime, SHARED)
+        in_deep_frames(|| retire_contexts(&runtime, SHARED))
     })
     .unwrap();
 
@@ -177,7 +178,7 @@ fn a_pinned_worker_reclaims_dropped_contexts() {
         TASK_TIMEOUT,
         0,
         |runtime: JSRuntime, _key, state, _receiver| async move {
-            (retire_contexts(&runtime, PINNED), state)
+            (in_deep_frames(|| retire_contexts(&runtime, PINNED)), state)
         },
     )
     .unwrap();
