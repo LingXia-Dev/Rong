@@ -11,7 +11,7 @@ pub struct AbortController {
 #[js_class]
 impl AbortController {
     #[js_method(constructor)]
-    fn new(ctx: JSContext) -> JSResult<JSObject> {
+    fn constructor(ctx: JSContext) -> JSResult<JSObject> {
         let controller = Class::lookup::<Self>(&ctx)?.instance(Self { signal: None });
         let signal = AbortSignal::create(&ctx)?;
         controller.borrow_mut::<Self>()?.signal = Some(Held::new(&controller, signal)?);
