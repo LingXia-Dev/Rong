@@ -19,6 +19,8 @@ const text = decoder.decode(new Uint8Array([72, 101, 108, 108, 111]));
 
 ## Base64
 
+`btoa` and `atob` work on binary strings, one character per byte; encode text with `TextEncoder` first.
+
 ```javascript
 const encoded = btoa("Hello");   // "SGVsbG8="
 const decoded = atob("SGVsbG8="); // "Hello"
