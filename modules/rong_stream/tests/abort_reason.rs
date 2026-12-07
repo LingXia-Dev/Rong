@@ -15,24 +15,24 @@ fn setup(ctx: &JSContext) -> JSResult<()> {
 fn rejection_name(prelude: &'static str, signal_expr: &'static str) -> String {
     let name = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let out = name.clone();
+    let script = format!(
+        r#"(async () => {{
+            let controller;
+            const source = new ReadableStream({{ start(c) {{ controller = c; }} }});
+            const sink = new WritableStream({{ write() {{}} }});
+            {prelude}
+            try {{
+                await source.pipeTo(sink, {{ signal: {signal_expr} }});
+                return "resolved";
+            }} catch (error) {{
+                return String(error && error.name);
+            }} finally {{
+                controller.close();
+            }}
+        }})()"#
+    );
     async_run!(move |ctx: JSContext| async move {
         setup(&ctx)?;
-        let script = format!(
-            r#"(async () => {{
-                let controller;
-                const source = new ReadableStream({{ start(c) {{ controller = c; }} }});
-                const sink = new WritableStream({{ write() {{}} }});
-                {prelude}
-                try {{
-                    await source.pipeTo(sink, {{ signal: {signal_expr} }});
-                    return "resolved";
-                }} catch (error) {{
-                    return String(error && error.name);
-                }} finally {{
-                    controller.close();
-                }}
-            }})()"#
-        );
         let settled: String = tokio::time::timeout(
             Duration::from_secs(5),
             ctx.eval_async(Source::from_bytes(script)),
@@ -42,8 +42,7 @@ fn rejection_name(prelude: &'static str, signal_expr: &'static str) -> String {
         *out.lock().unwrap() = settled;
         Ok(())
     });
-    let name = name.lock().unwrap().clone();
-    name
+    name.lock().unwrap().clone()
 }
 
 /// Control: the script keeps the signal.
