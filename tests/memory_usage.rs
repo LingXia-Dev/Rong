@@ -221,6 +221,8 @@ fn run_gc_reclaims_a_dropped_context() {
     let retired = runtime
         .memory_usage()
         .expect("memory_usage must remain available");
+    // Stale words the page's frames left below this one would keep it alive.
+    rong_test::context_release::scrub_stack();
     runtime.run_gc();
     let collected = runtime
         .memory_usage()
@@ -278,7 +280,11 @@ fn engine_timers_reclaim_a_dropped_context() {
     // length: bound the wait generously and poll at least every 50 ms.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut latest = retired;
+    let mut rounds = 0u32;
     while std::time::Instant::now() < deadline {
+        rounds += 1;
+        // Stale words the page's frames left below this one would keep it alive.
+        rong_test::context_release::scrub_stack();
         let next = runtime
             .run_engine_timers()
             .expect("source JavaScriptCore has engine timers");
@@ -291,7 +297,7 @@ fn engine_timers_reclaim_a_dropped_context() {
         std::thread::sleep(next.min(std::time::Duration::from_millis(50)));
     }
     panic!(
-        "engine timers must return most of a dropped context's heap: baseline={baseline:?}, retired={retired:?}, latest={latest:?}"
+        "engine timers must return most of a dropped context's heap after {rounds} rounds: baseline={baseline:?}, retired={retired:?}, latest={latest:?}"
     );
 }
 

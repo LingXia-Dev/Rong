@@ -10,6 +10,7 @@
     all(feature = "quickjs", not(feature = "jscore"), not(feature = "jsvm"))
 ))]
 
+use rong_test::context_release::scrub_stack;
 use rong_test::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -176,6 +177,7 @@ fn create_and_collect(
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let freed = loop {
+        scrub_stack();
         rt.run_gc();
         rt.run_pending_jobs();
         let freed = dropped.load(Ordering::SeqCst) - before;

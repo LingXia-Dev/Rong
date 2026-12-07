@@ -3,6 +3,7 @@
 //! thrown exception, and across native calls that drive more calls of their
 //! own, in the same context or another one.
 
+use rong_test::context_release::scrub_stack;
 use rong_test::*;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -68,6 +69,7 @@ fn rust_driven_calls_return_the_heap_to_baseline() -> Result<(), String> {
         ))
         .map_err(err)?;
 
+    scrub_stack();
     rt.run_gc();
     let baseline = used_heap(&ctx);
     let filler = "x".repeat(PAYLOAD_BYTES - 16);
@@ -91,6 +93,7 @@ fn rust_driven_calls_return_the_heap_to_baseline() -> Result<(), String> {
             }
         }
     }
+    scrub_stack();
     rt.run_gc();
     let retained = used_heap(&ctx);
     log_line(&format!(
@@ -270,6 +273,7 @@ const BATCH_PAYLOAD: usize = 1024;
 
 /// Used heap after collecting, from inside a native call.
 fn collected_heap(ctx: &JSContext) -> Option<usize> {
+    scrub_stack();
     ctx.runtime().run_gc();
     used_heap(ctx)
 }
