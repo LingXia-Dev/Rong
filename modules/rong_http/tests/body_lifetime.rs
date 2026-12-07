@@ -18,22 +18,22 @@ fn setup(ctx: &JSContext) -> JSResult<()> {
 fn read_text(prelude: &'static str, stream_expr: &'static str) -> String {
     let text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let out = text.clone();
+    let script = format!(
+        r#"(async () => {{
+            {prelude}
+            const reader = ({stream_expr}).getReader();
+            const decoder = new TextDecoder();
+            let text = "";
+            for (;;) {{
+                const {{ value, done }} = await reader.read();
+                if (done) break;
+                text += decoder.decode(value, {{ stream: true }});
+            }}
+            return text;
+        }})()"#
+    );
     async_run!(move |ctx: JSContext| async move {
         setup(&ctx)?;
-        let script = format!(
-            r#"(async () => {{
-                {prelude}
-                const reader = ({stream_expr}).getReader();
-                const decoder = new TextDecoder();
-                let text = "";
-                for (;;) {{
-                    const {{ value, done }} = await reader.read();
-                    if (done) break;
-                    text += decoder.decode(value, {{ stream: true }});
-                }}
-                return text;
-            }})()"#
-        );
         let read: String = tokio::time::timeout(
             Duration::from_secs(5),
             ctx.eval_async(Source::from_bytes(script)),
@@ -43,8 +43,7 @@ fn read_text(prelude: &'static str, stream_expr: &'static str) -> String {
         *out.lock().unwrap() = read;
         Ok(())
     });
-    let text = text.lock().unwrap().clone();
-    text
+    text.lock().unwrap().clone()
 }
 
 /// Control: the script keeps the response.
