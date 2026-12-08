@@ -39,7 +39,7 @@ fn run() -> Result<(), String> {
     if let Some(src) = args.src {
         let out = args.out.expect("validated by CliArgs::parse");
         let name = args.name.unwrap_or_else(|| dir_name(&src));
-        let module = module_from_crate(&CrateSrc { name, src })?;
+        let module = module_from_crate(&CrateSrc { name, src }, NamespaceScope::Global)?;
         if module.items.is_empty() {
             return Err("no JS-facing types found in the configured source graph".to_string());
         }
@@ -167,10 +167,14 @@ fn run_downstream_config(path: &Path, check: bool) -> Result<(), String> {
     let config: DownstreamConfig = serde_json::from_str(&source)
         .map_err(|error| format!("parse config {}: {error}", path.display()))?;
 
-    let module = module_from_crate(&CrateSrc {
-        name: config.name,
-        src: base.join(config.source),
-    })?;
+    let scope = NamespaceScope::from(config.namespaces);
+    let module = module_from_crate(
+        &CrateSrc {
+            name: config.name,
+            src: base.join(config.source),
+        },
+        scope,
+    )?;
     if module.items.is_empty() {
         return Err("no JS-facing types found in the configured source graph".to_string());
     }
@@ -184,7 +188,7 @@ fn run_downstream_config(path: &Path, check: bool) -> Result<(), String> {
         );
         rendered.push_str("\n\n");
     }
-    rendered.push_str(&render_module_scoped(&module, config.namespaces.into()));
+    rendered.push_str(&render_module_scoped(&module, scope));
     if !config.global_objects.is_empty() {
         rendered.push_str("declare global {\n");
         for (value, interface) in config.global_objects {
@@ -243,7 +247,7 @@ fn run_repository_mode(check: bool) -> Result<(), String> {
     let mut discovered = BTreeMap::new();
 
     for source in crates {
-        let module = module_from_crate(&source)?;
+        let module = module_from_crate(&source, NamespaceScope::Global)?;
         if !module.items.is_empty() {
             discovered.insert(module.module.clone(), module);
         }
@@ -440,7 +444,7 @@ fn rong_module_crates() -> Result<Vec<CrateSrc>, String> {
     Ok(out)
 }
 
-fn module_from_crate(c: &CrateSrc) -> Result<ModuleTypeDef, String> {
+fn module_from_crate(c: &CrateSrc, scope: NamespaceScope) -> Result<ModuleTypeDef, String> {
     let root = crate_root_file(&c.src)?;
     let module_dir = root
         .parent()
@@ -450,7 +454,7 @@ fn module_from_crate(c: &CrateSrc) -> Result<ModuleTypeDef, String> {
     let mut visited = HashSet::new();
     visit_file(&root, &module_dir, &[], &mut visited, &mut extraction)?;
     extraction.resolve_namespaces()?;
-    validate_declarations(&extraction.items)?;
+    validate_declarations(&extraction.items, scope)?;
     extraction.items.sort_by_key(sort_key);
     Ok(ModuleTypeDef {
         module: c.name.clone(),
@@ -458,7 +462,7 @@ fn module_from_crate(c: &CrateSrc) -> Result<ModuleTypeDef, String> {
     })
 }
 
-fn validate_declarations(items: &[Item]) -> Result<(), String> {
+fn validate_declarations(items: &[Item], scope: NamespaceScope) -> Result<(), String> {
     let mut declarations = BTreeMap::<&str, &'static str>::new();
     for item in items {
         let (name, kind) = match item {
@@ -466,7 +470,11 @@ fn validate_declarations(items: &[Item]) -> Result<(), String> {
             Item::Interface(value) => (value.name.as_str(), "interface"),
             Item::NumericEnum(value) => (value.name.as_str(), "numeric enum"),
             Item::Class(value) => (value.name.as_str(), "class"),
-            Item::Namespace(_) => continue,
+            // A global namespace interface lives outside the module's own scope.
+            Item::Namespace(value) => match scope {
+                NamespaceScope::Global => continue,
+                NamespaceScope::Module => (value.name.as_str(), "namespace interface"),
+            },
         };
         if let Some(previous) = declarations.insert(name, kind) {
             return Err(format!(
@@ -1009,10 +1017,13 @@ mod tests {
         )
         .unwrap();
 
-        let module = module_from_crate(&CrateSrc {
-            name: "fixture".into(),
-            src,
-        })
+        let module = module_from_crate(
+            &CrateSrc {
+                name: "fixture".into(),
+                src,
+            },
+            NamespaceScope::Global,
+        )
         .unwrap();
         let names: Vec<_> = module
             .items
@@ -1060,10 +1071,13 @@ mod tests {
         )
         .unwrap();
 
-        let module = module_from_crate(&CrateSrc {
-            name: "fixture".into(),
-            src,
-        })
+        let module = module_from_crate(
+            &CrateSrc {
+                name: "fixture".into(),
+                src,
+            },
+            NamespaceScope::Global,
+        )
         .unwrap();
         let namespace = module
             .items
@@ -1116,7 +1130,7 @@ mod tests {
                 docs: vec![],
             }),
         ];
-        assert!(validate_declarations(&duplicate).is_err());
+        assert!(validate_declarations(&duplicate, NamespaceScope::Global).is_err());
 
         let root = temp_dir("missing-class");
         let src = root.join("src");
@@ -1126,10 +1140,13 @@ mod tests {
             "js_api! { fn register(ctx) { namespace Lx = ctx.host_namespace(); class Missing = Missing; } }\n",
         )
         .unwrap();
-        let error = module_from_crate(&CrateSrc {
-            name: "fixture".into(),
-            src,
-        })
+        let error = module_from_crate(
+            &CrateSrc {
+                name: "fixture".into(),
+                src,
+            },
+            NamespaceScope::Global,
+        )
         .unwrap_err();
         assert!(error.contains("registered namespace class `Missing` was not found"));
         std::fs::remove_dir_all(root).unwrap();
@@ -1274,6 +1291,45 @@ mod tests {
             "{logic}"
         );
         assert!(logic.ends_with("export {};\n"), "{logic}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn module_namespace_colliding_with_an_exported_type_fails() {
+        let items = vec![
+            Item::Interface(rong_typegen::InterfaceDef {
+                name: "Lx".into(),
+                docs: vec![],
+                fields: vec![],
+            }),
+            Item::Namespace(NamespaceDef {
+                name: "Lx".into(),
+                members: vec![],
+            }),
+        ];
+        assert!(validate_declarations(&items, NamespaceScope::Global).is_ok());
+        let error = validate_declarations(&items, NamespaceScope::Module).unwrap_err();
+        assert!(
+            error.contains("`Lx`: generated as both interface and namespace interface"),
+            "{error}"
+        );
+
+        let root = temp_dir("downstream-namespaces-collision");
+        let types = write_two_block_logic_crate(&root);
+        std::fs::write(
+            root.join("crates/logic/src/lib.rs"),
+            std::fs::read_to_string(root.join("crates/logic/src/lib.rs")).unwrap()
+                + "\n#[derive(FromJSObject)] struct Lx { value: String }\n",
+        )
+        .unwrap();
+        run_downstream_config(&write_config(&types, ""), false).unwrap();
+        let error =
+            run_downstream_config(&write_config(&types, r#", "namespaces": "module""#), false)
+                .unwrap_err();
+        assert!(
+            error.contains("duplicate TypeScript declaration `Lx`"),
+            "{error}"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

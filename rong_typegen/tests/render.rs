@@ -334,3 +334,32 @@ fn module_scope_exports_namespace_interfaces_without_global_wrapper() {
         "declare global {\n  interface ClipboardApi {\n    /** Read the clipboard. */\n    read(): Promise<string>;\n  }\n}\n\n"
     );
 }
+
+#[test]
+fn module_scope_indents_values_and_multiline_docs() {
+    let module = ModuleTypeDef {
+        module: "logic".into(),
+        items: vec![Item::Namespace(NamespaceDef {
+            name: "Lx".into(),
+            members: vec![
+                NamespaceMember::Function(FunctionDef {
+                    name: "open".into(),
+                    docs: vec!["Open a page.".into(), "Resolves once shown.".into()],
+                    sig: FnSig {
+                        params: vec![param("url", "string", false)],
+                        ret: "Promise<void>".into(),
+                        ..Default::default()
+                    },
+                }),
+                NamespaceMember::Value(NamespaceValueDef {
+                    name: "clipboard".into(),
+                    ts_type: "ClipboardApi".into(),
+                }),
+            ],
+        })],
+    };
+    assert_eq!(
+        render_module_scoped(&module, NamespaceScope::Module),
+        "export interface Lx {\n  /**\n   * Open a page.\n   * Resolves once shown.\n   */\n  open(url: string): Promise<void>;\n  readonly clipboard: ClipboardApi;\n}\n\n"
+    );
+}
