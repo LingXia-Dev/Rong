@@ -15,7 +15,7 @@ pub enum Item {
     /// An interface generated from a `#[derive(FromJSObject)]` / `IntoJSObject`
     /// struct, or declared via a `ts_type` escape hatch.
     Interface(InterfaceDef),
-    /// Functions and values registered on a global namespace such as `Rong`.
+    /// Functions and values registered on a namespace object such as `Rong`.
     Namespace(NamespaceDef),
     /// A TypeScript-only alias whose source of truth lives beside the runtime bindings.
     TypeAlias(TypeAliasDef),
@@ -29,8 +29,8 @@ pub struct TypeAliasDef {
     pub docs: Vec<String>,
 }
 
-/// A global JavaScript namespace represented by an exact mergeable TypeScript
-/// interface name (for example `RongNamespace` or `Lx`).
+/// A namespace object type (for example `RongNamespace` or `Lx`); global or
+/// module scope is chosen at render time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NamespaceDef {
     pub name: String,

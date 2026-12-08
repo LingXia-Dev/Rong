@@ -33,13 +33,17 @@ Paths in the JSON configuration are relative to the configuration file:
   "out": "src/generated/logic.ts",
   "preludes": ["src/logic-prelude.ts"],
   "global_objects": { "lx": "Lx" },
+  "namespaces": "module",
   "profiles": { "logic-web": "src/logic-globals.d.ts" }
 }
 ```
 
-`namespaces` places each `js_api!` namespace interface: `"global"` (default)
-declares it inside `declare global`; `"module"` writes `export interface X` at
-module scope, so a prelude extending it must also declare it at module scope.
+`namespaces` (config mode only) places each `js_api!` namespace interface:
+`"global"` (default) declares it inside `declare global`; `"module"` writes
+`export interface X` at module scope. In module mode a prelude extends it with
+`export interface X`: a plain `interface X` fails to merge (TS2395), and one in
+`declare global` captures the `global_objects` binding, hiding the generated
+members.
 
 The `logic-web` profile supplies the DOM-free standard APIs installed by a Rong
 Logic runtime, including `fetch`, URL, encoding, events, abort, buffers,

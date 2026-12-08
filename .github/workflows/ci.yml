@@ -187,6 +187,9 @@ jobs:
         with:
           shared-key: typegen-ubuntu-24.04
 
+      - name: Test typegen
+        run: cargo test -p rong_typegen --all-features
+
       # Fails if the committed TS definitions are stale vs the Rust source.
       # Run `cargo run -p rong_typegen` to update them.
       - name: Check generated types

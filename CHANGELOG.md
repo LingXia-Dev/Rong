@@ -369,7 +369,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - A `rong-typegen` downstream config takes `"namespaces": "module"` to emit
   each `js_api!` namespace interface as `export interface X` in the generated
   module instead of inside `declare global`. The default, `"global"`, leaves
-  output unchanged.
+  output unchanged. In module mode third parties augment an interface with
+  `declare module "<pkg>" { interface Lx { … } }`, not `declare global`.
 
 ## [0.8.0] - 2026-11-22
 
