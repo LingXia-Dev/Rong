@@ -37,6 +37,10 @@ Paths in the JSON configuration are relative to the configuration file:
 }
 ```
 
+`namespaces` places each `js_api!` namespace interface: `"global"` (default)
+declares it inside `declare global`; `"module"` writes `export interface X` at
+module scope, so a prelude extending it must also declare it at module scope.
+
 The `logic-web` profile supplies the DOM-free standard APIs installed by a Rong
 Logic runtime, including `fetch`, URL, encoding, events, abort, buffers,
 streams, timers, and console.

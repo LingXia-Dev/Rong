@@ -1,7 +1,7 @@
 //! End-to-end descriptor rendering.
 
 use rong_typegen::model::*;
-use rong_typegen::render_module;
+use rong_typegen::{NamespaceScope, render_module, render_module_scoped};
 
 fn method(name: &str, docs: &[&str], params: Vec<Param>, ret: &str) -> Member {
     Member {
@@ -303,4 +303,34 @@ fn quotes_non_identifier_property_names() {
         })],
     });
     assert!(output.contains("\"open-file\"(): void;"), "{output}");
+}
+
+#[test]
+fn module_scope_exports_namespace_interfaces_without_global_wrapper() {
+    let module = ModuleTypeDef {
+        module: "logic".into(),
+        items: vec![Item::Namespace(NamespaceDef {
+            name: "ClipboardApi".into(),
+            members: vec![NamespaceMember::Function(FunctionDef {
+                name: "read".into(),
+                docs: vec!["Read the clipboard.".into()],
+                sig: FnSig {
+                    ret: "Promise<string>".into(),
+                    ..Default::default()
+                },
+            })],
+        })],
+    };
+    assert_eq!(
+        render_module_scoped(&module, NamespaceScope::Module),
+        "export interface ClipboardApi {\n  /** Read the clipboard. */\n  read(): Promise<string>;\n}\n\n"
+    );
+    assert_eq!(
+        render_module_scoped(&module, NamespaceScope::Global),
+        render_module(&module)
+    );
+    assert_eq!(
+        render_module(&module),
+        "declare global {\n  interface ClipboardApi {\n    /** Read the clipboard. */\n    read(): Promise<string>;\n  }\n}\n\n"
+    );
 }

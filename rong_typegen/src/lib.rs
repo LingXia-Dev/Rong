@@ -45,7 +45,7 @@ pub use model::{
     NamespaceDef, NamespaceMember, NamespaceValueDef, Param, TypeAliasDef,
 };
 #[cfg(feature = "typegen")]
-pub use render::render_module;
+pub use render::{NamespaceScope, render_module, render_module_scoped};
 
 /// DOM-free standard globals installed by Rong's Logic runtime profile.
 #[cfg(feature = "typegen")]
