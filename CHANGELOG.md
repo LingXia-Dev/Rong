@@ -364,6 +364,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
     `allocated_bytes`, `limit_bytes`, and `external_bytes`); `external_bytes`
     is outside `used_bytes`.
 
+### Types
+
+- A `rong-typegen` downstream config takes `"namespaces": "module"` to emit
+  each `js_api!` namespace interface as `export interface X` in the generated
+  module instead of inside `declare global`. The default, `"global"`, leaves
+  output unchanged.
+
 ## [0.8.0] - 2026-11-22
 
 Crate releases: `rong_core`, `rong`, `rong_quickjs`, `rong_jscore`,

@@ -9,8 +9,8 @@ use rong_typegen::model::{
     Item, ModuleTypeDef, NamespaceDef, NamespaceMember, NamespaceValueDef, TypeAliasDef,
 };
 use rong_typegen::{
-    JsApiEntry, JsApiInput, extract_function, extract_impl, extract_numeric_enum, extract_struct,
-    extract_union, render_module,
+    JsApiEntry, JsApiInput, NamespaceScope, extract_function, extract_impl, extract_numeric_enum,
+    extract_struct, extract_union, render_module, render_module_scoped,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -127,6 +127,26 @@ struct DownstreamConfig {
     global_objects: BTreeMap<String, String>,
     #[serde(default)]
     profiles: BTreeMap<RuntimeProfile, PathBuf>,
+    #[serde(default)]
+    namespaces: NamespaceMode,
+}
+
+/// Where `js_api!` namespace interfaces land in a downstream output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NamespaceMode {
+    #[default]
+    Global,
+    Module,
+}
+
+impl From<NamespaceMode> for NamespaceScope {
+    fn from(mode: NamespaceMode) -> Self {
+        match mode {
+            NamespaceMode::Global => NamespaceScope::Global,
+            NamespaceMode::Module => NamespaceScope::Module,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -164,7 +184,7 @@ fn run_downstream_config(path: &Path, check: bool) -> Result<(), String> {
         );
         rendered.push_str("\n\n");
     }
-    rendered.push_str(&render_module(&module));
+    rendered.push_str(&render_module_scoped(&module, config.namespaces.into()));
     if !config.global_objects.is_empty() {
         rendered.push_str("declare global {\n");
         for (value, interface) in config.global_objects {
@@ -1163,6 +1183,109 @@ mod tests {
         assert!(profile.contains("declare function fetch"));
         assert!(!profile.contains("interface Document"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn write_two_block_logic_crate(root: &Path) -> PathBuf {
+        let crate_src = root.join("crates/logic/src");
+        let types = root.join("packages/types");
+        std::fs::create_dir_all(&crate_src).unwrap();
+        std::fs::create_dir_all(&types).unwrap();
+        std::fs::write(
+            crate_src.join("lib.rs"),
+            r#"
+                #[derive(IntoJSObject)]
+                struct DeviceInfo { platform: String }
+
+                fn get_device_info() -> JSResult<DeviceInfo> { todo!() }
+                fn read_clipboard() -> JSResult<String> { todo!() }
+
+                rong::js_api! {
+                    fn register_device(ctx) {
+                        namespace Lx = lx::namespace(ctx);
+                        fn getDeviceInfo = get_device_info;
+                    }
+                }
+
+                rong::js_api! {
+                    fn register_clipboard(ctx) {
+                        namespace Lx = lx::namespace(ctx);
+                        fn readClipboard = read_clipboard;
+                    }
+                }
+            "#,
+        )
+        .unwrap();
+        types
+    }
+
+    fn write_config(types: &Path, extra: &str) -> PathBuf {
+        let config = types.join("typegen.json");
+        std::fs::write(
+            &config,
+            format!(
+                r#"{{
+                    "source": "../../crates/logic/src",
+                    "name": "logic",
+                    "out": "src/generated/logic.ts",
+                    "global_objects": {{ "lx": "Lx" }}{extra}
+                }}"#
+            ),
+        )
+        .unwrap();
+        config
+    }
+
+    #[test]
+    fn downstream_namespaces_default_to_global_scope() {
+        let root = temp_dir("downstream-namespaces-default");
+        let types = write_two_block_logic_crate(&root);
+        let out = types.join("src/generated/logic.ts");
+
+        run_downstream_config(&write_config(&types, ""), false).unwrap();
+        let implicit = std::fs::read_to_string(&out).unwrap();
+        run_downstream_config(&write_config(&types, r#", "namespaces": "global""#), false).unwrap();
+        let explicit = std::fs::read_to_string(&out).unwrap();
+
+        assert_eq!(implicit, explicit);
+        assert!(implicit.contains("declare global {\n  interface Lx {\n"));
+        assert!(!implicit.contains("export interface Lx"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn downstream_module_namespaces_export_one_merged_interface() {
+        let root = temp_dir("downstream-namespaces-module");
+        let types = write_two_block_logic_crate(&root);
+
+        run_downstream_config(&write_config(&types, r#", "namespaces": "module""#), false).unwrap();
+        let logic = std::fs::read_to_string(types.join("src/generated/logic.ts")).unwrap();
+
+        assert_eq!(logic.matches("interface Lx").count(), 1, "{logic}");
+        assert!(
+            logic.contains(
+                "export interface Lx {\n  getDeviceInfo(): DeviceInfo;\n  readClipboard(): string;\n}\n"
+            ),
+            "{logic}"
+        );
+        // The only global block left is the object binding, which names the module's `Lx`.
+        assert_eq!(logic.matches("declare global").count(), 1, "{logic}");
+        assert!(
+            logic.contains("declare global {\n  const lx: Lx;\n}\n"),
+            "{logic}"
+        );
+        assert!(logic.ends_with("export {};\n"), "{logic}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn downstream_namespaces_reject_unknown_scope() {
+        let error = serde_json::from_str::<DownstreamConfig>(
+            r#"{ "source": "src", "name": "logic", "out": "out.ts", "namespaces": "local" }"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown variant `local`"), "{error}");
+        assert!(error.contains("expected `global` or `module`"), "{error}");
     }
 
     #[test]

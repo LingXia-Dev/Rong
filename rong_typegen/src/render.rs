@@ -6,9 +6,24 @@ use crate::model::{
 };
 use std::fmt::Write as _;
 
+/// Where `js_api!` namespace interfaces are declared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NamespaceScope {
+    /// Inside `declare global { … }`, merging with the global interface.
+    #[default]
+    Global,
+    /// As `export interface …` in the generated module's own scope.
+    Module,
+}
+
 /// Render a module's items to `.ts` source (interfaces and type aliases first,
 /// then classes — so referenced types are declared before use).
 pub fn render_module(def: &ModuleTypeDef) -> String {
+    render_module_scoped(def, NamespaceScope::Global)
+}
+
+/// [`render_module`] with an explicit scope for namespace interfaces.
+pub fn render_module_scoped(def: &ModuleTypeDef, scope: NamespaceScope) -> String {
     let mut out = String::new();
 
     for item in &def.items {
@@ -33,7 +48,7 @@ pub fn render_module(def: &ModuleTypeDef) -> String {
     }
     for item in &def.items {
         if let Item::Namespace(namespace) = item {
-            render_namespace(&mut out, namespace);
+            render_namespace(&mut out, namespace, scope);
         }
     }
 
@@ -45,16 +60,26 @@ fn render_type_alias(out: &mut String, alias: &TypeAliasDef) {
     let _ = writeln!(out, "export type {} = {};\n", alias.name, alias.ts_type);
 }
 
-fn render_namespace(out: &mut String, namespace: &NamespaceDef) {
-    let _ = writeln!(out, "declare global {{");
-    let _ = writeln!(out, "  interface {} {{", namespace.name);
+fn render_namespace(out: &mut String, namespace: &NamespaceDef, scope: NamespaceScope) {
+    let indent = match scope {
+        NamespaceScope::Global => {
+            let _ = writeln!(out, "declare global {{");
+            let _ = writeln!(out, "  interface {} {{", namespace.name);
+            "  "
+        }
+        NamespaceScope::Module => {
+            let _ = writeln!(out, "export interface {} {{", namespace.name);
+            ""
+        }
+    };
+    let member_indent = format!("{indent}  ");
     for member in &namespace.members {
         match member {
             NamespaceMember::Function(function) => {
-                render_docs(out, &function.docs, "    ");
+                render_docs(out, &function.docs, &member_indent);
                 let _ = writeln!(
                     out,
-                    "    {}({}): {};",
+                    "{member_indent}{}({}): {};",
                     property_key(&function.name),
                     params_text(&function.sig),
                     function.sig.ret
@@ -63,15 +88,22 @@ fn render_namespace(out: &mut String, namespace: &NamespaceDef) {
             NamespaceMember::Value(value) => {
                 let _ = writeln!(
                     out,
-                    "    readonly {}: {};",
+                    "{member_indent}readonly {}: {};",
                     property_key(&value.name),
                     value.ts_type
                 );
             }
         }
     }
-    let _ = writeln!(out, "  }}");
-    let _ = writeln!(out, "}}\n");
+    match scope {
+        NamespaceScope::Global => {
+            let _ = writeln!(out, "  }}");
+            let _ = writeln!(out, "}}\n");
+        }
+        NamespaceScope::Module => {
+            let _ = writeln!(out, "}}\n");
+        }
+    }
 }
 
 fn render_numeric_enum(out: &mut String, e: &NumericEnumDef) {
