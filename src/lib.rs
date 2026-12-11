@@ -1,3 +1,5 @@
+#[doc(hidden)]
+pub use rong_core::calls_after_close;
 pub use rong_core::err_data;
 pub use rong_core::{
     AnyJSTypedArray as CoreAnyJSTypedArray, Class as CoreClass, ClassSetup, Coerced,

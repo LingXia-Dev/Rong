@@ -36,6 +36,8 @@ pub mod advanced {
 
 pub use invoke::{JsInvokePriority, enqueue_js_invoke};
 
+#[doc(hidden)]
+pub use class::calls_after_close;
 pub use class::{Class, ClassSetup, JSClass};
 pub use context::{JSContext, PromiseHandlerRegistration};
 pub use error::{HostError, JSResult, RongJSError, illegal_constructor};
