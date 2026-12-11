@@ -10,6 +10,26 @@ use std::any::TypeId;
 use std::cell::{Ref, RefCell, RefMut};
 use std::ops::Deref;
 
+const CONTEXT_CLOSED: &str = "the context this function belongs to has closed";
+
+static CALLS_AFTER_CLOSE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many host calls and constructions reached a closed context; for tests.
+#[doc(hidden)]
+pub fn calls_after_close() -> usize {
+    CALLS_AFTER_CLOSE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The engine can run a deferred job (a FinalizationRegistry cleanup, say) after the context
+/// closed: a host call then throws, ending that job instead of handing it a made-up result.
+fn closed_context<V: JSValueImpl>(ctx: &V::Context) -> V
+where
+    V::Context: JSErrorFactory + JSExceptionThrower,
+{
+    CALLS_AFTER_CLOSE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ctx.throw(ctx.new_error("Error", CONTEXT_CLOSED, None))
+}
+
 /// JSClass trait for rust type that supports TypeId
 /// `TypeId` is currently only available for types which ascribe to `'static`,
 pub trait JSClass<V: JSValueImpl>: Sized + 'static {
@@ -63,7 +83,10 @@ pub trait JSClassExt<V: JSValueImpl>: JSClass<V> {
         V: JSObjectOps + JSArrayOps + JSTypeOf,
     {
         let _frame = NativeCallFrame::enter();
-        let ctx = &JSContext::from_borrowed_raw_ptr(ctx.as_raw());
+        let Some(host) = JSContext::try_from_borrowed_raw_ptr(ctx.as_raw()) else {
+            return Err(closed_context::<V>(ctx));
+        };
+        let ctx = &host;
         let mut accessor = ParamsAccessor::new(ctx, this.clone(), args);
 
         if this.is_undefined() {
@@ -145,7 +168,10 @@ pub trait JSClassExt<V: JSValueImpl>: JSClass<V> {
         V::Context: JSErrorFactory + JSExceptionThrower,
     {
         let _frame = NativeCallFrame::enter();
-        let ctx = &JSContext::from_borrowed_raw_ptr(ctx.as_raw());
+        let Some(host) = JSContext::try_from_borrowed_raw_ptr(ctx.as_raw()) else {
+            return closed_context::<V>(ctx);
+        };
+        let ctx = &host;
         let mut accessor = ParamsAccessor::new(ctx, this, args);
 
         let obj = match JSObject::from_js_value(ctx, JSValue::from_raw(ctx, function)) {
