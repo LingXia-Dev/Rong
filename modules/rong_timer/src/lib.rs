@@ -1,41 +1,603 @@
-//! Timer implementation
+//! Timers for RongJS: the standard `setTimeout`, `setInterval`, their `clear*` and
+//! `queueMicrotask` on the global object, and Bun-style `Rong.sleep` / `Rong.sleepSync`.
 //!
-//! This module provides timer functionality in two shapes:
-//! - Callback timers mounted on the global object:
-//!   - setTimeout/clearTimeout
-//!   - setInterval/clearInterval
-//! - Bun-style sleep helpers mounted on `globalThis.Rong`:
-//!   - Rong.sleep
-//!   - Rong.sleepSync
+//! One queue per context orders timers by due time, then by creation, as HTML does. Something
+//! drives the queue: by default rong's own driver sleeps on the context's task executor until the
+//! next timer is due; a host with its own event loop passes a [`TimerHost`] in [`TimerOptions`]
+//! and calls [`TimerRegistry::run_due`] when told to wake. The host also tags each timer with an
+//! owner, so it can clear one owner's timers or throttle them, and a [`TaskHost`] runs each
+//! callback inside the host's own task discipline.
 //!
-//! # Limitations
-//! - Unlike Web APIs, this implementation does not support passing additional arguments
-//!   to the callback function. Only the callback function and delay are supported.
-//! - Delay is in milliseconds and should be a positive number.
+//! One deviation from HTML, on purpose: a string handler is a `TypeError`, as nothing is compiled
+//! from a string. HTML's nesting clamp is the host's choice ([`TimerHost::nesting_clamp`]).
 
 use rong::{
-    JSContext, JSContextService, JSFunc, JSResult, JSValue, RongExecutor, function::Optional,
+    DefaultTaskHost, HostError, JSContext, JSContextService, JSEngineContext, JSFunc, JSObject,
+    JSResult, JSValue, Promise, RongJSError,
+    function::{Optional, Rest},
 };
+pub use rong::{MonotonicTime, TaskHost, TaskKind, TaskOrigin, TimeOrigin};
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use tokio::sync::mpsc;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
-use tokio::time::Duration;
+use std::time::Duration;
+use tokio::sync::{Notify, watch};
 
 mod sleep;
 
-fn lock_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+/// Who a timer belongs to, as its host decided when it was created. A host clears one owner's
+/// timers with [`TimerRegistry::clear_owner`] and throttles them through [`TimerHost::earliest`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TimerOwner(pub u64);
+
+impl TimerOwner {
+    /// The context itself: timers made where the host names no other owner. They last until the
+    /// context shuts down.
+    pub const CONTEXT: Self = Self(0);
 }
 
-struct TimerTick {
+/// What rules a timer follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimerClass {
+    /// Script's timers: ids `clearTimeout` reaches, the host's nesting clamp and throttling.
+    Standard,
+    /// The host's own waits: ids of their own that script cannot reach, never clamped or
+    /// throttled; gone only when cancelled, when their owner is cleared, or at shutdown.
+    Host,
+}
+
+/// The host side of a context's timer queue. `now` is the clock every due time is on.
+pub trait TimerHost: 'static {
+    fn now(&self) -> MonotonicTime;
+
+    /// The earliest time a timer may run changed: `None` when nothing is pending. The host
+    /// arranges to call [`TimerRegistry::run_due`] then.
+    fn wake_at(&self, due: Option<MonotonicTime>);
+
+    /// The owner of a standard timer script creates now.
+    fn current_owner(&self) -> TimerOwner {
+        TimerOwner::CONTEXT
+    }
+
+    /// When a standard timer of `owner` due at `due` may run, to throttle or defer it; a time
+    /// before `due` counts as `due`. Asked again after [`TimerRegistry::policy_changed`].
+    fn earliest(&self, owner: TimerOwner, due: MonotonicTime) -> MonotonicTime {
+        let _ = owner;
+        due
+    }
+
+    /// Whether HTML's nesting clamp applies: past five nested levels a standard timer waits at
+    /// least 4 ms. Browser policy, off unless the host asks: `await` loops on `setTimeout(r, 0)`
+    /// stay fast without it.
+    fn nesting_clamp(&self) -> bool {
+        false
+    }
+}
+
+/// How [`init_with`] sets the queue up.
+#[derive(Clone, Default)]
+pub struct TimerOptions {
+    /// Drives the queue; `None`: rong's driver on the context's task executor.
+    pub host: Option<Rc<dyn TimerHost>>,
+    /// Runs each callback and hears what they throw; `None`: [`DefaultTaskHost`].
+    pub tasks: Option<Rc<dyn TaskHost<JSEngineContext>>>,
+}
+
+/// A timer scheduled through [`TimerRegistry::schedule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TimerHandle {
+    class: TimerClass,
     id: u32,
-    pending: watch::Sender<bool>,
+}
+
+impl TimerHandle {
+    pub fn class(&self) -> TimerClass {
+        self.class
+    }
+
+    /// The id: for a standard timer, the one `clearTimeout` takes.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+}
+
+/// A timer to schedule from Rust.
+pub struct TimerSpec {
+    pub class: TimerClass,
+    pub owner: TimerOwner,
+    pub delay: Duration,
+    pub repeat: bool,
+    pub callback: JSFunc,
+    pub args: Vec<JSValue>,
+}
+
+/// HTML's nesting level past which a short timeout is raised to [`CLAMP`].
+const NESTING_LIMIT: u32 = 5;
+const CLAMP: Duration = Duration::from_millis(4);
+/// The shortest period between an interval's runs where the host keeps the clamp off.
+const INTERVAL_FLOOR: Duration = Duration::from_millis(1);
+/// Standard ids are positive `long`s, as HTML hands them out.
+const MAX_ID: u32 = i32::MAX as u32;
+
+type Key = (MonotonicTime, u64);
+
+struct Entry {
+    owner: TimerOwner,
+    /// Where it sits in the queue; `None` while an interval's callback runs.
+    key: Option<Key>,
+    nesting: u32,
+    period: Option<Duration>,
+    callback: JSFunc,
+    args: Vec<JSValue>,
+}
+
+#[derive(Default)]
+struct Queue {
+    entries: HashMap<(TimerClass, u32), Entry>,
+    order: BTreeMap<Key, (TimerClass, u32)>,
+    next_standard: u32,
+    next_host: u32,
+    seq: u64,
+    published: Option<Option<MonotonicTime>>,
+    closed: bool,
+}
+
+impl Queue {
+    fn allocate(&mut self, class: TimerClass) -> u32 {
+        let next = match class {
+            TimerClass::Standard => &mut self.next_standard,
+            TimerClass::Host => &mut self.next_host,
+        };
+        loop {
+            let id = if *next == 0 || *next > MAX_ID {
+                1
+            } else {
+                *next
+            };
+            *next = if id == MAX_ID { 1 } else { id + 1 };
+            if !self.entries.contains_key(&(class, id)) {
+                return id;
+            }
+        }
+    }
+
+    fn place(&mut self, slot: (TimerClass, u32), due: MonotonicTime) -> Key {
+        let key = (due, self.seq);
+        self.seq += 1;
+        self.order.insert(key, slot);
+        key
+    }
+
+    fn remove(&mut self, slot: (TimerClass, u32)) -> Option<Entry> {
+        let entry = self.entries.remove(&slot)?;
+        if let Some(key) = entry.key {
+            self.order.remove(&key);
+        }
+        Some(entry)
+    }
+}
+
+/// A context's timer queue. It is a context service: it shuts down with the context, before the
+/// context's values go, so callbacks it holds never keep the context alive.
+#[derive(Clone)]
+pub struct TimerRegistry {
+    inner: Rc<Inner>,
+}
+
+struct Inner {
+    queue: RefCell<Queue>,
+    host: Rc<dyn TimerHost>,
+    tasks: Rc<dyn TaskHost<JSEngineContext>>,
+    /// The nesting level of the standard timer whose callback runs now.
+    running: Cell<Option<u32>>,
+    in_run: Cell<bool>,
+    /// `Rong.sleep` waits, cancelled at shutdown.
+    sleeps: Mutex<HashMap<u32, TimerCancellation>>,
+    next_sleep: Cell<u32>,
+    driven_by_rong: bool,
+}
+
+impl JSContextService for TimerRegistry {
+    fn on_shutdown(&self) {
+        self.shutdown();
+    }
+}
+
+impl TimerRegistry {
+    /// The context's queue, once [`init`] or [`init_with`] made it.
+    pub fn get(ctx: &JSContext) -> Option<Self> {
+        ctx.get_service::<Self>().cloned()
+    }
+
+    fn create(ctx: &JSContext, options: TimerOptions) -> Self {
+        let tasks = options
+            .tasks
+            .unwrap_or_else(|| Rc::new(DefaultTaskHost) as Rc<dyn TaskHost<JSEngineContext>>);
+        let (host, driver) = match options.host {
+            Some(host) => (host, None),
+            None => {
+                let driver = Rc::new(Driver {
+                    origin: ctx.runtime().time_origin(),
+                    due: Cell::new(None),
+                    notify: Notify::new(),
+                });
+                (Rc::clone(&driver) as Rc<dyn TimerHost>, Some(driver))
+            }
+        };
+        let registry = Self {
+            inner: Rc::new(Inner {
+                queue: RefCell::new(Queue::default()),
+                host,
+                tasks,
+                running: Cell::new(None),
+                in_run: Cell::new(false),
+                sleeps: Mutex::new(HashMap::new()),
+                next_sleep: Cell::new(0),
+                driven_by_rong: driver.is_some(),
+            }),
+        };
+        ctx.set_service(registry.clone());
+        if let Some(driver) = driver {
+            driver.start(ctx, registry.clone());
+        }
+        registry
+    }
+
+    /// Schedules `spec`. A standard timer made inside a standard timer's callback takes HTML's
+    /// nesting clamp.
+    pub fn schedule(&self, spec: TimerSpec) -> TimerHandle {
+        let now = self.inner.host.now();
+        let mut queue = self.inner.queue.borrow_mut();
+        if queue.closed {
+            return TimerHandle {
+                class: spec.class,
+                id: 0,
+            };
+        }
+        let nesting = match spec.class {
+            TimerClass::Standard => self.inner.running.get().unwrap_or(0),
+            TimerClass::Host => 0,
+        };
+        let delay = self.clamp(spec.class, nesting, spec.delay);
+        let id = queue.allocate(spec.class);
+        let slot = (spec.class, id);
+        let key = queue.place(slot, now.saturating_add(delay));
+        queue.entries.insert(
+            slot,
+            Entry {
+                owner: spec.owner,
+                key: Some(key),
+                nesting: nesting + 1,
+                period: spec.repeat.then_some(spec.delay),
+                callback: spec.callback,
+                args: spec.args,
+            },
+        );
+        drop(queue);
+        self.publish();
+        TimerHandle {
+            class: spec.class,
+            id,
+        }
+    }
+
+    /// Cancels a timer; one already gone is left alone.
+    pub fn cancel(&self, handle: TimerHandle) {
+        let removed = self
+            .inner
+            .queue
+            .borrow_mut()
+            .remove((handle.class, handle.id));
+        drop(removed);
+        self.publish();
+    }
+
+    /// Cancels every timer of `owner`, of both classes.
+    pub fn clear_owner(&self, owner: TimerOwner) {
+        let removed: Vec<Entry> = {
+            let mut queue = self.inner.queue.borrow_mut();
+            let slots: Vec<_> = queue
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.owner == owner)
+                .map(|(slot, _)| *slot)
+                .collect();
+            slots
+                .into_iter()
+                .filter_map(|slot| queue.remove(slot))
+                .collect()
+        };
+        drop(removed);
+        self.publish();
+    }
+
+    /// The host's throttling changed: when timers may run is asked again.
+    pub fn policy_changed(&self) {
+        self.publish();
+    }
+
+    /// The earliest time a timer may run, after the host's throttling; `None` when none waits.
+    pub fn next_due(&self) -> Option<MonotonicTime> {
+        let queue = self.inner.queue.borrow();
+        let mut best: Option<MonotonicTime> = None;
+        for (key, slot) in &queue.order {
+            // A timer never runs before its own due, so once dues reach the best found, no later
+            // entry can beat it: called on every `setTimeout`, this must not scan the whole queue.
+            if best.is_some_and(|best| key.0 >= best) {
+                break;
+            }
+            let at = self.effective(key.0, *slot, &queue);
+            best = Some(best.map_or(at, |best| best.min(at)));
+        }
+        best
+    }
+
+    /// How many timers are pending, of both classes.
+    pub fn len(&self) -> usize {
+        self.inner.queue.borrow().entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Runs every timer that may run by the host's `now`, in due order, each as a task of the
+    /// host. Timers made by these callbacks, even ones due already, wait for the next call; one
+    /// cleared by an earlier callback does not run. A call from inside a callback does nothing.
+    /// Answers how many ran.
+    pub fn run_due(&self, ctx: &JSContext) -> usize {
+        if self.inner.in_run.replace(true) {
+            return 0;
+        }
+        let _reset = ResetOnDrop(&self.inner.in_run);
+        let now = self.inner.host.now();
+        let batch: Vec<(Key, (TimerClass, u32))> = {
+            let queue = self.inner.queue.borrow();
+            queue
+                .order
+                .iter()
+                .take_while(|(key, _)| key.0 <= now)
+                .filter(|(key, slot)| self.effective(key.0, **slot, &queue) <= now)
+                .map(|(key, slot)| (*key, *slot))
+                .collect()
+        };
+        let mut ran = 0;
+        for (key, slot) in batch {
+            let (callback, args, origin, nesting, period) = {
+                let mut queue = self.inner.queue.borrow_mut();
+                let Some(entry) = queue.entries.get_mut(&slot) else {
+                    continue;
+                };
+                if entry.key != Some(key) {
+                    continue;
+                }
+                entry.key = None;
+                let taken = (
+                    entry.callback.clone(),
+                    entry.args.clone(),
+                    TaskOrigin {
+                        kind: TaskKind::Timer,
+                        owner: entry.owner.0,
+                    },
+                    entry.nesting,
+                    entry.period,
+                );
+                queue.order.remove(&key);
+                if taken.4.is_none() {
+                    queue.entries.remove(&slot);
+                }
+                taken
+            };
+            ran += 1;
+            let outer = self
+                .inner
+                .running
+                .replace((slot.0 == TimerClass::Standard).then_some(nesting));
+            let result = self.inner.tasks.run_task(ctx, origin, &mut || {
+                callback
+                    .call::<_, JSValue>(None, (args.clone(),))
+                    .map(|_| ())
+            });
+            self.inner.running.set(outer);
+            if let Err(error) = result {
+                self.inner.tasks.report(ctx, origin, error);
+            }
+            if let Some(period) = period {
+                self.reschedule(slot, period);
+            }
+        }
+        drop(_reset);
+        self.publish();
+        ran
+    }
+
+    /// HTML's clamp, where the host asks for it: past five nested levels a standard timer waits
+    /// at least 4 ms.
+    fn clamp(&self, class: TimerClass, nesting: u32, delay: Duration) -> Duration {
+        if class == TimerClass::Standard
+            && nesting > NESTING_LIMIT
+            && delay < CLAMP
+            && self.inner.host.nesting_clamp()
+        {
+            CLAMP
+        } else {
+            delay
+        }
+    }
+
+    /// An interval whose callback ran: back in the queue unless it was cleared meanwhile, due a
+    /// period after its callback ended, as HTML runs the timer initialization steps again.
+    fn reschedule(&self, slot: (TimerClass, u32), period: Duration) {
+        let now = self.inner.host.now();
+        let mut queue = self.inner.queue.borrow_mut();
+        let Some(entry) = queue.entries.get(&slot) else {
+            return;
+        };
+        let nesting = entry.nesting;
+        let mut wait = self.clamp(slot.0, nesting, period);
+        // Without HTML's clamp a zero-period interval would spin the executor: at least 1 ms
+        // between runs, as Node waits.
+        if slot.0 == TimerClass::Standard && !self.inner.host.nesting_clamp() {
+            wait = wait.max(INTERVAL_FLOOR);
+        }
+        let next = now.saturating_add(wait);
+        let key = queue.place(slot, next);
+        if let Some(entry) = queue.entries.get_mut(&slot) {
+            entry.key = Some(key);
+            if slot.0 == TimerClass::Standard {
+                entry.nesting = nesting + 1;
+            }
+        }
+    }
+
+    fn effective(
+        &self,
+        due: MonotonicTime,
+        slot: (TimerClass, u32),
+        queue: &Queue,
+    ) -> MonotonicTime {
+        match (slot.0, queue.entries.get(&slot)) {
+            (TimerClass::Standard, Some(entry)) => {
+                self.inner.host.earliest(entry.owner, due).max(due)
+            }
+            _ => due,
+        }
+    }
+
+    /// Tells the host the earliest time a timer may run when it changed; not while a batch runs.
+    fn publish(&self) {
+        if self.inner.in_run.get() {
+            return;
+        }
+        let due = self.next_due();
+        let changed = {
+            let mut queue = self.inner.queue.borrow_mut();
+            if queue.closed || queue.published == Some(due) {
+                false
+            } else {
+                queue.published = Some(due);
+                true
+            }
+        };
+        if changed {
+            self.inner.host.wake_at(due);
+        }
+    }
+
+    fn shutdown(&self) {
+        let dropped = {
+            let mut queue = self.inner.queue.borrow_mut();
+            queue.closed = true;
+            queue.order.clear();
+            std::mem::take(&mut queue.entries)
+        };
+        drop(dropped);
+        self.inner.host.wake_at(None);
+        let sleeps = lock_poison(&self.inner.sleeps)
+            .drain()
+            .map(|(_, cancel)| cancel)
+            .collect::<Vec<_>>();
+        for cancel in sleeps {
+            cancel.cancel();
+        }
+    }
+
+    fn register_sleep(&self, cancel: TimerCancellation) -> u32 {
+        let id = self.inner.next_sleep.get().wrapping_add(1);
+        self.inner.next_sleep.set(id);
+        lock_poison(&self.inner.sleeps).insert(id, cancel);
+        id
+    }
+
+    fn cancel_sleep(&self, id: u32) {
+        if let Some(cancel) = lock_poison(&self.inner.sleeps).remove(&id) {
+            cancel.cancel();
+        }
+    }
+
+    #[cfg(test)]
+    fn set_next_id(&self, class: TimerClass, id: u32) {
+        let mut queue = self.inner.queue.borrow_mut();
+        match class {
+            TimerClass::Standard => queue.next_standard = id,
+            TimerClass::Host => queue.next_host = id,
+        }
+    }
+}
+
+struct ResetOnDrop<'a>(&'a Cell<bool>);
+
+impl Drop for ResetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// rong's own driver: sleeps on the context's task executor until the next timer may run.
+struct Driver {
+    origin: TimeOrigin,
+    due: Cell<Option<MonotonicTime>>,
+    notify: Notify,
+}
+
+impl TimerHost for Driver {
+    fn now(&self) -> MonotonicTime {
+        self.origin.elapsed()
+    }
+
+    fn wake_at(&self, due: Option<MonotonicTime>) {
+        self.due.set(due);
+        self.notify.notify_one();
+    }
+}
+
+impl Driver {
+    fn start(self: &Rc<Self>, ctx: &JSContext, registry: TimerRegistry) {
+        let driver = Rc::clone(self);
+        // A non-owning handle, so the loop never keeps the context alive.
+        let global = ctx.global();
+        ctx.spawn_task(async move {
+            loop {
+                // Shut down with its context: the loop ends and lets go of the queue.
+                if registry.inner.queue.borrow().closed {
+                    break;
+                }
+                match driver.due.get() {
+                    None => driver.notify.notified().await,
+                    // Already due: yield to the executor's other tasks and run, paying no clock
+                    // tick, so a `setTimeout(0)` chain runs at the executor's pace.
+                    Some(due) if due <= driver.now() => {
+                        tokio::task::yield_now().await;
+                        if registry.run_due(&global.context()) == 0
+                            && driver.due.get().is_some_and(|due| due <= driver.now())
+                        {
+                            // Nothing ran and nothing moved: never spin on it. Wait a tick
+                            // for the next change instead.
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                                _ = driver.notify.notified() => {}
+                            }
+                        }
+                    }
+                    Some(due) => {
+                        let at = tokio::time::Instant::from_std(driver.origin.instant(due));
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(at) => {
+                                registry.run_due(&global.context());
+                            }
+                            _ = driver.notify.notified() => {}
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn lock_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Clone)]
@@ -57,7 +619,6 @@ impl TimerCancellation {
         if *rx.borrow_and_update() {
             return;
         }
-
         while rx.changed().await.is_ok() {
             if *rx.borrow_and_update() {
                 return;
@@ -66,552 +627,185 @@ impl TimerCancellation {
     }
 }
 
-struct AbortOnDrop<T>(JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-#[derive(Clone)]
-pub struct TimerRegistry {
-    inner: Rc<TimerRegistryInner>,
-}
-
-struct TimerEntry {
-    cancel: TimerCancellation,
-    // For callback-style timers (global setTimeout/setInterval).
-    // Keep callbacks in the context registry so teardown drops them before the JS context.
-    callback: Option<JSFunc>,
-    repeat: bool,
-}
-
-struct TimerRegistryInner {
-    next_id: AtomicU32,
-    timers: Mutex<HashMap<u32, TimerEntry>>,
-    callback_tx: mpsc::UnboundedSender<TimerTick>,
-    callback_rx: RefCell<Option<mpsc::UnboundedReceiver<TimerTick>>>,
-}
-
-impl JSContextService for TimerRegistry {
-    fn on_shutdown(&self) {
-        self.shutdown();
-    }
-}
-
-impl Default for TimerRegistry {
-    fn default() -> Self {
-        let (callback_tx, callback_rx) = mpsc::unbounded_channel();
-        Self {
-            inner: Rc::new(TimerRegistryInner {
-                next_id: AtomicU32::new(0),
-                timers: Mutex::new(HashMap::new()),
-                callback_tx,
-                callback_rx: RefCell::new(Some(callback_rx)),
-            }),
-        }
-    }
-}
-
-impl TimerRegistry {
-    fn ensure(ctx: &JSContext) -> Self {
-        if let Some(registry) = ctx.get_service::<Self>() {
-            return registry.clone();
-        }
-
-        let registry = Self::default();
-        ctx.set_service(registry.clone());
-        registry.start(ctx);
-        registry
-    }
-
-    fn start(&self, ctx: &JSContext) {
-        let Some(mut rx) = self.inner.callback_rx.borrow_mut().take() else {
-            return;
-        };
-        let registry = self.clone();
-        let runtime = ctx.runtime().clone();
-
-        ctx.spawn_task(async move {
-            while let Some(tick) = rx.recv().await {
-                let callback = {
-                    let mut timers = lock_poison(&registry.inner.timers);
-                    let callback = timers
-                        .get(&tick.id)
-                        .map(|entry| (entry.callback.clone(), entry.repeat));
-                    if matches!(callback, Some((_, false))) {
-                        timers.remove(&tick.id);
-                    }
-                    callback
-                };
-
-                if let Some((Some(callback), repeat)) = callback {
-                    let result = callback.call::<_, JSValue>(None, ());
-                    if result.is_err() && repeat {
-                        registry.cancel_timer(tick.id);
-                    }
-                    // Run the jobs the callback queued, such as the reactions
-                    // to a promise it resolved, before the next timer, as a
-                    // microtask checkpoint after each task would.
-                    runtime.run_pending_jobs();
-                }
-
-                tick.pending.send_replace(false);
-            }
-        });
-    }
-
-    fn callback_tx(&self) -> mpsc::UnboundedSender<TimerTick> {
-        self.inner.callback_tx.clone()
-    }
-
-    fn next_id(&self) -> u32 {
-        self.inner.next_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn register_timer(&self, id: u32, cancel: TimerCancellation) {
-        lock_poison(&self.inner.timers).insert(
-            id,
-            TimerEntry {
-                cancel,
-                callback: None,
-                repeat: false,
-            },
-        );
-    }
-
-    fn register_timer_with_callback(
-        &self,
-        id: u32,
-        cancel: TimerCancellation,
-        callback: JSFunc,
-        repeat: bool,
-    ) {
-        lock_poison(&self.inner.timers).insert(
-            id,
-            TimerEntry {
-                cancel,
-                callback: Some(callback),
-                repeat,
-            },
-        );
-    }
-
-    fn cancel_timer(&self, id: u32) {
-        if let Some(entry) = lock_poison(&self.inner.timers).remove(&id) {
-            entry.cancel.cancel();
-        }
-    }
-
-    fn shutdown(&self) {
-        let timers = lock_poison(&self.inner.timers)
-            .drain()
-            .map(|(_, entry)| entry)
-            .collect::<Vec<_>>();
-        for entry in timers {
-            entry.cancel.cancel();
-        }
-    }
-}
-
-struct TimerRegistration {
+/// A `Rong.sleep` wait, unregistered when it ends or is dropped.
+struct SleepRegistration {
     registry: TimerRegistry,
     id: u32,
-    armed: bool,
 }
 
-impl TimerRegistration {
-    fn new(registry: TimerRegistry, id: u32) -> Self {
-        Self {
-            registry,
-            id,
-            armed: true,
-        }
-    }
-
-    /// Hand the entry over to the tick receiver without unregistering it.
-    ///
-    /// Once a one-shot timer's tick is queued, the receiver owns the entry: it
-    /// runs the callback and removes the entry, or skips the tick when
-    /// `clearTimeout` removed the entry first. Unregistering here instead would
-    /// race the receiver and drop the callback.
-    fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TimerRegistration {
+impl Drop for SleepRegistration {
     fn drop(&mut self) {
-        if self.armed {
-            self.registry.cancel_timer(self.id);
-        }
+        self.registry.cancel_sleep(self.id);
     }
 }
 
-fn set_timeout_with_repeat(
-    ctx: &JSContext,
-    registry: TimerRegistry,
-    callback: JSFunc,
-    delay: Optional<f64>,
-    repeat: bool,
-) -> u32 {
-    let id = registry.next_id();
-    let (cancel, mut cancel_rx) = TimerCancellation::new();
-    let (pending, mut pending_rx) = watch::channel(false);
-    let callback_tx = registry.callback_tx();
-
-    registry.register_timer_with_callback(id, cancel.clone(), callback, repeat);
-    let delay = delay.unwrap_or(0.0).max(0.0) as u64;
-    let interval_duration = Duration::from_millis(delay.max(1));
-
-    let run_timer = async move {
-        let send_tick = || -> bool {
-            if !pending.send_if_modified(|queued| {
-                if *queued {
-                    false
-                } else {
-                    *queued = true;
-                    true
-                }
-            }) {
-                return false;
-            }
-
-            if callback_tx
-                .send(TimerTick {
-                    id,
-                    pending: pending.clone(),
-                })
-                .is_err()
-            {
-                pending.send_replace(false);
-                return false;
-            }
-            true
-        };
-
-        if repeat {
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(interval_duration) => {}
-                    _ = TimerCancellation::cancelled(&mut cancel_rx) => break,
-                }
-
-                if !send_tick() {
-                    continue;
-                }
-
-                while *pending_rx.borrow_and_update() {
-                    tokio::select! {
-                        result = pending_rx.changed() => {
-                            if result.is_err() {
-                                return false;
-                            }
-                        }
-                        _ = TimerCancellation::cancelled(&mut cancel_rx) => return false,
-                    }
-                }
-            }
-            return false;
-        }
-
-        if delay > 0 {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
-                _ = TimerCancellation::cancelled(&mut cancel_rx) => return false,
-            }
-        }
-        send_tick()
-    };
-
-    let registration = TimerRegistration::new(registry, id);
-    ctx.spawn_task(async move {
-        let mut task = AbortOnDrop(RongExecutor::global().spawn(run_timer));
-        // `true` means a one-shot timer queued its tick; the receiver now owns
-        // the entry. Otherwise (an interval that stopped, a cancelled or
-        // failed timer) unregister it here.
-        if matches!((&mut task.0).await, Ok(true)) {
-            registration.disarm();
-        }
-    });
-
-    id
+fn type_error(message: &str) -> RongJSError {
+    HostError::new(rong::error::E_TYPE, message)
+        .with_name("TypeError")
+        .into()
 }
 
+/// ECMAScript ToNumber, then WebIDL's `long`: wrapped to 32 bits, NaN and infinities as 0.
+fn webidl_long(ctx: &JSContext, value: JSValue) -> JSResult<i32> {
+    let number = if value.is_number() {
+        value.to_rust::<f64>()?
+    } else {
+        let to_number: JSFunc = ctx.global().get("Number")?;
+        to_number.call::<_, f64>(None, (value,))?
+    };
+    Ok(long(number))
+}
+
+fn long(number: f64) -> i32 {
+    if !number.is_finite() {
+        return 0;
+    }
+    let wrapped = number.trunc().rem_euclid(4_294_967_296.0);
+    (if wrapped >= 2_147_483_648.0 {
+        wrapped - 4_294_967_296.0
+    } else {
+        wrapped
+    }) as i32
+}
+
+fn set_timer(
+    ctx: &JSContext,
+    registry: &TimerRegistry,
+    what: &str,
+    handler: JSValue,
+    timeout: Optional<JSValue>,
+    args: Vec<JSValue>,
+    repeat: bool,
+) -> JSResult<u32> {
+    if !handler.is_function() {
+        return Err(type_error(&format!(
+            "{what}: the handler must be a function; a string handler is not supported"
+        )));
+    }
+    let callback: JSFunc = handler.to_rust()?;
+    let ms = match timeout.0 {
+        Some(value) => webidl_long(ctx, value)?.max(0),
+        None => 0,
+    };
+    let handle = registry.schedule(TimerSpec {
+        class: TimerClass::Standard,
+        owner: registry.inner.host.current_owner(),
+        delay: Duration::from_millis(ms as u64),
+        repeat,
+        callback,
+        args,
+    });
+    Ok(handle.id)
+}
+
+fn clear_timer(ctx: &JSContext, registry: &TimerRegistry, id: Optional<JSValue>) -> JSResult<()> {
+    let id = match id.0 {
+        Some(value) => webidl_long(ctx, value)?,
+        None => 0,
+    };
+    if id > 0 {
+        registry.cancel(TimerHandle {
+            class: TimerClass::Standard,
+            id: id as u32,
+        });
+    }
+    Ok(())
+}
+
+/// The standard `queueMicrotask`: `callback` runs as a microtask; what it throws is reported, not
+/// turned into a rejection.
+fn queue_microtask(ctx: &JSContext, registry: &TimerRegistry, callback: JSValue) -> JSResult<()> {
+    if !callback.is_function() {
+        return Err(type_error(
+            "queueMicrotask: the callback must be a function",
+        ));
+    }
+    let callback: JSFunc = callback.to_rust()?;
+    let origin = TaskOrigin {
+        kind: TaskKind::Microtask,
+        owner: registry.inner.host.current_owner().0,
+    };
+    let tasks = Rc::clone(&registry.inner.tasks);
+    let job = JSFunc::new(ctx, move |ctx: JSContext| {
+        if let Err(error) = callback.call::<_, JSValue>(None, ()) {
+            tasks.report(&ctx, origin, error);
+        }
+    })?;
+    let promise = Promise::settled(ctx, Ok(()))?;
+    let then = promise.then()?;
+    then.call::<_, JSValue>(Some(promise.into_object()), (job,))?;
+    Ok(())
+}
+
+/// Installs the timers with rong's own driver and task discipline.
 pub fn init(ctx: &JSContext) -> JSResult<()> {
-    let registry = TimerRegistry::ensure(ctx);
+    init_with(ctx, TimerOptions::default())
+}
 
-    let global = ctx.global();
+/// Installs the timers, driven and run as `options` says. A context keeps the queue its first
+/// call made; later calls install the globals again on it.
+pub fn init_with(ctx: &JSContext, options: TimerOptions) -> JSResult<()> {
+    let registry = match TimerRegistry::get(ctx) {
+        Some(registry) => registry,
+        None => TimerRegistry::create(ctx, options),
+    };
+    let global: JSObject = ctx.global();
 
-    let registry_clone = registry.clone();
-    let set_timeout = JSFunc::new(
-        ctx,
-        move |ctx: JSContext, callback: JSFunc, delay: Optional<f64>| {
-            set_timeout_with_repeat(&ctx, registry_clone.clone(), callback, delay, false)
-        },
-    );
+    let r = registry.clone();
+    global.set(
+        "setTimeout",
+        JSFunc::new(
+            ctx,
+            move |ctx: JSContext,
+                  handler: JSValue,
+                  timeout: Optional<JSValue>,
+                  args: Rest<JSValue>| {
+                set_timer(&ctx, &r, "setTimeout", handler, timeout, args.0, false)
+            },
+        )?
+        .name("setTimeout")?,
+    )?;
+    let r = registry.clone();
+    global.set(
+        "setInterval",
+        JSFunc::new(
+            ctx,
+            move |ctx: JSContext,
+                  handler: JSValue,
+                  timeout: Optional<JSValue>,
+                  args: Rest<JSValue>| {
+                set_timer(&ctx, &r, "setInterval", handler, timeout, args.0, true)
+            },
+        )?
+        .name("setInterval")?,
+    )?;
+    // One id space: either clears either kind, as HTML has it.
+    for name in ["clearTimeout", "clearInterval"] {
+        let r = registry.clone();
+        global.set(
+            name,
+            JSFunc::new(ctx, move |ctx: JSContext, id: Optional<JSValue>| {
+                clear_timer(&ctx, &r, id)
+            })?
+            .name(name)?,
+        )?;
+    }
+    // Also over an engine's own, so every engine reports a microtask's throw the same way.
+    let r = registry.clone();
+    global.set(
+        "queueMicrotask",
+        JSFunc::new(ctx, move |ctx: JSContext, callback: JSValue| {
+            queue_microtask(&ctx, &r, callback)
+        })?
+        .name("queueMicrotask")?,
+    )?;
 
-    let registry_clone = registry.clone();
-    let clear_timeout = JSFunc::new(ctx, move |id: JSValue| {
-        if let Ok(id) = id.to_rust::<u32>() {
-            registry_clone.cancel_timer(id);
-        }
-    });
-
-    let registry_clone = registry.clone();
-    let set_interval = JSFunc::new(
-        ctx,
-        move |ctx: JSContext, callback: JSFunc, delay: Optional<f64>| {
-            set_timeout_with_repeat(&ctx, registry_clone.clone(), callback, delay, true)
-        },
-    );
-
-    let clear_interval = JSFunc::new(ctx, move |id: JSValue| {
-        if let Ok(id) = id.to_rust::<u32>() {
-            registry.cancel_timer(id);
-        }
-    });
-
-    global.set("setTimeout", set_timeout)?;
-    global.set("clearTimeout", clear_timeout)?;
-    global.set("setInterval", set_interval)?;
-    global.set("clearInterval", clear_interval)?;
-
-    sleep::init(ctx)?;
+    // `Rong.sleep` waits on the task executor, which only rong's own driver promises.
+    if registry.inner.driven_by_rong {
+        sleep::init(ctx)?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rong_test::*;
-    use std::rc::Rc;
-    use std::sync::atomic::{AtomicI32, Ordering};
-    use tokio::time::{Instant, sleep};
-
-    fn run_unit_suite(unit: &str) {
-        let unit = unit.to_string();
-        async_run!(|ctx: JSContext| async move {
-            init(&ctx).unwrap();
-
-            rong_console::init(&ctx)?;
-            rong_assert::init(&ctx)?;
-
-            let passed = UnitJSRunner::load_script(&ctx, &unit).await?.run().await?;
-            assert!(passed);
-
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn test_set_interval_without_cancel() {
-        async_run!(|ctx: JSContext| async move {
-            init(&ctx).unwrap();
-
-            let counter = Rc::new(AtomicI32::new(0));
-            let counter_clone = counter.clone();
-
-            let increment = JSFunc::new(&ctx, move || {
-                counter_clone.fetch_add(1, Ordering::SeqCst);
-            });
-            ctx.global().set("increment", increment)?;
-
-            // Keep the interval handle in scope
-            let _interval_id: u32 = ctx
-                .eval(Source::from_bytes("setInterval(increment, 50)"))
-                .unwrap();
-
-            let deadline = Instant::now() + Duration::from_millis(750);
-            while counter.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
-                sleep(Duration::from_millis(25)).await;
-            }
-            let count = counter.load(Ordering::SeqCst);
-            assert!(
-                count >= 3,
-                "Expected at least 3 increments within 750ms, got {}",
-                count
-            );
-
-            // without cancel explicitly, it should no panic!
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn test_timer() {
-        for unit in ["timer.js", "sleep.js"] {
-            run_unit_suite(unit);
-        }
-    }
-
-    #[test]
-    fn test_timer_reliability() {
-        run_unit_suite("timer_reliability.js");
-    }
-
-    #[test]
-    fn one_shot_timers_due_together_all_fire_and_unregister() {
-        async_run!(|ctx: JSContext| async move {
-            init(&ctx)?;
-            let registry = TimerRegistry::ensure(&ctx);
-
-            let fired = Rc::new(AtomicI32::new(0));
-            let fired_clone = fired.clone();
-            ctx.global().set(
-                "hit",
-                JSFunc::new(&ctx, move || {
-                    fired_clone.fetch_add(1, Ordering::SeqCst);
-                }),
-            )?;
-
-            const COUNT: i32 = 10_000;
-            ctx.eval::<()>(Source::from_bytes(format!(
-                "for (let i = 0; i < {COUNT}; i++) setTimeout(hit, i % 2);"
-            )))?;
-            // Let the host executor queue every tick before the context thread
-            // handles any, so wrappers and the receiver race for each entry.
-            std::thread::sleep(Duration::from_millis(50));
-
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while fired.load(Ordering::SeqCst) < COUNT && Instant::now() < deadline {
-                sleep(Duration::from_millis(5)).await;
-            }
-            assert_eq!(fired.load(Ordering::SeqCst), COUNT, "lost one-shot timers");
-
-            // Wrappers that have not run yet still hold their (disarmed) guards.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !lock_poison(&registry.inner.timers).is_empty() && Instant::now() < deadline {
-                sleep(Duration::from_millis(5)).await;
-            }
-            assert!(
-                lock_poison(&registry.inner.timers).is_empty(),
-                "fired one-shot timers must unregister"
-            );
-            assert_eq!(fired.load(Ordering::SeqCst), COUNT, "a timer fired twice");
-            Ok(())
-        });
-    }
-
-    #[test]
-    fn clear_timeout_with_queued_tick_never_fires() {
-        async_run!(|ctx: JSContext| async move {
-            init(&ctx)?;
-            let registry = TimerRegistry::ensure(&ctx);
-
-            let fired = Rc::new(AtomicI32::new(0));
-            let fired_clone = fired.clone();
-            ctx.global().set(
-                "hit",
-                JSFunc::new(&ctx, move || {
-                    fired_clone.fetch_add(1, Ordering::SeqCst);
-                }),
-            )?;
-
-            let id: u32 = ctx.eval(Source::from_bytes("setTimeout(hit, 0)"))?;
-            // Block the context thread so the host executor queues the tick
-            // before anything on this thread handles it.
-            std::thread::sleep(Duration::from_millis(50));
-            ctx.eval::<()>(Source::from_bytes(format!("clearTimeout({id})")))?;
-
-            sleep(Duration::from_millis(50)).await;
-            assert_eq!(fired.load(Ordering::SeqCst), 0, "a cleared timer fired");
-            assert!(lock_poison(&registry.inner.timers).is_empty());
-            Ok(())
-        });
-    }
-
-    #[test]
-    fn context_drop_cancels_registered_timers() {
-        async_run!(|ctx: JSContext| async move {
-            init(&ctx)?;
-            let registry = TimerRegistry::ensure(&ctx);
-
-            ctx.eval::<u32>(Source::from_bytes("setInterval(() => {}, 60_000)"))?;
-            assert_eq!(lock_poison(&registry.inner.timers).len(), 1);
-
-            drop(ctx);
-
-            assert!(
-                lock_poison(&registry.inner.timers).is_empty(),
-                "dropping a JS context must cancel its registered timers"
-            );
-            Ok(())
-        });
-    }
-
-    #[test]
-    fn context_task_shutdown_unregisters_pending_sleep() {
-        async_run!(|ctx: JSContext| async move {
-            init(&ctx)?;
-            let registry = TimerRegistry::ensure(&ctx);
-
-            ctx.eval::<JSValue>(Source::from_bytes("Rong.sleep(60_000)"))?;
-            tokio::task::yield_now().await;
-            assert_eq!(lock_poison(&registry.inner.timers).len(), 1);
-
-            ctx.shutdown_tasks().await;
-
-            assert!(
-                lock_poison(&registry.inner.timers).is_empty(),
-                "canceling Rong.sleep must unregister its timer"
-            );
-            Ok(())
-        });
-    }
-
-    #[test]
-    fn context_task_shutdown_unregisters_callback_timer() {
-        async_run!(|ctx: JSContext| async move {
-            init(&ctx)?;
-            let registry = TimerRegistry::ensure(&ctx);
-
-            ctx.eval::<u32>(Source::from_bytes("setInterval(() => {}, 60_000)"))?;
-            tokio::task::yield_now().await;
-            assert_eq!(lock_poison(&registry.inner.timers).len(), 1);
-
-            ctx.shutdown_tasks().await;
-
-            assert!(
-                lock_poison(&registry.inner.timers).is_empty(),
-                "context task shutdown must unregister callback timers"
-            );
-            Ok(())
-        });
-    }
-
-    #[test]
-    fn timer_cancellation_before_wait_is_observed() {
-        async_run!(|_ctx: JSContext| async move {
-            let (cancel, mut cancel_rx) = TimerCancellation::new();
-            cancel.cancel();
-
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                TimerCancellation::cancelled(&mut cancel_rx),
-            )
-            .await
-            .expect("timer cancellation must remain observable before the waiter starts");
-            Ok(())
-        });
-    }
-
-    #[test]
-    fn timer_registries_are_isolated_by_context() {
-        async_run!(|ctx: JSContext| async move {
-            init(&ctx)?;
-            let second_ctx = ctx.runtime().context();
-            init(&second_ctx)?;
-
-            let first = TimerRegistry::ensure(&ctx);
-            let second = TimerRegistry::ensure(&second_ctx);
-
-            assert!(
-                !Rc::ptr_eq(&first.inner, &second.inner),
-                "each JS context must own an independent timer registry"
-            );
-            Ok(())
-        });
-    }
-}
+mod tests;

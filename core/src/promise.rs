@@ -227,7 +227,7 @@ where
 /// or host code that cancels its own scope. Aborting a task does not interrupt
 /// a poll that is already running.
 struct ScopedFuture<'a, F> {
-    scope: &'a std::rc::Rc<crate::context::TaskScopeState>,
+    scope: &'a std::rc::Rc<crate::task::TaskScopeState>,
     future: std::pin::Pin<&'a mut F>,
 }
 

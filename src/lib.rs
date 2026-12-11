@@ -1,16 +1,17 @@
 pub use rong_core::err_data;
 pub use rong_core::{
-    AnyJSTypedArray as CoreAnyJSTypedArray, Class as CoreClass, ClassSetup, Coerced, FromJSValue,
-    Held as CoreHeld, HostError, InterruptGuard, InterruptHandle, InterruptMode,
-    IntoJSAsyncIteratorExt, IntoJSIteratorExt, IntoJSValue, JSArray as CoreJSArray,
+    AnyJSTypedArray as CoreAnyJSTypedArray, Class as CoreClass, ClassSetup, Coerced,
+    DefaultTaskHost, FromJSValue, Held as CoreHeld, HostError, InterruptGuard, InterruptHandle,
+    InterruptMode, IntoJSAsyncIteratorExt, IntoJSIteratorExt, IntoJSValue, JSArray as CoreJSArray,
     JSArrayBuffer as CoreJSArrayBuffer, JSAsyncIterator, JSBytes as CoreJSBytes, JSClass,
     JSContext as CoreJSContext, JSContextService, JSDate as CoreJSDate, JSEngine,
     JSException as CoreJSException, JSFunc as CoreJSFunc, JSIterator, JSObject as CoreJSObject,
     JSProxy as CoreJSProxy, JSResult, JSRuntime as CoreJSRuntime, JSRuntimeService,
     JSSymbol as CoreJSSymbol, JSTypedArray as CoreJSTypedArray, JSTypedArrayKind,
-    JSValue as CoreJSValue, JSValueType, JsonToJSValue, MemoryUsage, Promise as CorePromise,
-    PropertyDescriptor as CorePropertyDescriptor, RejectionEvent as CoreRejectionEvent,
-    RejectionEvents, RongJSError, SharedBytes, Source, SourceKind, TaskScope, Uint8Clamped,
+    JSValue as CoreJSValue, JSValueType, JsonToJSValue, MemoryUsage, MonotonicTime,
+    Promise as CorePromise, PropertyDescriptor as CorePropertyDescriptor,
+    RejectionEvent as CoreRejectionEvent, RejectionEvents, RongJSError, SharedBytes, Source,
+    SourceKind, TaskHost, TaskKind, TaskOrigin, TaskScope, TimeOrigin, Uint8Clamped,
     data_view_bytes, error, illegal_constructor, install_async_iterator_symbol,
     install_data_view_access, install_iterator_symbol,
 };

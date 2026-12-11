@@ -13,6 +13,8 @@ pub mod rong;
 mod runtime;
 mod shared;
 mod source;
+mod task;
+pub mod time;
 mod value;
 mod worker_thread;
 
@@ -35,7 +37,7 @@ pub mod advanced {
 pub use invoke::{JsInvokePriority, enqueue_js_invoke};
 
 pub use class::{Class, ClassSetup, JSClass};
-pub use context::{JSContext, PromiseHandlerRegistration, TaskScope};
+pub use context::{JSContext, PromiseHandlerRegistration};
 pub use error::{HostError, JSResult, RongJSError, illegal_constructor};
 pub use function::Constructor;
 pub use held::Held;
@@ -49,6 +51,8 @@ pub use promise::{Promise, PromiseResolver};
 pub use rejection::{RejectionEvent, RejectionEvents};
 pub use runtime::{JSEngine, JSRuntime, MemoryUsage};
 pub use source::{Source, SourceKind};
+pub use task::{DefaultTaskHost, TaskHost, TaskKind, TaskOrigin, TaskScope};
+pub use time::{MonotonicTime, TimeOrigin};
 pub use value::{
     AnyJSTypedArray, Coerced, FromJSValue, IntoJSValue, JSArray, JSArrayBuffer, JSBytes, JSDate,
     JSException, JSFunc, JSObject, JSProxy, JSSymbol, JSTypedArray, JSTypedArrayKind, JSValue,

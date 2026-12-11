@@ -301,9 +301,25 @@ jobs:
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
 
       - name: Install cargo-make
+        if: runner.os != 'Windows'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-make
+
+      - name: Install cargo-make (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # install-action needs bash and unzip, which the Windows image no longer starts reliably.
+          $version = '0.37.24'
+          $name = "cargo-make-v$version-x86_64-pc-windows-msvc"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/sagiegurari/cargo-make/releases/download/$version/$name.zip" -OutFile $zip
+          $dir = Join-Path $env:RUNNER_TEMP $name
+          Expand-Archive $zip -DestinationPath $dir -Force
+          $exe = Get-ChildItem $dir -Recurse -Filter cargo-make.exe | Select-Object -First 1
+          Copy-Item $exe.FullName (Split-Path (Get-Command cargo).Source) -Force
+          cargo make --version
 
       - name: Configure libclang (macOS)
         if: runner.os == 'macOS'
@@ -444,10 +460,25 @@ jobs:
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
 
       - name: Install cargo-make
-        if: steps.source-artifact.outputs.run_source == 'true'
+        if: steps.source-artifact.outputs.run_source == 'true' && runner.os != 'Windows'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-make
+
+      - name: Install cargo-make (Windows)
+        if: steps.source-artifact.outputs.run_source == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # install-action needs bash and unzip, which the Windows image no longer starts reliably.
+          $version = '0.37.24'
+          $name = "cargo-make-v$version-x86_64-pc-windows-msvc"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/sagiegurari/cargo-make/releases/download/$version/$name.zip" -OutFile $zip
+          $dir = Join-Path $env:RUNNER_TEMP $name
+          Expand-Archive $zip -DestinationPath $dir -Force
+          $exe = Get-ChildItem $dir -Recurse -Filter cargo-make.exe | Select-Object -First 1
+          Copy-Item $exe.FullName (Split-Path (Get-Command cargo).Source) -Force
+          cargo make --version
 
       - name: Install libclang (Linux)
         if: steps.source-artifact.outputs.run_source == 'true' && runner.os == 'Linux'
