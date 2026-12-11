@@ -13,6 +13,8 @@ pub mod rong;
 mod runtime;
 mod shared;
 mod source;
+mod task;
+pub mod time;
 mod value;
 mod worker_thread;
 
@@ -49,6 +51,8 @@ pub use promise::{Promise, PromiseResolver};
 pub use rejection::{RejectionEvent, RejectionEvents};
 pub use runtime::{JSEngine, JSRuntime, MemoryUsage};
 pub use source::{Source, SourceKind};
+pub use task::{DefaultTaskHost, TaskHost, TaskKind, TaskOrigin};
+pub use time::{MonotonicTime, TimeOrigin};
 pub use value::{
     AnyJSTypedArray, Coerced, FromJSValue, IntoJSValue, JSArray, JSArrayBuffer, JSBytes, JSDate,
     JSException, JSFunc, JSObject, JSProxy, JSSymbol, JSTypedArray, JSTypedArrayKind, JSValue,

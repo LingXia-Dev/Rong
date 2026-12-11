@@ -2,7 +2,7 @@ use rong::{HostError, JSContext, JSDate, JSFunc, JSResult, JSValue, function::Op
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::sleep;
 
-use super::{TimerCancellation, TimerRegistration};
+use super::{SleepRegistration, TimerCancellation, TimerRegistry};
 
 fn type_error(message: &str) -> HostError {
     HostError::new(rong::error::E_TYPE, message).with_name("TypeError")
@@ -65,11 +65,12 @@ fn parse_sleep_sync_delay(value: Optional<JSValue>) -> JSResult<u64> {
 async fn sleep_async(ctx: JSContext, delay: Optional<JSValue>) -> JSResult<()> {
     let delay = parse_sleep_delay(delay)?;
 
-    let registry = super::TimerRegistry::ensure(&ctx);
-    let timer_id = registry.next_id();
+    let Some(registry) = TimerRegistry::get(&ctx) else {
+        return Ok(());
+    };
     let (cancel, mut cancel_rx) = TimerCancellation::new();
-    registry.register_timer(timer_id, cancel);
-    let _registration = TimerRegistration::new(registry, timer_id);
+    let id = registry.register_sleep(cancel);
+    let _registration = SleepRegistration { registry, id };
 
     tokio::select! {
         _ = sleep(Duration::from_millis(delay)) => Ok(()),

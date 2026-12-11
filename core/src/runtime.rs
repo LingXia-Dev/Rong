@@ -260,6 +260,7 @@ pub struct JSRuntime<R: JSRuntimeImpl> {
     internal_contexts: Rc<Cell<usize>>,
     pub(crate) engine: &'static str,
     pub(crate) interrupt: InterruptHandle,
+    origin: crate::time::TimeOrigin,
 }
 
 impl<R: JSRuntimeImpl> Clone for JSRuntime<R> {
@@ -271,6 +272,7 @@ impl<R: JSRuntimeImpl> Clone for JSRuntime<R> {
             internal_contexts: self.internal_contexts.clone(),
             engine: self.engine,
             interrupt: self.interrupt.clone(),
+            origin: self.origin,
         }
     }
 }
@@ -396,6 +398,17 @@ impl<R: JSRuntimeImpl + 'static> JSRuntime<R> {
             .set(self.internal_contexts.get().saturating_sub(1));
     }
 
+    /// The runtime's monotonic clock, from when the runtime was made. A host gives
+    /// `performance.now()` this origin so script time and timer deadlines agree.
+    pub fn now(&self) -> crate::time::MonotonicTime {
+        self.origin.elapsed()
+    }
+
+    /// Where [`JSRuntime::now`] starts.
+    pub fn time_origin(&self) -> crate::time::TimeOrigin {
+        self.origin
+    }
+
     /// Get or initialize a runtime service
     /// If the service is not registered, it will be initialized with default values
     pub fn get_or_init_service<T: JSRuntimeService + Default>(&self) -> &T {
@@ -476,6 +489,7 @@ pub trait JSEngine: Sized {
             internal_contexts: Rc::default(),
             engine: Self::name(),
             interrupt: handle,
+            origin: crate::time::TimeOrigin::now(),
         }
     }
 }

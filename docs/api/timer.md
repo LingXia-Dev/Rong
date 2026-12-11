@@ -24,6 +24,30 @@ const id = setInterval(() => {
 clearInterval(id); // stop
 ```
 
+Both take extra arguments for the callback (`setTimeout(fn, ms, a, b)`) and share one id space of
+positive integers. Timers run by due time, then in creation order. As in Node and Bun there is no
+nesting clamp, so an `await` loop on `setTimeout(r, 0)` stays fast; an embedding host may turn on
+the browser's (past five nested levels a timer waits at least 4 ms). A string handler throws a
+`TypeError`.
+
+### queueMicrotask
+
+```javascript
+queueMicrotask(() => console.log("before the next timer"));
+```
+
+A throw from the callback is reported as an uncaught exception, not a rejected promise.
+
+### Embedding
+
+A host with its own event loop drives the queue itself: `rong_timer::init_with` takes a
+`TimerHost` (clock, wake-up, owners, throttling, the opt-in nesting clamp) and a `TaskHost` (how each callback runs); see the
+crate README.
+
+Known gap: the default task discipline drains microtasks with no budget, so a callback that
+re-queues itself with `queueMicrotask` forever never yields. A host's `TaskHost` can bound it;
+a budgeted default is a follow-up.
+
 ## Async / Sync Waiting
 
 ### `Rong.sleep(delay?)`

@@ -110,5 +110,52 @@ describe("Timer", () => {
     test("should not expose the removed timers namespace", () => {
       assert.equal(globalThis.timers, undefined);
     });
+
+    test("ids are positive and shared by both kinds", async () => {
+      const id = setTimeout(() => {}, 1000);
+      assert.ok(id > 0, "timer ids are positive");
+      clearInterval(id);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    test("extra arguments reach the callback", async () => {
+      const sum = await new Promise((resolve) => setTimeout((a, b) => resolve(a + b), 0, 2, 3));
+      assert.equal(sum, 5);
+    });
+
+    test("timers due together run in creation order", async () => {
+      const order = [];
+      await new Promise((resolve) => {
+        setTimeout(() => order.push("a"), 5);
+        setTimeout(() => order.push("b"), 0);
+        setTimeout(() => order.push("c"), 5);
+        setTimeout(() => { order.push("d"); }, 0);
+        setTimeout(resolve, 20);
+      });
+      assert.equal(order.join(""), "bdac");
+    });
+
+    test("an interval keeps running after its callback throws", async () => {
+      let runs = 0;
+      await new Promise((resolve) => {
+        const id = setInterval(() => {
+          if (++runs === 3) {
+            clearInterval(id);
+            resolve();
+          }
+          throw new Error("expected");
+        }, 1);
+      });
+      assert.equal(runs, 3);
+    });
+
+    test("queueMicrotask runs before the next timer", async () => {
+      const order = [];
+      await new Promise((resolve) => {
+        setTimeout(() => { order.push("timer"); resolve(); }, 0);
+        queueMicrotask(() => order.push("micro"));
+      });
+      assert.equal(order.join(","), "micro,timer");
+    });
   });
 });
