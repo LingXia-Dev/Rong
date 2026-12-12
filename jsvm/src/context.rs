@@ -1,7 +1,7 @@
 use crate::runtime::JSVMRuntimeInner;
 use crate::{JSVMRuntime, JSVMValue, jsvm};
 use rong_core::{
-    HostError, JSClass, JSContextImpl, JSErrorFactory, JSExceptionThrower, JSRuntimeImpl,
+    HostError, JSClass, JSContextImpl, JSErrorFactory, JSExceptionThrower, JSRuntimeImpl, JSTypeOf,
     JSValueImpl, PromiseHandlerRegistration, RongJSError,
 };
 use std::cell::RefCell;
@@ -26,6 +26,8 @@ thread_local! {
 pub(crate) struct JSVMContextInner {
     raw: jsvm::JSVM_Env,
     runtime: Rc<JSVMRuntimeInner>,
+    /// Closes this env's `FinalizationRegistry` cleanups; called before the env goes.
+    seal: std::cell::Cell<jsvm::JSVM_Ref>,
     /// Shared ArrayBuffer memory the env views; released after the env is destroyed.
     shared: RefCell<Vec<rong_core::SharedBytes>>,
 }
@@ -51,8 +53,10 @@ impl Drop for JSVMContextInner {
         let raw = self.raw;
         let runtime = self.runtime.clone();
         let shared = std::mem::take(&mut *self.shared.borrow_mut());
+        let seal = self.seal.replace(ptr::null_mut());
         crate::scope::when_idle(move || {
             unsafe {
+                close_env(raw, seal);
                 crate::class::cleanup_class_cache(raw);
                 crate::runtime::clear_unhandled_rejections(raw);
                 jsvm::OH_JSVM_DestroyEnv(raw);
@@ -61,6 +65,122 @@ impl Drop for JSVMContextInner {
             drop(shared);
             drop(runtime);
         });
+    }
+}
+
+/// Seals what V8 can run after an env is gone: a `FinalizationRegistry` cleanup and an
+/// `Atomics.waitAsync` settlement return at once once the env closes. JSVM frees a host
+/// function's callback with its env, so calling one then jumps to freed memory. Returns the
+/// function that closes them.
+const SEAL_FINALIZERS: &str = r#"(() => {
+  const construct = Reflect.construct, apply = Reflect.apply, define = Object.defineProperty;
+  let open = true;
+  const Base = globalThis.FinalizationRegistry;
+  if (typeof Base === "function") {
+    const FinalizationRegistry = function FinalizationRegistry(cleanup) {
+      if (new.target === undefined) throw new TypeError("Constructor FinalizationRegistry requires 'new'");
+      const sealed = typeof cleanup === "function" ? (held) => { if (open) cleanup(held); } : cleanup;
+      return construct(Base, [sealed], new.target);
+    };
+    define(FinalizationRegistry, "prototype", { value: Base.prototype, writable: false, enumerable: false, configurable: false });
+    define(Base.prototype, "constructor", { value: FinalizationRegistry, writable: true, enumerable: false, configurable: true });
+    define(globalThis, "FinalizationRegistry", { value: FinalizationRegistry, writable: true, enumerable: false, configurable: true });
+  }
+  const atomics = globalThis.Atomics, waitAsync = atomics && atomics.waitAsync;
+  if (typeof waitAsync === "function") {
+    const Intrinsic = Promise, then = Promise.prototype.then;
+    const Safe = function () {};
+    define(Safe, Symbol.species, { value: Intrinsic, writable: false, enumerable: false, configurable: false });
+    const gate = (p) => new Intrinsic((resolve, reject) => {
+      define(p, "constructor", { value: Safe, writable: false, enumerable: false, configurable: false });
+      apply(then, p, [(v) => { if (open) resolve(v); }, (e) => { if (open) reject(e); }]);
+    });
+    define(atomics, "waitAsync", {
+      value: { waitAsync(typedArray, index, value) {
+        const result = apply(waitAsync, atomics, arguments);
+        return result.async ? { async: true, value: gate(result.value) } : result;
+      } }.waitAsync,
+      writable: true, enumerable: false, configurable: true,
+    });
+  }
+  return () => { open = false; };
+})()"#;
+
+impl JSVMContext {
+    fn seal_finalizers(&self) {
+        let Some(inner) = &self.context_guard else {
+            return;
+        };
+        let closer = self.eval(rong_core::Source::from_bytes(SEAL_FINALIZERS));
+        if closer.is_exception() || !closer.is_function() {
+            crate::hilog::warn("[JSVM] sealing an env's late callbacks failed");
+            return;
+        }
+        let _scope = crate::scope::OpScope::enter(self.raw);
+        let mut seal: jsvm::JSVM_Ref = ptr::null_mut();
+        let status = unsafe {
+            jsvm::OH_JSVM_CreateReference(self.raw, closer.raw_value_for_api(), 1, &mut seal)
+        };
+        if status == jsvm::JSVM_Status_JSVM_OK {
+            inner.seal.set(seal);
+        } else {
+            crate::hilog::warn("[JSVM] holding an env's seal failed");
+        }
+    }
+}
+
+/// While the env still lives: seals what V8 could run after it.
+/// Opens its own scopes, as it may run while the thread leaves the engine.
+unsafe fn close_env(raw: jsvm::JSVM_Env, seal: jsvm::JSVM_Ref) {
+    if seal.is_null() || crate::scope::exiting() {
+        return;
+    }
+    unsafe {
+        let mut env_scope: jsvm::JSVM_EnvScope = ptr::null_mut();
+        if jsvm::OH_JSVM_OpenEnvScope(raw, &mut env_scope) != jsvm::JSVM_Status_JSVM_OK {
+            crate::hilog::warn(
+                "[JSVM] an env closed without sealing its late callbacks: no env scope",
+            );
+            return;
+        }
+        let mut handles: jsvm::JSVM_HandleScope = ptr::null_mut();
+        if jsvm::OH_JSVM_OpenHandleScope(raw, &mut handles) != jsvm::JSVM_Status_JSVM_OK {
+            crate::hilog::warn(
+                "[JSVM] an env closed without sealing its late callbacks: no handle scope",
+            );
+            jsvm::OH_JSVM_DeleteReference(raw, seal);
+            jsvm::OH_JSVM_CloseEnvScope(raw, env_scope);
+            return;
+        }
+        let clear = || {
+            let mut is_pending = false;
+            jsvm::OH_JSVM_IsExceptionPending(raw, &mut is_pending);
+            if is_pending {
+                let mut stale: jsvm::JSVM_Value = ptr::null_mut();
+                jsvm::OH_JSVM_GetAndClearLastException(raw, &mut stale);
+            }
+        };
+        // A pending exception would stop the call before the closer runs.
+        clear();
+        let mut closer: jsvm::JSVM_Value = ptr::null_mut();
+        let mut receiver: jsvm::JSVM_Value = ptr::null_mut();
+        let mut result: jsvm::JSVM_Value = ptr::null_mut();
+        if jsvm::OH_JSVM_GetReferenceValue(raw, seal, &mut closer) == jsvm::JSVM_Status_JSVM_OK
+            && !closer.is_null()
+            && jsvm::OH_JSVM_GetUndefined(raw, &mut receiver) == jsvm::JSVM_Status_JSVM_OK
+        {
+            if jsvm::OH_JSVM_CallFunction(raw, receiver, closer, 0, ptr::null(), &mut result)
+                != jsvm::JSVM_Status_JSVM_OK
+            {
+                crate::hilog::warn("[JSVM] closing an env's late callbacks failed");
+            }
+            clear();
+        } else {
+            crate::hilog::warn("[JSVM] an env closed without sealing its late callbacks");
+        }
+        jsvm::OH_JSVM_DeleteReference(raw, seal);
+        jsvm::OH_JSVM_CloseHandleScope(raw, handles);
+        jsvm::OH_JSVM_CloseEnvScope(raw, env_scope);
     }
 }
 
@@ -119,6 +239,7 @@ impl JSContextImpl for JSVMContext {
             let inner = Rc::new(JSVMContextInner {
                 raw: env,
                 runtime: runtime.inner.clone(),
+                seal: std::cell::Cell::new(ptr::null_mut()),
                 shared: RefCell::new(Vec::new()),
             });
             CONTEXT_REGISTRY.with(|registry| {
@@ -127,11 +248,13 @@ impl JSContextImpl for JSVMContext {
                     .insert(env as usize, Rc::downgrade(&inner));
             });
 
-            Self {
+            let context = Self {
                 raw: env,
                 vm,
                 context_guard: Some(inner),
-            }
+            };
+            context.seal_finalizers();
+            context
         }
     }
 
