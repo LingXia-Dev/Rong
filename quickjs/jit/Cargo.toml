@@ -27,4 +27,6 @@ cranelift-native = "0.135"
 libc = "0.2"
 
 [dev-dependencies]
-rong = { workspace = true, features = ["quickjs", "quickjs-jit"] }
+# Path-only, so `cargo publish` strips it: `rong` depends on this crate and
+# publishes after it.
+rong = { path = "../..", default-features = false, features = ["quickjs", "quickjs-jit"] }

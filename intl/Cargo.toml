@@ -49,5 +49,7 @@ bundled-tzdb = ["rong_intl_tz/bundled"]
 # `--features rong/quickjs,rong/tls-ring` (or `rong/jscore`, the reference).
 # The crate itself is engine-generic: its one feature is the tz copy above.
 [dev-dependencies]
-rong = { workspace = true }
+# Path-only, so `cargo publish` strips it: `rong` depends on this crate and
+# publishes after it.
+rong = { path = "..", default-features = false }
 rong_test = { path = "../testing/rong_test" }
