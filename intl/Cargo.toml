@@ -1,6 +1,6 @@
 [package]
 name = "rong_intl"
-version = "0.8.0"
+version = "0.9.0"
 edition.workspace = true
 
 description = "ECMA-402 Intl for RongJS engines that have none; use it through rong's intl feature"

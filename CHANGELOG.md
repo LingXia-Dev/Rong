@@ -6,6 +6,50 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-13
+
+Crate releases: `rong_core`, `rong`, `rong_quickjs`, `rong_jscore`,
+`rong_modules`, `rong_cli` and every module crate at 0.9.0; new crates
+`rong_jsvm` and `rong_jsvm_sys` (replacing `rong_arkjs` and
+`rong_arkjs_sys`), `rong_intl`, `rong_intl_tz` and `rong_quickjs_jit`, first
+published at 0.9.0; `rong_macro` and `rong_typegen` at 0.8.0; `rong_rt` at
+0.7.0; `rong_quickjs_sys` 0.7.1; `rong_jscore_sys` 0.6.2; npm `@rongjs/rong`
+0.6.2. Host-held values move to `Held<T>`, host functions take `Fn`, and the
+HarmonyOS backend is renamed `jsvm`, so `rong_core` leaves the `^0.8` range
+and each crate depending on it moves with it. `rong_rt` changes its SSE API.
+The release adds an engine-neutral ECMA-402 `Intl`, a baseline JIT for
+QuickJS, an HTML-conformant timer queue a host can drive, full Encoding
+standard support in `TextDecoder`, and many lifetime fixes for JSVM and
+JavaScriptCore.
+
+### Timers
+
+- `rong_timer` keeps one queue per context, ordered by due time then
+  creation. `setTimeout` and `setInterval` share one id space of positive
+  ids that wraps past the largest `long` and skips live ids.
+- HTML timer semantics: extra arguments reach the callback, delays convert
+  as WebIDL `long`, delays are clamped to 4 ms past five nested levels, an
+  interval survives a throw (the error is reported), and a callback may
+  clear its own timer. A batch never runs a timer an earlier callback
+  cleared, and a timer created by a callback waits for the next batch even
+  when already due.
+- An interval's next run is `max(now, due + period)`: no drift and no
+  catch-up after a stall. HTML measures from the callback's end; this
+  deviation is documented.
+- A host can drive the queue: `init_with(ctx, TimerOptions { host, tasks })`
+  takes a `TimerHost` that supplies the clock, hears `wake_at`, names each
+  timer's owner and may defer an owner's timers (`earliest`, asked again
+  after `policy_changed`); the host calls `TimerRegistry::run_due`. Rong's
+  own driver is such a host on the context's task executor.
+- `TimerClass::Host` timers are scheduled from Rust with their own ids and
+  are never clamped or throttled; `clear_owner` and `cancel` end them.
+- `queueMicrotask` on every engine; a throw is reported, not a rejection.
+- `rong_core` gains `MonotonicTime` / `TimeOrigin` (`JSRuntime::now`, the
+  origin for `performance.now`) and the `TaskHost` trait: how a host runs a
+  task Rong schedules and where its errors go.
+- A context's timer queue is emptied at shutdown, before its values, so
+  pending callbacks never keep the context alive.
+
 ### Encoding
 
 - Behaviour change: `btoa` and `atob` work on binary strings, one code unit
@@ -207,6 +251,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   of `TypeError: Not JS Function`.
 - The rule and its compile-time checks are documented, and tested, on
   `rong::function`.
+- A host function or constructor called after its context closed throws
+  `the context this function belongs to has closed` instead of aborting the
+  process. JavaScriptCore can run a `FinalizationRegistry` cleanup from a
+  run-loop timer after the context is gone.
 
 ### Intl
 
@@ -315,6 +363,18 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   tag `Rong` instead of stderr, which a device does not collect.
 - `Hash` for a value covers only its context: equality is StrictEquals and
   JSVM has no identity hash.
+- A closed env's late work reaches no host function. V8 can run an env's
+  `FinalizationRegistry` cleanups and `Atomics.waitAsync` settlements after
+  JSVM freed its host callbacks, which crashed in
+  `FunctionCallbackWrapper::Invoke`. Each env seals both at creation and they
+  check the env is open; the sealed `FinalizationRegistry` keeps the
+  standard's shape. A host function passed to another env still dies with
+  its own env.
+- No `FinalizationRegistry` cleanup can enter a destroyed env. Closing an env
+  cancels every registration it holds and refuses new ones, cleanups already
+  due run before `OH_JSVM_DestroyEnv`, and an env that could not be sealed or
+  drained in time is kept (and logged) instead of destroyed. On HarmonyOS a
+  dev bundle reload that tore down a page's envs could crash the app.
 
 ### Console
 
