@@ -40,6 +40,12 @@ impl Drop for Deferred {
     }
 }
 
+/// The thread is ending: its deferred teardown runs while thread-locals are destroyed, and the
+/// VM goes next, so nothing runs JS again.
+pub(crate) fn exiting() -> bool {
+    DEFERRED.try_with(|_| ()).is_err()
+}
+
 /// Marks engine work that runs JS or collects garbage outside an [`OpScope`].
 /// Teardown asked for meanwhile waits until it ends.
 pub(crate) struct Busy {
