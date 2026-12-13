@@ -266,11 +266,22 @@ cargo metadata --no-deps --format-version 1 > "$METADATA_FILE"
 # an internal dependent's current Cargo requirement, that dependent must also
 # receive the new version; otherwise its already-published manifest keeps
 # resolving the old ABI. Expand transitively so bundles are included too.
+#
+# No version is ever lowered. A requested crate above NEW_VERSION is an error.
+# A dependent already at or above NEW_VERSION keeps its version (its
+# requirement still follows the workspace table) and is reported: if its
+# current version is already published, it needs its own bump.
 if [ ${#SELECTED_CRATES[@]} -gt 0 ]; then
   REQUESTED_CRATES=("${SELECTED_CRATES[@]}")
   EXPANDED_CRATES=()
-  while IFS= read -r crate; do
-    [ -n "$crate" ] && EXPANDED_CRATES+=("$crate")
+  HELD_CRATES=()
+  LOWERED_CRATES=()
+  while IFS=' ' read -r kind crate version; do
+    case "$kind" in
+      select) EXPANDED_CRATES+=("$crate") ;;
+      hold) HELD_CRATES+=("$crate $version") ;;
+      lower) LOWERED_CRATES+=("$crate $version") ;;
+    esac
   done < <(
     node - "$METADATA_FILE" "$NEW_VERSION" \
       "${PUBLISHABLE_CRATES[@]}" --selected-- "${SELECTED_CRATES[@]}" <<'NODE'
@@ -324,11 +335,32 @@ function requirementAccepts(requirement, version) {
   return compare(value, base) >= 0 && compare(value, upper) < 0;
 }
 
+const target = tuple(newVersion);
+if (!target) throw new Error(`invalid version: ${newVersion}`);
+
+function currentVersion(name) {
+  const pkg = packages.get(name);
+  return pkg ? pkg.version : null;
+}
+
+function isAbove(name, ref) {
+  const current = tuple(currentVersion(name) || "");
+  return current !== null && compare(current, ref) > 0;
+}
+
+for (const name of requested) {
+  if (isAbove(name, target)) {
+    process.stdout.write(`lower ${name} ${currentVersion(name)}\n`);
+  }
+}
+
+const held = new Set();
+
 let expanded = true;
 while (expanded) {
   expanded = false;
   for (const name of known) {
-    if (selected.has(name)) continue;
+    if (selected.has(name) || held.has(name)) continue;
     const pkg = packages.get(name);
     if (!pkg) continue;
 
@@ -338,7 +370,12 @@ while (expanded) {
       && selected.has(dependency.name)
       && !requirementAccepts(dependency.req, newVersion),
     );
-    if (needsBump) {
+    if (!needsBump) continue;
+    const current = tuple(pkg.version);
+    if (current !== null && compare(current, target) >= 0) {
+      held.add(name);
+      process.stdout.write(`hold ${name} ${pkg.version}\n`);
+    } else {
       selected.add(name);
       expanded = true;
     }
@@ -346,14 +383,28 @@ while (expanded) {
 }
 
 for (const name of known) {
-  if (selected.has(name)) process.stdout.write(`${name}\n`);
+  if (selected.has(name)) process.stdout.write(`select ${name}\n`);
 }
 for (const name of requested) {
-  if (!known.includes(name)) process.stdout.write(`${name}\n`);
+  if (!known.includes(name)) process.stdout.write(`select ${name}\n`);
 }
 NODE
   )
+
+  if [ ${#LOWERED_CRATES[@]} -gt 0 ]; then
+    for entry in "${LOWERED_CRATES[@]}"; do
+      echo -e "${RED}Error: refusing to lower ${entry% *} from ${entry#* } to ${NEW_VERSION}${NC}" >&2
+    done
+    exit 1
+  fi
+
   SELECTED_CRATES=("${EXPANDED_CRATES[@]}")
+
+  if [ ${#HELD_CRATES[@]} -gt 0 ]; then
+    for entry in "${HELD_CRATES[@]}"; do
+      echo -e "${YELLOW}Keeping reverse dependency ${entry% *} at ${entry#* } (not lowered to ${NEW_VERSION}); if ${entry#* } is already published, give it its own bump.${NC}"
+    done
+  fi
 
   for crate in "${SELECTED_CRATES[@]}"; do
     if add_unique "$crate" "${REQUESTED_CRATES[@]}"; then
@@ -422,6 +473,30 @@ fi
 SELECTED_NPM_JSONS=()
 if [ ${#RESOLVED_NPM_JSONS[@]} -gt 0 ]; then
   SELECTED_NPM_JSONS=("${RESOLVED_NPM_JSONS[@]}")
+fi
+
+if [ ${#SELECTED_NPM_JSONS[@]} -gt 0 ]; then
+  for package_json in "${SELECTED_NPM_JSONS[@]}"; do
+    if ! node - "$package_json" "$NEW_VERSION" <<'NODE'
+const fs = require("fs");
+const [file, next] = process.argv.slice(2);
+const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+const parse = (v) => (v.match(/^(\d+)\.(\d+)\.(\d+)/) || []).slice(1).map(Number);
+const [a, b] = [parse(pkg.version), parse(next)];
+for (let i = 0; i < 3; i += 1) {
+  if (a[i] !== b[i]) {
+    if (a[i] > b[i]) {
+      console.error(`Error: refusing to lower ${pkg.name} from ${pkg.version} to ${next}`);
+      process.exit(1);
+    }
+    break;
+  }
+}
+NODE
+    then
+      exit 1
+    fi
+  done
 fi
 
 echo -e "${BLUE}========================================${NC}"

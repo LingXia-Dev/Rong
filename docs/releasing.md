@@ -220,6 +220,10 @@ Trusted Publishing.
 ## Maintainer Notes
 
 - `bump_version.sh` changes selected package versions only.
+- `bump_version.sh` never lowers a version. A selected package above the new
+  version is an error. When a breaking bump pulls in a reverse dependency that
+  is already at or above the new version, that dependency keeps its version
+  and is reported; give it its own bump if that version is already published.
 - `publish.sh` does not change versions or changelog content.
 - `publish.sh` publishes crates in dependency order and waits for crates.io index
   propagation between packages.
