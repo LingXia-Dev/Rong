@@ -56,7 +56,13 @@ impl Drop for JSVMContextInner {
         let seal = self.seal.replace(ptr::null_mut());
         crate::scope::when_idle(move || {
             unsafe {
-                close_env(raw, seal);
+                if !close_env(raw, seal) || !drain_engine_tasks(runtime.raw) {
+                    // A cleanup may still enter this env: keep it, its memory and its VM.
+                    crate::hilog::error("[JSVM] an env kept alive: it did not close cleanly");
+                    std::mem::forget(shared);
+                    std::mem::forget(runtime);
+                    return;
+                }
                 crate::class::cleanup_class_cache(raw);
                 crate::runtime::clear_unhandled_rejections(raw);
                 jsvm::OH_JSVM_DestroyEnv(raw);
@@ -76,15 +82,126 @@ const SEAL_FINALIZERS: &str = r#"(() => {
   const construct = Reflect.construct, apply = Reflect.apply, define = Object.defineProperty;
   let open = true;
   const Base = globalThis.FinalizationRegistry;
+  // Each registry keeps its live registrations, so closing can cancel them all: V8 schedules a
+  // cleanup by entering the registry's context, which no JS can stop once the env is gone.
+  // The bookkeeping rides on the registry under a VM-wide key, so a page that borrows these
+  // methods for another page's registry still reaches the owner's.
+  const KEY = Symbol.for("rong.FinalizationRegistry.registrations");
+  const live = new Set();
+  let pruneAt = 64;
   if (typeof Base === "function") {
-    const FinalizationRegistry = function FinalizationRegistry(cleanup) {
-      if (new.target === undefined) throw new TypeError("Constructor FinalizationRegistry requires 'new'");
-      const sealed = typeof cleanup === "function" ? (held) => { if (open) cleanup(held); } : cleanup;
-      return construct(Base, [sealed], new.target);
+    const proto = Base.prototype, nativeRegister = proto.register, nativeUnregister = proto.unregister;
+    const WeakRefIntrinsic = WeakRef, deref = WeakRef.prototype.deref, TypeErrorIntrinsic = TypeError;
+    const SetIntrinsic = Set, WeakMapIntrinsic = WeakMap, max = Math.max, freeze = Object.freeze;
+    const setAdd = Set.prototype.add, setDelete = Set.prototype.delete;
+    const setSize = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+    const setValues = Set.prototype.values, iterNext = Object.getPrototypeOf(new Set().values()).next;
+    const wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set, wmDelete = WeakMap.prototype.delete;
+    const getOwn = Object.getOwnPropertyDescriptor;
+    // Walks a Set through its captured iterator, which tolerates deleting the current entry;
+    // nothing here passes through an Array page code could have patched.
+    const each = (set, fn) => {
+      const it = apply(setValues, set, []);
+      for (let r = apply(iterNext, it, []); !r.done; r = apply(iterNext, it, [])) fn(r.value);
     };
-    define(FinalizationRegistry, "prototype", { value: Base.prototype, writable: false, enumerable: false, configurable: false });
-    define(Base.prototype, "constructor", { value: FinalizationRegistry, writable: true, enumerable: false, configurable: true });
+    const prune = () => {
+      each(live, (ref) => { if (apply(deref, ref, []) === undefined) apply(setDelete, live, [ref]); });
+      pruneAt = max(64, apply(setSize, live, []) * 2);
+    };
+    // A registration: its token's cells, so a delivered or cancelled one leaves no trace there.
+    const forget = (state, cell) => {
+      apply(setDelete, state.cells, [cell]);
+      if (cell.peers !== undefined) apply(setDelete, cell.peers, [cell]);
+    };
+    // The receiver's access, after the engine confirms it is a registry: a Proxy or an object
+    // carrying a borrowed access is refused before anything else runs.
+    const NEVER = {};
+    const own = (registry) => {
+      apply(nativeUnregister, registry, [NEVER]);
+      const d = getOwn(registry, KEY);
+      return d === undefined ? undefined : d.value;
+    };
+    const cancels = new WeakMapIntrinsic();
+    const FinalizationRegistry = function FinalizationRegistry(cleanup) {
+      if (new.target === undefined) throw new TypeErrorIntrinsic("Constructor FinalizationRegistry requires 'new'");
+      if (typeof cleanup !== "function") return construct(Base, [cleanup], new.target);
+      const state = { cells: new SetIntrinsic(), byToken: new WeakMapIntrinsic() };
+      const registry = construct(Base, [(cell) => {
+        forget(state, cell);
+        if (open) cleanup(cell.held);
+      }], new.target);
+      const access = freeze({
+        register(target, heldValue, unregisterToken) {
+          // The standard's checks, in its order; WeakRef's own check is CanBeHeldWeakly.
+          new WeakRefIntrinsic(target);
+          if (target === heldValue) throw new TypeErrorIntrinsic("FinalizationRegistry.prototype.register: target and holdings must not be same");
+          if (unregisterToken !== undefined) new WeakRefIntrinsic(unregisterToken);
+          // A closed env takes no registration: its cleanup could only come after it is gone.
+          if (!open) return;
+          const cell = { held: heldValue, peers: undefined };
+          apply(nativeRegister, registry, [target, cell, cell]);
+          apply(setAdd, state.cells, [cell]);
+          if (unregisterToken !== undefined) {
+            let peers = apply(wmGet, state.byToken, [unregisterToken]);
+            if (peers === undefined) apply(wmSet, state.byToken, [unregisterToken, peers = new SetIntrinsic()]);
+            cell.peers = peers;
+            apply(setAdd, peers, [cell]);
+          }
+        },
+        unregister(unregisterToken) {
+          new WeakRefIntrinsic(unregisterToken);
+          const peers = apply(wmGet, state.byToken, [unregisterToken]);
+          if (peers === undefined) return false;
+          apply(wmDelete, state.byToken, [unregisterToken]);
+          let removed = false;
+          each(peers, (cell) => {
+            if (apply(nativeUnregister, registry, [cell])) removed = true;
+            forget(state, cell);
+          });
+          return removed;
+        },
+      });
+      define(registry, KEY, { value: access, writable: false, enumerable: false, configurable: false });
+      apply(wmSet, cancels, [registry, () => {
+        each(state.cells, (cell) => {
+          apply(nativeUnregister, registry, [cell]);
+          forget(state, cell);
+        });
+      }]);
+      if (apply(setSize, live, []) >= pruneAt) prune();
+      apply(setAdd, live, [new WeakRefIntrinsic(registry)]);
+      return registry;
+    };
+    const methods = {
+      // The checks run here too, so a borrowed method throws its own realm's TypeError.
+      register(target, heldValue) {
+        const access = own(this);
+        if (access === undefined) return apply(nativeRegister, this, arguments);
+        const unregisterToken = arguments.length > 2 ? arguments[2] : undefined;
+        new WeakRefIntrinsic(target);
+        if (target === heldValue) throw new TypeErrorIntrinsic("FinalizationRegistry.prototype.register: target and holdings must not be same");
+        if (unregisterToken !== undefined) new WeakRefIntrinsic(unregisterToken);
+        return access.register(target, heldValue, unregisterToken);
+      },
+      unregister(unregisterToken) {
+        const access = own(this);
+        if (access === undefined) return apply(nativeUnregister, this, arguments);
+        new WeakRefIntrinsic(unregisterToken);
+        return access.unregister(unregisterToken);
+      },
+    };
+    define(proto, "register", { value: methods.register, writable: true, enumerable: false, configurable: true });
+    define(proto, "unregister", { value: methods.unregister, writable: true, enumerable: false, configurable: true });
+    define(FinalizationRegistry, "prototype", { value: proto, writable: false, enumerable: false, configurable: false });
+    define(proto, "constructor", { value: FinalizationRegistry, writable: true, enumerable: false, configurable: true });
     define(globalThis, "FinalizationRegistry", { value: FinalizationRegistry, writable: true, enumerable: false, configurable: true });
+    // Cancels every registration of every registry this env made.
+    var cancelAll = () => {
+      each(live, (ref) => {
+        const registry = apply(deref, ref, []);
+        if (registry !== undefined) apply(wmGet, cancels, [registry])();
+      });
+    };
   }
   const atomics = globalThis.Atomics, waitAsync = atomics && atomics.waitAsync;
   if (typeof waitAsync === "function") {
@@ -103,7 +220,10 @@ const SEAL_FINALIZERS: &str = r#"(() => {
       writable: true, enumerable: false, configurable: true,
     });
   }
-  return () => { open = false; };
+  return () => {
+    open = false;
+    if (typeof cancelAll === "function") cancelAll();
+  };
 })()"#;
 
 impl JSVMContext {
@@ -129,11 +249,15 @@ impl JSVMContext {
     }
 }
 
-/// While the env still lives: seals what V8 could run after it.
-/// Opens its own scopes, as it may run while the thread leaves the engine.
-unsafe fn close_env(raw: jsvm::JSVM_Env, seal: jsvm::JSVM_Ref) {
-    if seal.is_null() || crate::scope::exiting() {
-        return;
+/// While the env still lives: seals what V8 could run after it and cancels its registrations.
+/// Opens its own scopes, as it may run while the thread leaves the engine. Answers whether the
+/// env may go: an env left unsealed could still be entered by a cleanup.
+unsafe fn close_env(raw: jsvm::JSVM_Env, seal: jsvm::JSVM_Ref) -> bool {
+    if crate::scope::exiting() {
+        return true;
+    }
+    if seal.is_null() {
+        return false;
     }
     unsafe {
         let mut env_scope: jsvm::JSVM_EnvScope = ptr::null_mut();
@@ -141,7 +265,7 @@ unsafe fn close_env(raw: jsvm::JSVM_Env, seal: jsvm::JSVM_Ref) {
             crate::hilog::warn(
                 "[JSVM] an env closed without sealing its late callbacks: no env scope",
             );
-            return;
+            return false;
         }
         let mut handles: jsvm::JSVM_HandleScope = ptr::null_mut();
         if jsvm::OH_JSVM_OpenHandleScope(raw, &mut handles) != jsvm::JSVM_Status_JSVM_OK {
@@ -150,7 +274,7 @@ unsafe fn close_env(raw: jsvm::JSVM_Env, seal: jsvm::JSVM_Ref) {
             );
             jsvm::OH_JSVM_DeleteReference(raw, seal);
             jsvm::OH_JSVM_CloseEnvScope(raw, env_scope);
-            return;
+            return false;
         }
         let clear = || {
             let mut is_pending = false;
@@ -165,13 +289,14 @@ unsafe fn close_env(raw: jsvm::JSVM_Env, seal: jsvm::JSVM_Ref) {
         let mut closer: jsvm::JSVM_Value = ptr::null_mut();
         let mut receiver: jsvm::JSVM_Value = ptr::null_mut();
         let mut result: jsvm::JSVM_Value = ptr::null_mut();
+        let mut closed = false;
         if jsvm::OH_JSVM_GetReferenceValue(raw, seal, &mut closer) == jsvm::JSVM_Status_JSVM_OK
             && !closer.is_null()
             && jsvm::OH_JSVM_GetUndefined(raw, &mut receiver) == jsvm::JSVM_Status_JSVM_OK
         {
-            if jsvm::OH_JSVM_CallFunction(raw, receiver, closer, 0, ptr::null(), &mut result)
-                != jsvm::JSVM_Status_JSVM_OK
-            {
+            closed = jsvm::OH_JSVM_CallFunction(raw, receiver, closer, 0, ptr::null(), &mut result)
+                == jsvm::JSVM_Status_JSVM_OK;
+            if !closed {
                 crate::hilog::warn("[JSVM] closing an env's late callbacks failed");
             }
             clear();
@@ -181,8 +306,36 @@ unsafe fn close_env(raw: jsvm::JSVM_Env, seal: jsvm::JSVM_Ref) {
         jsvm::OH_JSVM_DeleteReference(raw, seal);
         jsvm::OH_JSVM_CloseHandleScope(raw, handles);
         jsvm::OH_JSVM_CloseEnvScope(raw, env_scope);
+        closed
     }
 }
+
+/// Runs the VM's queued tasks while the closing env still lives, after its registrations were
+/// cancelled: a FinalizationRegistry cleanup already due enters its context, which V8 cannot do
+/// once the env is destroyed. Each task cleans up one registry, and the timer pump runs one task
+/// a second. Answers whether the queue ran empty; a thread that is ending runs no JS again.
+fn drain_engine_tasks(vm: jsvm::JSVM_VM) -> bool {
+    if crate::scope::exiting() {
+        return true;
+    }
+    for _ in 0..MAX_DRAINED_TASKS {
+        let mut ran = false;
+        let status = unsafe { jsvm::OH_JSVM_PumpMessageLoop(vm, &mut ran) };
+        if status != jsvm::JSVM_Status_JSVM_OK {
+            crate::hilog::error(&format!(
+                "[JSVM] pumping a closing env's tasks failed: {status}"
+            ));
+            return false;
+        }
+        if !ran {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bounds the drain when tasks keep posting more.
+const MAX_DRAINED_TASKS: usize = 65536;
 
 /// A live env of `vm`, for VM-wide requests that the JSVM API takes per env.
 pub(crate) fn any_env_of_vm(vm: jsvm::JSVM_VM) -> Option<jsvm::JSVM_Env> {
