@@ -8,429 +8,368 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [0.9.0] - 2026-12-13
 
-Crate releases: `rong_core`, `rong`, `rong_quickjs`, `rong_jscore`,
-`rong_modules`, `rong_cli` and every module crate at 0.9.0; new crates
-`rong_jsvm` and `rong_jsvm_sys` (replacing `rong_arkjs` and
-`rong_arkjs_sys`), `rong_intl`, `rong_intl_tz` and `rong_quickjs_jit`, first
-published at 0.9.0; `rong_macro` and `rong_typegen` at 0.8.0; `rong_rt` at
-0.7.0; `rong_quickjs_sys` 0.7.1; `rong_jscore_sys` 0.6.2; npm `@rongjs/rong`
-0.6.2. Host-held values move to `Held<T>`, host functions take `Fn`, and the
-HarmonyOS backend is renamed `jsvm`, so `rong_core` leaves the `^0.8` range
-and each crate depending on it moves with it. `rong_rt` changes its SSE API.
-The release adds an engine-neutral ECMA-402 `Intl`, a baseline JIT for
-QuickJS, an HTML-conformant timer queue a host can drive, full Encoding
-standard support in `TextDecoder`, and many lifetime fixes for JSVM and
-JavaScriptCore.
+Rong 0.9.0 is a large release with breaking changes. It adds an
+engine-neutral ECMA-402 `Intl`, an opt-in baseline JIT for QuickJS, an
+HTML-conformant timer queue that a host can drive, the full Encoding standard
+in `TextDecoder`, and memory-usage statistics on every engine. Values held by
+host objects no longer leak their context, and many lifetime bugs in the
+HarmonyOS (JSVM) and JavaScriptCore backends are fixed.
 
-### Timers
+The HarmonyOS backend is renamed from `arkjs` to `jsvm`, host functions take
+`Fn` instead of `FnMut`, and `gc_mark` gives way to `Held<T>`. Embedders
+upgrading from 0.8 should read [Upgrading from 0.8](#upgrading-from-08) first.
 
-- `rong_timer` keeps one queue per context, ordered by due time then
-  creation. `setTimeout` and `setInterval` share one id space of positive
-  ids that wraps past the largest `long` and skips live ids.
-- HTML timer semantics: extra arguments reach the callback, delays convert
-  as WebIDL `long`, delays are clamped to 4 ms past five nested levels, an
-  interval survives a throw (the error is reported), and a callback may
-  clear its own timer. A batch never runs a timer an earlier callback
-  cleared, and a timer created by a callback waits for the next batch even
-  when already due.
-- An interval's next run is `max(now, due + period)`: no drift and no
-  catch-up after a stall. HTML measures from the callback's end; this
-  deviation is documented.
-- A host can drive the queue: `init_with(ctx, TimerOptions { host, tasks })`
-  takes a `TimerHost` that supplies the clock, hears `wake_at`, names each
-  timer's owner and may defer an owner's timers (`earliest`, asked again
-  after `policy_changed`); the host calls `TimerRegistry::run_due`. Rong's
-  own driver is such a host on the context's task executor.
-- `TimerClass::Host` timers are scheduled from Rust with their own ids and
-  are never clamped or throttled; `clear_owner` and `cancel` end them.
-- `queueMicrotask` on every engine; a throw is reported, not a rejection.
-- `rong_core` gains `MonotonicTime` / `TimeOrigin` (`JSRuntime::now`, the
-  origin for `performance.now`) and the `TaskHost` trait: how a host runs a
-  task Rong schedules and where its errors go.
-- A context's timer queue is emptied at shutdown, before its values, so
-  pending callbacks never keep the context alive.
+### Package versions
 
-### Encoding
+| Package | Version | Notes |
+|---|---|---|
+| `rong_core`, `rong`, `rong_quickjs`, `rong_jscore`, `rong_modules`, `rong_cli`, all module crates | 0.9.0 | Breaking changes in `rong_core` |
+| `rong_jsvm`, `rong_jsvm_sys` | 0.9.0 | New; replace `rong_arkjs` and `rong_arkjs_sys` |
+| `rong_intl`, `rong_intl_tz` | 0.9.0 | New; replace the QuickJS-only `Intl` crates |
+| `rong_quickjs_jit` | 0.9.0 | New |
+| `rong_macro`, `rong_typegen` | 0.8.0 | |
+| `rong_rt` | 0.7.0 | Breaking SSE API |
+| `rong_quickjs_sys` | 0.7.1 | |
+| `rong_jscore_sys` | 0.6.2 | |
+| npm `@rongjs/rong` | 0.6.2 | SSE types |
 
-- Behaviour change: `btoa` and `atob` work on binary strings, one code unit
-  per byte. `btoa("é")` is `"6Q=="` (it was the base64 of UTF-8), a code
-  unit above 0xFF throws `InvalidCharacterError`, and `atob` returns bytes
-  as Latin-1 code units instead of decoding UTF-8. `atob` is forgiving:
-  ASCII whitespace and missing padding are accepted; malformed input throws
-  `InvalidCharacterError` (it threw `TypeError`).
-- `TextDecoder.decode(input, { stream: true })` holds an incomplete trailing
-  UTF-8 sequence for the next call; a call without `stream` flushes it as
-  U+FFFD (`TypeError` when `fatal`). The BOM is skipped only at the start of
-  a stream: behaviour change for a decoder reused across calls. `decode`
-  also accepts a `DataView`.
-- `TextDecoder` decodes every encoding of the Encoding standard (GBK,
-  gb18030, Big5, Shift_JIS, EUC-KR, EUC-JP, ISO-2022-JP, the single-byte
-  encodings, UTF-16LE/BE, x-user-defined) through `encoding_rs`; labels and
-  `encoding` names follow the standard. Size: `encoding_rs` brings its CJK
-  decode tables, a few hundred KB of binary, in every build with
-  `rong_encoding`.
-- `TextDecoder` accepts every UTF-8 label after trimming whitespace and
-  throws `RangeError` for any other label, including `""` (it threw
-  `TypeError` and accepted `""`). `fatal`, `ignoreBOM` and `stream` are
-  converted with ToBoolean, and `null` options are an empty dictionary.
-  `TextEncoder.encode(null)` encodes `"null"`.
-- Behaviour change: `Blob` and `File` `text()` decode like the Encoding
-  standard: a leading BOM is dropped and invalid UTF-8 becomes U+FFFD; they
-  rejected with `E_INVALID_DATA`.
-- `Request` and `Response` `text()` and `json()` drop a leading UTF-8 BOM.
-- A JS string converted to a Rust `String` is a USVString on every engine:
-  each lone surrogate becomes one U+FFFD and pairs are kept. QuickJS gave
-  three U+FFFD, JavaScriptCore could fail the conversion, and JSVM depended
-  on the engine's UTF-8 output; `TextEncoder`, `btoa` and every host API
-  taking a string see the fixed value. JavaScriptCore and JSVM now read
-  UTF-16 code units.
-- New `install_data_view_access(ctx)` and `data_view_bytes(&object)`: the
-  bytes a `DataView` covers, read through `DataView.prototype` getters
-  captured at module init. `rong_encoding` and `rong_crypto` share it instead
-  of keeping their own copies.
-- `rong_crypto`: a `DataView` whose `buffer` getter does not give an
-  `ArrayBuffer` now throws the generic "must be an ArrayBuffer or an
-  ArrayBufferView" `TypeError` instead of a DataView-specific one.
+### Upgrading from 0.8
 
-### Blob reads
+#### HarmonyOS backend renamed to `jsvm`
 
-- `Blob` and `File` `text()`, `arrayBuffer()` and `bytes()` return an
-  already-settled Promise instead of spawning a task, so they work in a host
-  without a task executor; reactions still run as microtasks, now in the
-  current microtask checkpoint rather than after the next task.
-- New `Promise::settled(ctx, result)`: a Promise fulfilled or rejected with a
-  result already in hand, spawning nothing.
+The backend binds HarmonyOS's `OH_JSVM_*` API (`libjsvm`, a V8), not ArkJS.
+The `arkjs` name is left for real ArkTS bindings. No aliases are kept:
 
-### Host-held values
+| 0.8 | 0.9 |
+|---|---|
+| crates `rong_arkjs`, `rong_arkjs_sys` | `rong_jsvm`, `rong_jsvm_sys` |
+| features `arkjs`, `primary-arkjs` (in `rong`, `rong_test`, every module crate) | `jsvm`, `primary-jsvm` |
+| `rong::arkjs` | `rong::jsvm` |
+| `HarmonyArkJS`, `ArkJSRuntime`, `ArkJSContext`, `ArkJSValue`, `ArkJSValueType` | `JSVM`, `JSVMRuntime`, `JSVMContext`, `JSVMValue`, `JSVMValueType` |
+| `cargo make check-arkjs-ohos` / `clippy-arkjs-ohos`, `ENGINE=arkjs` | `check-jsvm-ohos` / `clippy-jsvm-ohos`, `ENGINE=jsvm` |
 
-- A JS value a host object kept from Rust (a listener, a signal's reason, a
-  body, a sink, a cached getter result) rooted that value. A value that led
-  back to its holder was never collected, and on JavaScriptCore any held
-  value, even a number, kept its whole context alive: AbortController,
-  EventTarget listeners, CustomEvent, Request/Response bodies and signals,
-  WritableStream, (De)CompressionStream, CryptoKey, `Rong.spawn` and Worker
-  handlers all pinned their context.
-- New `Held<T>`: the value lives in a runtime-wide JS `WeakMap` keyed by an
-  owner object, so the engine sees it exactly while the owner is reachable
-  and collects cycles through it. Rust keeps only a slot id: no JS value, and
-  the store does not keep its runtime alive.
-  `Held::new(owner, v)`, `Held::unowned(ctx, v)` + `adopt(owner)`,
-  `get(ctx) -> Option<T>` (`None` once the owner is gone), `set(ctx, v)`.
-- Breaking: `JSClass::gc_mark_with` and `#[js_method(gc_mark)]` are removed.
-  Classes implement `JSClass::adopt(&self, owner)` / `#[js_method(adopt)]`,
+#### Host functions take `Fn`
+
+A host function can now be called again while a call of it is still
+running: by itself, or by script it calls (a callback that uses the same
+API, a visitor, an emitter emitting from a handler). In 0.8 the nested call
+threw `TypeError: Not JS Function`. To make this sound, `JSFunc::new`,
+`ClassSetup::method`, `static_method`, `new_func` and `Constructor::new`
+take an `Fn` instead of an `FnMut`.
+
+- Only closures that mutate a capture stop compiling, with
+  `error[E0525]: expected a closure that implements the Fn trait`. Plain
+  functions, `#[js_class]` methods and closures that only read their
+  captures are unaffected.
+- To fix it, wrap a captured number or flag in a `Cell`
+  (`let n = Cell::new(0)`, `n.set(n.get() + 1)`), and a captured collection
+  or struct in a `RefCell` (`v.borrow_mut()`). End every borrow before the
+  function calls into script.
+- `Constructor::call` takes `&self`. The hidden marker types `KFnMut` and
+  `KAsyncFnMut` are renamed `KFn` and `KAsyncFn`.
+
+#### `Held<T>` replaces `gc_mark`
+
+A JS value that a host object kept from Rust (a listener, a signal's reason,
+a body, a cached getter result) used to be rooted, so a value that led back
+to its holder was never collected. On JavaScriptCore any held value kept its
+whole context alive. This affected `AbortController`, `EventTarget`
+listeners, `CustomEvent`, `Request`/`Response` bodies and signals,
+`WritableStream`, `(De)CompressionStream`, `CryptoKey`, `Rong.spawn` and
+Worker handlers.
+
+- New `Held<T>` stores the value in a runtime-wide JS `WeakMap` keyed by an
+  owner object, so the engine keeps it exactly as long as the owner is
+  reachable and can collect cycles through it. API: `Held::new(owner, v)`,
+  `Held::unowned(ctx, v)` then `adopt(owner)`, `get(ctx) -> Option<T>`
+  (`None` once the owner is gone) and `set(ctx, v)`.
+- `JSClass::gc_mark_with` and `#[js_method(gc_mark)]` are removed. Implement
+  `JSClass::adopt(&self, owner)` / `#[js_method(adopt)]` instead; it is
   called once when the instance object is created, to hand unowned `Held`
-  values to it. QuickJS classes no longer register a mark function.
-- Breaking, module APIs that now take the context because values are read
-  through `Held`: `AbortSignal::new()` (no context), `AbortSignal::reason(ctx)`,
-  `AbortReceiver::recv(ctx)` (new `aborted()` when no reason is needed),
-  `AbortReceiver::keep_signal(&object)` for a receiver that reports the reason
-  after its caller let go of the signal (`adopt(owner)`, `detached(ctx)`),
-  `EventEmitter::has_listeners(ctx, key)` / `get_listener(ctx, key)`,
-  `WritableStream::get_writer(ctx)`, `Request::new(ctx, ..)`.
-- Closures that need their own object take `This<JSObject>` instead of
-  capturing it; `Rong.spawn` tasks use `ctx.spawn_task` and stop with the
+  values to it.
+- Module APIs that now take the context or changed shape:
+  `AbortSignal::new()` (no context), `AbortSignal::reason(ctx)`,
+  `AbortReceiver::recv(ctx)` (plus `aborted()` when the reason is not
+  needed, and `keep_signal(&object)` for a receiver that outlives its
+  signal), `EventEmitter::has_listeners(ctx, key)` /
+  `get_listener(ctx, key)`, `WritableStream::get_writer(ctx)` and
+  `Request::new(ctx, ..)`.
+- A closure that needs its own object takes `This<JSObject>` instead of
+  capturing it. `Rong.spawn` tasks use `ctx.spawn_task` and stop with the
   context.
 
-### HTTP
+#### `Intl` crates and features
 
-- `Rong.SSE` takes `method` and `body` (string, ArrayBuffer or Uint8Array), and
-  `idleTimeoutMs`: an open stream that sends no bytes for that long counts as
-  dropped. A caller header replaces the default of the same name, so `Accept:
-  text/event-stream` is sent only when the caller sets no `Accept`.
+`Intl` and its time zone data moved out of QuickJS into engine-neutral
+crates, so any engine without its own `Intl` can use them.
+
+- `rong_quickjs_intl` → `rong_intl` (`intl/`), `rong_quickjs_tz` →
+  `rong_intl_tz` (`intl/tz/`).
+- `rong` features: `quickjs-intl-system-tzdb` → `intl`; the bundled tz
+  database for Android and HarmonyOS is `intl-bundled-tzdb` (`quickjs-intl`
+  is gone). `rong_quickjs`'s own `intl-bundled-tzdb` is removed.
+- Configuration moves from `rong::quickjs::intl` to `rong::intl`
+  (`configure`, `set_settings`, `settings`, `set_reporter`, `IntlData`,
+  `IntlSettings`, `HourCycle`, `ICU4X_VERSION`). `rong::quickjs::intl` keeps
+  only `init`. Prefer the new `rong::intl::install` (see below).
+
+#### `rong_rt` SSE API
+
+`rong_rt::sse` errors are `SseError { kind, message, response }` instead of
+`String`, and connections take `SseConnectOptions::with_method`,
+`with_body` and `with_idle_timeout`.
+
+### New features
+
+#### Intl
+
+- `rong::intl::install(ctx, data, settings)` installs `Intl` on whichever
+  engine is primary. An engine with its own `Intl` (JavaScriptCore) keeps it
+  and `data` is never called, so a host no longer picks an `init` per
+  platform. The `intl` feature also builds with only `jscore`.
+- HarmonyOS's JSVM, whose V8 is built without ICU, gets the same `Intl` via
+  `rong::jsvm::intl::init`. Without it there is no `Intl`,
+  `toLocaleString` ignores the locale and `localeCompare` compares code
+  units.
+
+#### QuickJS baseline JIT
+
+- An opt-in Cranelift baseline JIT, enabled with `rong`'s `quickjs-jit`
+  feature and controlled through `rong::quickjs::jit` (`init`,
+  `set_enabled`, `stats`, `is_supported`, `JitConfig`, `JitStats`). Hot
+  functions are compiled to native code on `x86_64` and `aarch64` (Windows,
+  macOS, Linux, Android, HarmonyOS). Elsewhere, including iOS,
+  `is_supported()` is `false` and code keeps running in the interpreter.
+  Builds without the feature contain no JIT hooks and no Cranelift.
+
+#### Timers
+
+- `rong_timer` keeps one queue per context, ordered by due time and then by
+  creation, and follows the HTML timer rules: extra arguments reach the
+  callback, delays convert as WebIDL `long`, delays are clamped to 4 ms
+  beyond five nested levels, an interval survives a throw (the error is
+  reported), and a callback may clear its own timer. A batch never runs a
+  timer cleared by an earlier callback, and a timer created by a callback
+  waits for the next batch.
+- One deviation, documented: an interval's next run is
+  `max(now, due + period)`, so it neither drifts nor catches up after a
+  stall. HTML measures from the end of the callback.
+- A host can drive the queue itself. `init_with(ctx, TimerOptions { host,
+  tasks })` takes a `TimerHost` that supplies the clock, is told when to
+  wake (`wake_at`), names each timer's owner and may defer an owner's timers
+  (`earliest`, asked again after `policy_changed`). The host then calls
+  `TimerRegistry::run_due`. Rong's own driver uses the same interface.
+- `TimerClass::Host` timers are scheduled from Rust with their own ids and
+  are never clamped or throttled; `clear_owner` and `cancel` end them.
+- `queueMicrotask` is available on every engine; a throw is reported, not
+  turned into a rejection.
+- `rong_core` adds `MonotonicTime` and `TimeOrigin` (`JSRuntime::now`, the
+  origin of `performance.now`) and the `TaskHost` trait, which tells Rong how
+  a host runs the tasks it schedules and where their errors go.
+
+#### Encoding
+
+- `TextDecoder` supports every encoding in the Encoding standard (GBK,
+  gb18030, Big5, Shift_JIS, EUC-KR, EUC-JP, ISO-2022-JP, the single-byte
+  encodings, UTF-16LE/BE, x-user-defined) through `encoding_rs`. Labels and
+  `encoding` names follow the standard. Note: this adds a few hundred KB of
+  CJK tables to every build that includes `rong_encoding`.
+- `TextDecoder.decode(input, { stream: true })` keeps an incomplete trailing
+  UTF-8 sequence for the next call; a call without `stream` flushes it as
+  U+FFFD, or throws `TypeError` when `fatal`. `decode` also accepts a
+  `DataView`.
+- New `install_data_view_access(ctx)` and `data_view_bytes(&object)` read
+  the bytes a `DataView` covers. `rong_encoding` and `rong_crypto` now share
+  them.
+
+#### Memory usage statistics
+
+- `JSRuntime::memory_usage()` returns a `MemoryUsage` with heap and
+  allocator figures. Worker pools can be sampled with
+  `Worker::memory_usage`, `Rong::memory_usage`,
+  `PinnedWorker::memory_usage` and `PinnedRong::memory_usage` (plus
+  `*_blocking` variants and `PinnedRong::{worker, workers}`). A pool returns
+  one `JSResult` per worker, in worker-id order.
+- Sampling can walk the whole heap, so use it for tests, diagnostics or a
+  periodic gauge, not on every frame or call.
+  - QuickJS: `used_bytes`, `allocated_bytes`, `object_count`, and
+    `limit_bytes` when a memory limit is set.
+  - JavaScriptCore built from source: `used_bytes`, `allocated_bytes`,
+    `external_bytes` (already included in `used_bytes`) and `object_count`.
+    Apple's system framework has no public API for this and returns `None`.
+  - JSVM: `used_bytes`, `allocated_bytes`, `limit_bytes` and
+    `external_bytes` (not included in `used_bytes`).
+
+#### HTTP and SSE
+
+- `Rong.SSE` accepts `method`, `body` (string, `ArrayBuffer` or
+  `Uint8Array`) and `idleTimeoutMs`, after which a silent stream counts as
+  dropped. A caller's header replaces the default of the same name, so
+  `Accept: text/event-stream` is sent only when the caller sets no
+  `Accept`.
 - `Rong.SSE` errors carry `code` and a stable `reason` (`http_status`,
   `content_type`, `connection_failed`, `stream_failed`, `request_timeout`,
-  `idle_timeout`, `access_denied`). A refused response is kept on `error.data`
-  as `{ status, statusText, headers, body, bodyTruncated }`, the body capped at
-  64 KiB. Timeouts are `E_TIMEOUT`; network failures `E_NETWORK` (was `E_IO`).
-- An SSE status other than 2xx, or a wrong content-type, fails at once and is
-  never retried, also on a reconnect; any 2xx opens the stream, and a 204 ends
-  it. A server `retry:` value now outlives the stream it came on.
-- `requestTimeoutMs` bounds only the wait for the response head: an open SSE
-  stream used to be cut after 60 s by default, and after 120 s of silence.
-- `rong_rt::sse`: `SseConnectOptions::with_method`, `with_body`,
-  `with_idle_timeout`; errors are `SseError { kind, message, response }`
-  instead of `String`.
+  `idle_timeout`, `access_denied`). A refused response is available on
+  `error.data` as `{ status, statusText, headers, body, bodyTruncated }`,
+  with the body capped at 64 KiB.
+- `rong_rt` retries a connection that is reset or aborted while it is
+  opening (TCP or TLS handshake) twice, after 150 ms and 400 ms. No request
+  bytes have been sent at that point, so every method is retried. Refusals,
+  timeouts and certificate errors still fail immediately, and the request's
+  timeout and abort apply to all attempts.
 
-### Storage
+#### Other additions
 
-- A storage I/O failure caused by a full device carries
-  `reason: "storage_full"` (`StorageFull`, `QuotaExceeded` or a zero-byte
-  write), so a host can free space and retry. After any I/O failure the store
-  reopens on the next call; it used to refuse every write until the process
-  restarted.
-
-### JavaScriptCore
-
-- Fixed (source builds): a context dropped after a full collection that freed
-  nothing kept its heap in a runtime that only runs its engine timers.
-  JavaScriptCore sizes the full-collection timer by what the last full
-  collection freed, and left it unarmed. Releasing a context now arms it.
-- JSC artifacts are moved by a pull request that changes
-  `javascriptcore/sys/webkit-ref` (WebKit commit and revision). "Build JSC
-  artifacts" then builds the stale targets, uploads them to the release
-  `jsc-artifacts-webkit-<commit[:12]>-<revision>` without ever replacing an
-  asset, commits the `webkit-artifacts.tsv` rows to the pull request and runs
-  CI on it. CI's `jsc-pins` job fails while the pins and `webkit-ref`
-  disagree. The manual inputs (`webkit_ref`, `release_tag`, `target`) are gone.
-- The source backend keeps each downloaded JSC artifact under
-  `<cache>/<target>/<sha256 prefix>/`, so changing the pin in
-  `webkit-artifacts.tsv` downloads the new artifact instead of building against
-  the one already cached. A tree installed straight into `<cache>/<target>/` is
-  used when nothing is pinned or `RONG_JSC_DOWNLOAD=0`.
-- JavaScriptCore artifacts move to WebKit a6331649580b. JSC no longer detects
-  cycles when converting arrays to strings: an array that contains itself throws
-  a RangeError from `toString`, `join` and `toLocaleString` instead of printing
-  the cycle as empty.
-- The bytecode bridge is compiled the way WebKit compiled the library: as the
-  JSCOnly port, with the build's `cmakeconfig.h` read first, which source JSC
-  artifacts now ship. It used to see WebKit's defaults instead (the Mac or
-  Windows port, the JIT on a C-loop Linux library, no `HAVE(MMAP)`); on Linux
-  that laid `CachePayload` out 8 bytes smaller than the library, and running
-  bytecode smashed the stack. An artifact without `cmakeconfig.h` builds the
-  bytecode stub (or fails under `RONG_JSC_REQUIRE_BYTECODE=1`).
-- `JSRuntime::run_gc` on source-built JavaScriptCore (Windows, Linux) runs a
-  synchronous full collection and sweep; it did nothing. It clears stale stack
-  words first, so a context dropped just before the call is not kept alive by
-  them.
-- Source-built JavaScriptCore runs JSC's collection timers and incremental
-  sweeper: `run_engine_timers` cycles WTF's run loop of the VM's thread, which
-  nothing drove before. Collections there used to mark only, never handing
-  blocks back, and a dropped context waited for allocation pressure; Rong's
-  workers now reclaim it on their own.
-- Source-built JavaScriptCore holds the VM's API lock for a
-  `JSContext::handle_scope`, so the engine calls Rust makes inside one are a
-  single VM entry. On Windows each outermost entry and exit touches every
-  page of the thread's stack (JSC's `preCommitStackMemory`), so a host that
-  read thousands of values back after a call spent seconds there: 40,000
-  values on an 8 MiB thread took 2.6 s, and take 50 ms in a scope. Promise
-  jobs queued inside a scope run when it closes, as after an outermost call.
-- A `handle_scope` of one runtime opened inside a scope of another, on one
-  thread, no longer aborts the process when the outer runtime is used inside
-  it: the inner scope now releases the outer runtime's lock until it closes,
-  as a native call does, so only one VM's lock is held at a time.
+- `JSRuntime::run_engine_timers` is public, for threads that own a runtime
+  outside Rong's workers. Call it on that thread, outside any `JSContext`
+  call, and again within the delay it returns; without it JavaScriptCore
+  never collects on its own schedule there.
+- `JSRuntime::run_gc` runs a full collection on JSVM and on source-built
+  JavaScriptCore (Windows, Linux), where it used to do nothing.
 - `jscore-rejection` on `rong` (`rejection-spi` on `rong_jscore`) reports
-  unhandled promise rejections on Apple's system framework too, through the
-  private `JSGlobalContextSetUnhandledRejectionCallback`. Off by default: App
-  Store review can reject private API, so enable it in builds that are not
-  shipped there (development, test).
-- A promise Rust awaits as the result of its own call is handled by that
-  await, on every engine: `eval_async`, `JSFunc::call_async` and the
-  `enqueue_js_invoke` queue attach their handlers before the rejections of
-  the call are delivered, so an async function that throws reaches the
-  caller alone, not the rejection tracker too. Before, `call_async` and the
-  queue reported it unhandled on every engine (then handled later where the
-  engine says so), and `eval_async` did on JavaScriptCore. A promise Rust
-  takes from `call` or `eval` and awaits only after a drain is still a late
-  handler. Pending reports match their promise across the contexts of a
-  runtime.
+  unhandled promise rejections on Apple's system framework through a private
+  API. It is off by default because App Store review can reject private API;
+  enable it only in builds that are not shipped there.
+- New `Promise::settled(ctx, result)` creates an already fulfilled or
+  rejected Promise without spawning a task.
+- A storage I/O failure caused by a full device carries
+  `reason: "storage_full"`, so a host can free space and retry.
+- `rong-typegen` accepts `"namespaces": "module"` to emit each `js_api!`
+  namespace as `export interface X` in the generated module instead of in
+  `declare global`. The default, `"global"`, is unchanged. In module mode,
+  third parties augment an interface with
+  `declare module "<pkg>" { interface Lx { … } }`.
 
-### Functions
+### Behaviour changes
 
-- **Breaking:** a host function can be called again while a call of it is
-  still running, by itself or by script it calls (a callback that uses the
-  same API, a visitor, an emitter emitting from a handler). Before, the nested
-  call threw `TypeError: Not JS Function`. To make that sound, `JSFunc::new`,
-  `ClassSetup::method`, `static_method`, `new_func` and `Constructor::new`
-  take an `Fn` instead of an `FnMut`: the function is stored shared, and each
-  call holds it without borrowing the function object.
-  - What stops compiling: a closure that changes one of its captures
-    (`error[E0525]: expected a closure that implements the Fn trait, but this
-    closure only implements FnMut`; the note names the variable). Functions,
-    methods of `#[js_class]`, and closures that only read or call what they
-    capture are unaffected.
-  - The rewrite: a captured number or flag becomes a `Cell`
-    (`let mut n = 0` → `let n = Cell::new(0)`, `n += 1` →
-    `n.set(n.get() + 1)`, reads → `n.get()`); a captured collection or struct
-    becomes a `RefCell` (`let mut v = Vec::new()` →
-    `let v = RefCell::new(Vec::new())`, each use → `v.borrow_mut()`), with
-    every borrow ended before the function calls into script.
-  - `Constructor::call` takes `&self`. The hidden marker types `KFnMut` and
-    `KAsyncFnMut` are now `KFn` and `KAsyncFn`.
-- A function made by `JSFunc::new_once` that is called from inside its own
-  call throws `OnceFn had been called`, as a later second call does, instead
-  of `TypeError: Not JS Function`.
-- The rule and its compile-time checks are documented, and tested, on
-  `rong::function`.
+These change what existing JavaScript observes.
+
+- `btoa` and `atob` work on binary strings, one code unit per byte, as in
+  browsers. `btoa("é")` is now `"6Q=="` (it was the base64 of UTF-8), and a
+  code unit above 0xFF throws `InvalidCharacterError`. `atob` returns bytes
+  as Latin-1 code units instead of decoding UTF-8, accepts ASCII whitespace
+  and missing padding, and throws `InvalidCharacterError` (was `TypeError`)
+  for malformed input.
+- `TextDecoder` throws `RangeError` (was `TypeError`) for an unknown label,
+  including `""`, which used to be accepted. Labels are trimmed; `fatal`,
+  `ignoreBOM` and `stream` are converted with ToBoolean; `null` options mean
+  defaults. A BOM is skipped only at the start of a stream, which matters
+  for a decoder reused across calls. `TextEncoder.encode(null)` encodes
+  `"null"`.
+- `Blob` and `File` `text()` drop a leading BOM and replace invalid UTF-8
+  with U+FFFD; they used to reject with `E_INVALID_DATA`. `Request` and
+  `Response` `text()` and `json()` also drop a leading UTF-8 BOM.
+- `Blob` and `File` `text()`, `arrayBuffer()` and `bytes()` return an
+  already-settled Promise, so they work in hosts without a task executor.
+  Reactions now run in the current microtask checkpoint instead of after the
+  next task.
+- Converting a JS string to a Rust `String` follows USVString rules on every
+  engine: each lone surrogate becomes one U+FFFD, and surrogate pairs are
+  kept. QuickJS produced three U+FFFD, and JavaScriptCore could fail. This
+  affects `TextEncoder`, `btoa` and every host API that takes a string.
+- `Rong.SSE`: network failures use `E_NETWORK` (was `E_IO`) and timeouts
+  `E_TIMEOUT`. A non-2xx status or a wrong content type fails at once and is
+  never retried, including on reconnect; any 2xx opens the stream and 204
+  ends it. A server's `retry:` value now outlives the stream it came on.
+  `requestTimeoutMs` bounds only the wait for the response head; an open
+  stream used to be cut after 60 s by default, and after 120 s of
+  silence.
+- `Intl.DateTimeFormat` output now matches V8 and JavaScriptCore much more
+  closely. Each date component is written in the requested style (in 0.8,
+  `{weekday: 'short', month: 'numeric'}` wrote `Thu, Dec 3, 2026` and a
+  2-digit year wrote 2026). Gregorian patterns come from CLDR's
+  availableFormats, as with ICU (German `{year, month: '2-digit', day:
+  '2-digit'}` is `05.01.2026`, not `05.01.26`). `dateStyle` / `timeStyle`
+  use CLDR's style patterns (Korean `2026. 7. 4.`, Japanese `8時00分00秒`,
+  pt-BR `4 de jul. de 2026, 14:00`). The flexible day period writes no
+  "midnight", and zh-Hant uses zh's day periods.
+- JavaScriptCore moves to WebKit a6331649580b, which no longer detects
+  cycles when converting arrays to strings: an array that contains itself
+  throws `RangeError` from `toString`, `join` and `toLocaleString` instead
+  of printing the cycle as empty.
+- A promise that Rust awaits as the result of its own call (`eval_async`,
+  `JSFunc::call_async`, `enqueue_js_invoke`) is no longer also reported as
+  an unhandled rejection: an async function that throws reaches the caller
+  only.
+
+### Fixes
+
+#### JSVM (HarmonyOS)
+
+- Values kept by Rust past the native call that created them now keep
+  pointing at the same value. Before, a kept handler could end up calling a
+  different, older function after its handle slot was reused.
+- Instances of different classes no longer pass `instance_of` for each
+  other; classes are identified by an id on the constructor.
+- Functions created with `JSFunc::new` are freed once unreachable; they
+  leaked with their closure.
+- Rust-driven work outside a native call no longer accumulates handles, so a
+  loop of Rust-driven calls no longer grows the heap without bound.
+- Contexts of one runtime can be dropped in any order, and while the engine
+  runs. Dropping a context while a later one lived aborted the process
+  (`v8::Context::Exit(): Cannot exit non-entered context`).
+- A closed env's late work can no longer reach freed host functions, and no
+  `FinalizationRegistry` cleanup can enter a destroyed env. Both crashed the
+  app (SIGSEGV), for example when a dev bundle reload tore down a page. A
+  host function passed to another env still dies with its own env.
+- `run_engine_timers` pumps V8's task queue, which runs the memory reducer,
+  incremental marking and `FinalizationRegistry` callbacks.
+- Fatal, out-of-memory and refused-reference reports go to HiLog under the
+  tag `Rong` instead of stderr.
+- `Hash` for a value covers only its context, since JSVM has no identity
+  hash and equality is StrictEquals.
+- On HarmonyOS, time zones come from the system ICU when the app sandbox
+  hides `/system/etc/zoneinfo`; every named zone used to throw
+  `no time zone database` unless the tz copy was bundled. The default zone is
+  the device setting: a bare `CST` used to resolve to US Central, so a device
+  set to Asia/Shanghai printed 02:05 UTC as 20:05 instead of 10:05.
+
+#### JavaScriptCore
+
+- Source builds run JSC's collection timers and incremental sweeper, so
+  collections hand memory back and Rong's workers reclaim dropped contexts on
+  their own. A context dropped after a collection that freed nothing could
+  keep its heap indefinitely.
+- On Linux, the bytecode bridge is compiled with the same configuration as
+  the JSC library (source artifacts now ship `cmakeconfig.h`). A layout
+  mismatch made running cached bytecode smash the stack.
+- On source builds, a `JSContext::handle_scope` holds the VM's API lock, so
+  calls made inside it are a single VM entry. On Windows, reading 40,000
+  values back after a call took 2.6 s and now takes 50 ms in a scope. Promise
+  jobs queued inside a scope run when it closes.
+- A `handle_scope` of one runtime opened inside a scope of another runtime
+  on the same thread no longer aborts the process.
+
+#### Other fixes
+
 - A host function or constructor called after its context closed throws
   `the context this function belongs to has closed` instead of aborting the
-  process. JavaScriptCore can run a `FinalizationRegistry` cleanup from a
-  run-loop timer after the context is gone.
+  process.
+- A function created with `JSFunc::new_once` that is called from inside its
+  own call throws `OnceFn had been called`.
+- After a storage I/O failure the store reopens on the next call; it used to
+  refuse every write until the process restarted.
+- `console` detects circular references by comparing values along the
+  current path instead of hashing them.
+- A context's timer queue is emptied at shutdown, before its values, so
+  pending callbacks never keep the context alive.
+- `rong_crypto` reports a `DataView` whose `buffer` is not an
+  `ArrayBuffer` with the generic "must be an ArrayBuffer or an
+  ArrayBufferView" `TypeError`.
 
-### Intl
+### Build and tooling
 
-- `rong::intl::install(ctx, data, settings)` installs `Intl` on the primary
-  engine, whichever it is: an engine with its own `Intl` (JavaScriptCore)
-  keeps it and `data` is not called. A host no longer picks
-  `rong::quickjs::intl::init` or `rong::jsvm::intl::init` per platform. The
-  `intl` feature now also builds with only `jscore`.
-- **Breaking:** `Intl` and its time zones are engine-neutral crates,
-  `rong_intl` (was `rong_quickjs_intl`, under `quickjs/intl`) and
-  `rong_intl_tz` under `intl/tz` (was `rong_quickjs_tz`), for any engine
-  without an `Intl` of its own.
-  - One `rong` feature, `intl` (was `quickjs-intl-system-tzdb`); the tz copy
-    for Android and HarmonyOS is `intl-bundled-tzdb` (was part of
-    `quickjs-intl`, which is gone).
-  - Data and settings come from `rong::intl` (`configure`, `set_settings`,
-    `settings`, `set_reporter`, `IntlData`, `IntlSettings`, `HourCycle`,
-    `ICU4X_VERSION`); `rong::quickjs::intl` keeps only `init`. No old paths
-    are kept: `rong::quickjs::intl::configure(..)` becomes
-    `rong::intl::configure(..)`.
-  - `rong_quickjs`'s `intl-bundled-tzdb` is gone; ask `rong` for it.
-- On HarmonyOS, zones come from the system ICU (the NDK's `libicu.so`) when
-  the app sandbox hides `/system/etc/zoneinfo`; before, every named zone,
-  the host's own included, threw `no time zone database` unless the tz copy
-  was bundled. The host's zone follows the device setting through ICU.
-- HarmonyOS's JSVM gets the same `Intl` with `rong::jsvm::intl::init` under
-  `intl`. Its V8 is built without ICU: no `Intl`, `toLocaleString` ignores
-  the locale, `localeCompare` compares code units. `init` leaves a JSVM with
-  its own `Intl` alone.
-- On HarmonyOS, the zone `Intl` defaults to is the device setting, read from
-  the system ICU first. Before, the process environment won: a bare `CST`
-  resolved to US Central, so 02:05 UTC printed as 20:05 on a device set to
-  Asia/Shanghai.
-- `Intl.DateTimeFormat` writes each date component in the style asked for.
-  Before, the widest text field sized the whole pattern: `{weekday: 'short',
-  month: 'numeric', …}` wrote `Thu, Dec 3, 2026` (a month part of `Dec`,
-  `NaN` to `Number`), a 2-digit year wrote 2026, a narrow month or a weekday
-  of another width than the month took the month's width, and one 2-digit
-  field padded the others. Now the month's kind picks the pattern, as in
-  ICU's, and the weekday, era, month and 2-digit fields take their own
-  widths, in `format`, the parts, the ranges and `resolvedOptions()`.
-- `Intl.DateTimeFormat` in the Gregorian calendar picks its pattern for a
-  set of components from CLDR's availableFormats, as ICU's pattern generator
-  does for V8 and JavaScriptCore: de `{year, month: '2-digit', day:
-  '2-digit'}` writes `05.01.2026` and `{year, month, day}` `5.1.2026`, a long
-  month with a time takes the locale's "at" glue, and a field the locale
-  lists no pattern for is appended as CLDR says. Before, ICU4X sized its own
-  patterns by length (de wrote `05.01.26` for both).
-- `dateStyle` and `timeStyle` in the Gregorian calendar write CLDR's style
-  patterns and glue, as ICU: ko `2026. 7. 4.` (was `2026/7/4`), ja
-  `8時00分00秒`, pt-BR `4 de jul. de 2026, 14:00`; an `hourCycle` other than
-  the pattern's regenerates it from its skeleton, as V8 (ja long with h12
-  writes `2026/1/5 午前11:02`).
-- The flexible day period (`dayPeriod`, CLDR's `B`) writes no "midnight",
-  names noon by the hour and minutes the pattern shows (es `{dayPeriod}` at
-  12:46 is `del mediodía`), and zh-Hant uses zh's rules: zh-TW wrote am/pm
-  (`上午`, `下午`) in place of `凌晨`, `中午` and `晚上`.
-
-### JSVM
-
-- `run_engine_timers` pumps the VM's task queue (`OH_JSVM_PumpMessageLoop`),
-  running the heap work V8 posts there: the memory reducer, incremental
-  marking steps and FinalizationRegistry callbacks. It is polled every second.
-- **Breaking:** the HarmonyOS backend is named for what it binds, the
-  `OH_JSVM_*` API (`libjsvm`, a V8), not ArkJS, ArkTS's own runtime, whose
-  name stays free for real bindings. No aliases are kept:
-  - crates `rong_arkjs` → `rong_jsvm`, `rong_arkjs_sys` → `rong_jsvm_sys`
-    (directory `arkjs/` → `jsvm/`);
-  - features `arkjs` → `jsvm` and `primary-arkjs` → `primary-jsvm`, in `rong`,
-    `rong_test` and every module crate, and `rong::arkjs` → `rong::jsvm`;
-  - types `HarmonyArkJS` → `JSVM`, `ArkJSRuntime` → `JSVMRuntime`,
-    `ArkJSContext` → `JSVMContext`, `ArkJSValue` → `JSVMValue`,
-    `ArkJSValueType` → `JSVMValueType`;
-  - `cargo make check-arkjs-ohos` / `clippy-arkjs-ohos` → `check-jsvm-ohos` /
-    `clippy-jsvm-ohos`, `ENGINE=arkjs` → `ENGINE=jsvm`.
-
-- A value Rust keeps past the native call that created it keeps naming the
-  same value. Values the backend created itself (every `JSFunc::new`
-  function, eval and call results, new objects, class constructors) held only
-  a handle scoped to that call; once it returned the slot was reused, so a
-  kept handler could call a different, older function. Every value now takes
-  a persistent reference when it is created, and clones and reads go through
-  it; undefined, null, booleans and numbers are kept by value instead.
-- Classes are told apart by an id kept on the constructor. The class table
-  was keyed by a handle address that is reused, and type tags came from the
-  finalizer's address, which release builds share between classes whose drop
-  code compiles identically; instances of such classes passed `instance_of`
-  for each other.
-- A function made by `JSFunc::new` is freed once nothing holds it; it kept a
-  strong reference to itself and leaked with its closure.
-- Work Rust drives outside a native call no longer piles up handles. Each
-  backend operation runs in its own handle scope; before, the handles it made
-  stayed in the context's base scope for the context's life and kept what
-  they named alive, so a loop of Rust-driven calls grew the heap without
-  bound.
-- Contexts of one runtime can end in any order, and a context can end while
-  the engine runs. Each context stayed entered, with a handle scope open, for
-  its whole life; V8 keeps both as a stack, so a context dropped while a later
-  one lived aborted the process (`v8::Context::Exit(): Cannot exit non-entered
-  context`). The outermost operation on a context now enters it and leaves it
-  again. A context whose last value goes inside a finalizer or a call is
-  destroyed once the thread leaves the engine: destroying it inside a
-  collection freed what the collection still walked.
-- `JSRuntime::run_gc` runs a full collection.
-- Fatal, out-of-memory and refused-reference reports go to HiLog under the
-  tag `Rong` instead of stderr, which a device does not collect.
-- `Hash` for a value covers only its context: equality is StrictEquals and
-  JSVM has no identity hash.
-- A closed env's late work reaches no host function. V8 can run an env's
-  `FinalizationRegistry` cleanups and `Atomics.waitAsync` settlements after
-  JSVM freed its host callbacks, which crashed in
-  `FunctionCallbackWrapper::Invoke`. Each env seals both at creation and they
-  check the env is open; the sealed `FinalizationRegistry` keeps the
-  standard's shape. A host function passed to another env still dies with
-  its own env.
-- No `FinalizationRegistry` cleanup can enter a destroyed env. Closing an env
-  cancels every registration it holds and refuses new ones, cleanups already
-  due run before `OH_JSVM_DestroyEnv`, and an env that could not be sealed or
-  drained in time is kept (and logged) instead of destroyed. On HarmonyOS a
-  dev bundle reload that tore down a page's envs could crash the app.
-
-### Console
-
-- Circular references are found by comparing values along the current path,
-  not by hashing them.
-
-### QuickJS
-
-- Opt-in Cranelift baseline JIT compiler behind `rong`'s `quickjs-jit` feature
-  (`rong_quickjs`'s `jit`), exposed at `rong::quickjs::jit` (`init`,
-  `set_enabled`, `stats`, `is_supported`, `JitConfig`, `JitStats`). Hot normal
-  bytecode functions are compiled to native code on `x86_64` and `aarch64`
-  (Windows, macOS, Linux, Android, HarmonyOS); unsupported targets such as iOS
-  report `is_supported() == false` and keep running in the interpreter. Builds
-  without `quickjs-jit` compile QuickJS without JIT hooks or Cranelift.
-
-### Runtime
-
-- `JSRuntime::run_engine_timers` is public, for a thread that owns a runtime
-  outside Rong's workers: call it on that thread, outside any `JSContext` call,
-  and again within the delay it returns. Without it, JavaScriptCore never
-  collects on its own schedule there.
-- `rong_rt` HTTP: a connection reset or aborted while it is being opened (TCP
-  or the TLS handshake) is tried again, twice, after 150 ms and 400 ms. No
-  request byte has been sent then, so every method retries. A refusal, a
-  timeout or a certificate error still fails at once, and the request's
-  timeout and abort bound every attempt.
-- Added cross-engine heap and allocator memory statistics via `MemoryUsage` and
-  `JSRuntime::memory_usage(&self) -> Option<MemoryUsage>`, plus worker-pool
-  sampling on `Worker::memory_usage`, `Rong::memory_usage`,
-  `PinnedWorker::memory_usage`, and `PinnedRong::memory_usage` (with
-  `*_blocking` counterparts, and `PinnedRong::{worker, workers}` /
-  `rong::PinnedWorker`). Pool sampling returns one `JSResult` per worker in
-  worker-ID order, so one failing worker does not hide the others. Sampling
-  can walk the whole heap (QuickJS is O(heap)): use it for tests, diagnostics
-  or a periodic gauge, not per frame or per call.
-  - **QuickJS**: backed by `JS_ComputeMemoryUsage` (`used_bytes`,
-    `allocated_bytes`, optional `limit_bytes` from `JS_SetMemoryLimit`, and
-    `object_count`).
-  - **JavaScriptCore (`jscore-source` / non-Apple `jscore`)**: backed by
-    `JSGetMemoryUsageStatistics` (`used_bytes`, `allocated_bytes`,
-    `external_bytes`, and `object_count`); `external_bytes` is already inside
-    `used_bytes`, so do not add them. Apple's system
-    `JavaScriptCore.framework` has no public heap-statistics C API and returns
-    `None`.
-  - **ArkJS**: backed by `OH_JSVM_GetHeapStatistics` (`used_bytes`,
-    `allocated_bytes`, `limit_bytes`, and `external_bytes`); `external_bytes`
-    is outside `used_bytes`.
-
-### Types
-
-- A `rong-typegen` downstream config takes `"namespaces": "module"` to emit
-  each `js_api!` namespace interface as `export interface X` in the generated
-  module instead of inside `declare global`. The default, `"global"`, leaves
-  output unchanged. In module mode third parties augment an interface with
-  `declare module "<pkg>" { interface Lx { … } }`, not `declare global`.
+- JSC artifacts are updated by a pull request that changes
+  `javascriptcore/sys/webkit-ref`. The "Build JSC artifacts" workflow builds
+  the stale targets, uploads them to a release named
+  `jsc-artifacts-webkit-<commit>-<revision>` without replacing existing
+  assets, and commits the `webkit-artifacts.tsv` rows back to the pull
+  request. CI's `jsc-pins` job fails while the two disagree. The manual
+  workflow inputs are removed.
+- Downloaded JSC artifacts are cached per checksum under
+  `<cache>/<target>/<sha256 prefix>/`, so changing a pin downloads the new
+  artifact instead of reusing the cached one.
+- The QuickJS build finds the Android NDK toolchain on Apple Silicon hosts.
 
 ## [0.8.0] - 2026-11-22
 
