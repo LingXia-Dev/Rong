@@ -213,10 +213,16 @@ void QJS_JitGetLayout(QJSJitLayout *out)
     out->cache_var_prop_count_off = (uint32_t)offsetof(QJSJitPropCache, var_prop_count);
     out->cache_kind_off = (uint32_t)offsetof(QJSJitPropCache, kind);
     out->ctx_rt_off = (uint32_t)offsetof(JSContext, rt);
+#ifdef JS_NAN_BOXING
+    /* JSValue is a bare uint64_t here; QJS_JitCheckValueLayout rejects the JIT anyway. */
+    out->ctx_global_obj_off = (uint32_t)offsetof(JSContext, global_obj);
+    out->ctx_global_var_obj_off = (uint32_t)offsetof(JSContext, global_var_obj);
+#else
     out->ctx_global_obj_off =
         (uint32_t)(offsetof(JSContext, global_obj) + offsetof(JSValue, u));
     out->ctx_global_var_obj_off =
         (uint32_t)(offsetof(JSContext, global_var_obj) + offsetof(JSValue, u));
+#endif
     out->rt_current_sf_off = (uint32_t)offsetof(JSRuntime, current_stack_frame);
     out->rt_jit_enabled_off = (uint32_t)offsetof(JSRuntime, jit_enabled);
     out->rt_jit_direct_calls_off = (uint32_t)offsetof(JSRuntime, jit_direct_calls);
@@ -238,6 +244,13 @@ void QJS_JitGetLayout(QJSJitLayout *out)
 
 void QJS_JitInspectConst(const JSValue *cpool, uint32_t idx, uint64_t *u_out, int64_t *tag_out)
 {
+#ifdef JS_NAN_BOXING
+    /* Unreachable: the JIT never compiles on NaN-boxing (32-bit) builds. */
+    (void)cpool;
+    (void)idx;
+    *u_out = 0;
+    *tag_out = JS_TAG_UNDEFINED;
+#else
     JSValue v = cpool[idx];
     int64_t tag = v.tag;
     uint64_t u = 0;
@@ -252,6 +265,7 @@ void QJS_JitInspectConst(const JSValue *cpool, uint32_t idx, uint64_t *u_out, in
     }
     *u_out = u;
     *tag_out = tag;
+#endif
 }
 
 int QJS_JitCheckValueLayout(void)

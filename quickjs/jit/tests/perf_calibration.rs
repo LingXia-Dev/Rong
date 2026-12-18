@@ -296,7 +296,10 @@ fn measure_case(
     (last_out, best, stats)
 }
 
+// Timing assertions are noisy on shared CI runners and the workloads are heavy,
+// so run on demand: `cargo test -p rong_quickjs_jit --release -- --ignored`.
 #[test]
+#[ignore = "benchmark: run on demand with --release -- --ignored"]
 fn calibrate_jit_performance_suite() {
     if !jit::is_supported() {
         return;

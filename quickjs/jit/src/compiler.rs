@@ -857,10 +857,11 @@ impl CraneliftBackend {
         flag_builder
             .set("is_pic", "false")
             .map_err(|e| e.to_string())?;
-        // Enable Cranelift's speed optimizer (`opt_level = speed`) so SSA values,
-        // diamond fast-paths, GVN, and register allocation emit tight machine code.
+        // Keep Cranelift's optimizer off: measured on the calibration workloads, `speed`
+        // gave no steady-state gain over `none` (the SSA lowering already keeps values in
+        // registers) but made every compile slower, which lands in a UI's first render.
         flag_builder
-            .set("opt_level", "speed")
+            .set("opt_level", "none")
             .map_err(|e| e.to_string())?;
         flag_builder
             .set(
@@ -6955,7 +6956,7 @@ fn emit_plain_call_ssa(
     let rt = b.ins().load(ptr_ty, mf, p_ctx, l.ctx_rt_off as i32);
     let jen = b
         .ins()
-        .load(types::I32, mf, rt, l.rt_jit_enabled_off as i32);
+        .uload8(types::I32, mf, rt, l.rt_jit_enabled_off as i32);
     let is_en = b.ins().icmp_imm_s(IntCC::NotEqual, jen, 0);
     b.ins().brif(is_en, self_blk, &[], gen_blk, &[]);
 
@@ -7085,7 +7086,7 @@ fn emit_plain_call_frame(
     let rt = b.ins().load(ptr_ty, mf, p_ctx, l.ctx_rt_off as i32);
     let jen = b
         .ins()
-        .load(types::I32, mf, rt, l.rt_jit_enabled_off as i32);
+        .uload8(types::I32, mf, rt, l.rt_jit_enabled_off as i32);
     let is_en = b.ins().icmp_imm_s(IntCC::NotEqual, jen, 0);
     b.ins().brif(is_en, self_blk, &[], gen_blk, &[]);
 

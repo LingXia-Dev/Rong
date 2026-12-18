@@ -137,7 +137,7 @@ fn apply_jit_hooks(src: &mut String) {
     inject_once(
         src,
         "    char *source;\n} JSFunctionBytecode;",
-        "    char *source;\n#ifdef CONFIG_RONG_JIT\n    void *jit_data;\n    QJSJitNativeFn jit_entry;\n    uint32_t jit_call_count;\n    void *jit_caches;\n#endif\n} JSFunctionBytecode;",
+        "    char *source;\n#ifdef CONFIG_RONG_JIT\n    void *jit_data;\n    QJSJitNativeFn jit_entry;\n    uint32_t jit_call_count;\n    uint32_t jit_loop_count;\n    void *jit_caches;\n#endif\n} JSFunctionBytecode;",
         "JSFunctionBytecode jit fields",
     );
 
@@ -162,11 +162,13 @@ fn apply_jit_hooks(src: &mut String) {
 
     // 4c. Count backward loop backedges toward JIT hotness in the interpreter so loop-heavy
     // functions reach `hot_threshold` without requiring 1000+ outer calls, while non-looping
-    // functions preserve exact per-call threshold counting.
+    // functions preserve exact per-call threshold counting. Every QJS_JIT_LOOP_WEIGHT
+    // backedges count as one call, so the short loops of a UI's first render do not trigger
+    // a compile inside that render.
     inject_once(
         src,
         "        CASE(OP_goto):\n            pc += (int32_t)get_u32(pc);\n            if (unlikely(js_poll_interrupts(ctx)))\n                goto exception;\n            BREAK;\n        CASE(OP_goto16):\n            pc += (int16_t)get_u16(pc);\n            if (unlikely(js_poll_interrupts(ctx)))\n                goto exception;\n            BREAK;\n        CASE(OP_goto8):\n            pc += (int8_t)pc[0];\n            if (unlikely(js_poll_interrupts(ctx)))\n                goto exception;\n            BREAK;",
-        "#ifdef CONFIG_RONG_JIT\n#define QJS_JIT_BACKEDGE(rt, b, diff) \\\n    do { \\\n        if ((diff) < 0 && unlikely((rt)->jit_enabled) && (b)->jit_data == NULL && \\\n            (b)->jit_call_count < 0x7fffffffU) { \\\n            (b)->jit_call_count++; \\\n        } \\\n    } while (0)\n#else\n#define QJS_JIT_BACKEDGE(rt, b, diff) do { (void)(diff); } while (0)\n#endif\n        CASE(OP_goto):\n            {\n                int32_t jit_diff = (int32_t)get_u32(pc);\n                QJS_JIT_BACKEDGE(rt, b, jit_diff);\n                pc += jit_diff;\n            }\n            if (unlikely(js_poll_interrupts(ctx)))\n                goto exception;\n            BREAK;\n        CASE(OP_goto16):\n            {\n                int32_t jit_diff = (int16_t)get_u16(pc);\n                QJS_JIT_BACKEDGE(rt, b, jit_diff);\n                pc += jit_diff;\n            }\n            if (unlikely(js_poll_interrupts(ctx)))\n                goto exception;\n            BREAK;\n        CASE(OP_goto8):\n            {\n                int32_t jit_diff = (int8_t)pc[0];\n                QJS_JIT_BACKEDGE(rt, b, jit_diff);\n                pc += jit_diff;\n            }\n            if (unlikely(js_poll_interrupts(ctx)))\n                goto exception;\n            BREAK;",
+        "#ifdef CONFIG_RONG_JIT\n#define QJS_JIT_LOOP_WEIGHT 16\n#define QJS_JIT_BACKEDGE(rt, b, diff) \\\n    do { \\\n        if ((diff) < 0 && unlikely((rt)->jit_enabled) && (b)->jit_data == NULL && \\\n            (b)->jit_call_count < 0x7fffffffU && \\\n            ++(b)->jit_loop_count >= QJS_JIT_LOOP_WEIGHT) { \\\n            (b)->jit_loop_count = 0; \\\n            (b)->jit_call_count++; \\\n        } \\\n    } while (0)\n#else\n#define QJS_JIT_BACKEDGE(rt, b, diff) do { (void)(diff); } while (0)\n#endif\n        CASE(OP_goto):\n            {\n                int32_t jit_diff = (int32_t)get_u32(pc);\n                QJS_JIT_BACKEDGE(rt, b, jit_diff);\n                pc += jit_diff;\n            }\n            if (unlikely(js_poll_interrupts(ctx)))\n                goto exception;\n            BREAK;\n        CASE(OP_goto16):\n            {\n                int32_t jit_diff = (int16_t)get_u16(pc);\n                QJS_JIT_BACKEDGE(rt, b, jit_diff);\n                pc += jit_diff;\n            }\n            if (unlikely(js_poll_interrupts(ctx)))\n                goto exception;\n            BREAK;\n        CASE(OP_goto8):\n            {\n                int32_t jit_diff = (int8_t)pc[0];\n                QJS_JIT_BACKEDGE(rt, b, jit_diff);\n                pc += jit_diff;\n            }\n            if (unlikely(js_poll_interrupts(ctx)))\n                goto exception;\n            BREAK;",
         "OP_goto loop backedge hotness",
     );
 
