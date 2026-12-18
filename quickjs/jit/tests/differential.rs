@@ -993,3 +993,581 @@ fn differential_strict_equality_conversions_and_argument_writes() {
     "#;
     assert_jit_matches_interpreter("strict_equality", script);
 }
+
+#[test]
+fn differential_to_int32_float_bitwise_and_div_demotion() {
+    let script = r#"
+        function fmt(v) {
+            if (Object.is(v, -0)) return "-0";
+            if (Number.isNaN(v)) return "NaN";
+            return String(v);
+        }
+        function bitSuite(a, b) {
+            return [
+                a & b,
+                a | b,
+                a ^ b,
+                ~a,
+                a << b,
+                a >> b,
+                fmt(a >>> b),
+                fmt((a / b) | 0),
+                fmt(a / b),
+            ];
+        }
+        function typedFloatOps(x, i) {
+            const f = x + 0.25;
+            return [
+                fmt(f + i),
+                fmt(i - f),
+                fmt(f * i),
+                fmt(f / (i || 1)),
+                (f * 1103.5) ^ (f >> 2),
+                fmt((f * -3.5) >>> 1),
+                ~f,
+                f < i,
+                f <= i,
+                f > i,
+                f >= i,
+                f === i,
+                f !== i,
+            ];
+        }
+        const vals = [
+            0, -0, 0.5, -0.5, 0.9, -0.9, -3.9, 1, -1, 31, 32, -32,
+            2147483647, 2147483647.9, 2147483648.0, -2147483648.0, -2147483649.7,
+            4294967295.9, 4294967296.0, -4294967296.0,
+            1.1e12, -1.1e12,
+            2 ** 52 + 13, -(2 ** 52 + 13),
+            2 ** 63 - 1024, 2 ** 63, 2 ** 63 + 2 ** 31, -(2 ** 63 + 2 ** 30),
+            2 ** 83 + 2 ** 31, -(2 ** 83 + 2 ** 31),
+            2 ** 84, -(2 ** 84), 2 ** 85, -(2 ** 85),
+            Number.MAX_VALUE, -Number.MAX_VALUE, Number.MIN_VALUE,
+            Infinity, -Infinity, NaN
+        ];
+        const shifts = [0, 1, 7, 31, 32, -1, 1.9, 2 ** 64 + 3, NaN, Infinity];
+        const out = [];
+        for (let r = 0; r < 3; r++) {
+            for (const a of vals) {
+                for (const b of shifts) {
+                    out.push(bitSuite(a, b));
+                }
+                out.push(typedFloatOps(a, (r * 7) - 3));
+            }
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("to_int32_float_bitwise_and_div_demotion", script);
+}
+
+#[test]
+fn differential_global_var_ic_transitions_and_shadowing() {
+    let script = r#"
+        globalThis.gProp = "init_0";
+        globalThis.gShadow = "from_global_obj";
+        let topLex = 100;
+        const topConst = { tag: "const_obj" };
+
+        function readGProp() { return gProp; }
+        function typeofGProp() { return typeof gProp; }
+        function readGShadow() { return gShadow; }
+        function readTopLex() { return [topLex, topConst.tag]; }
+
+        const out = [];
+        for (let i = 0; i < 5; i++) {
+            globalThis.gProp = "val_" + i;
+            topLex += i;
+            out.push(readGProp(), typeofGProp(), readGShadow(), readTopLex());
+        }
+
+        // Adding an unrelated top-level lexical binding via global indirect eval changes
+        // `ctx->global_var_obj->shape->prop_count` and must cleanly invalidate & refill IC.
+        (0, eval)("let unrelatedLexBinding = 777;");
+        for (let i = 0; i < 4; i++) {
+            out.push(readGProp(), readGShadow());
+        }
+
+        // Redefining `gProp` as an accessor getter must bypass `JIT_CACHE_GLOBAL_OBJ`.
+        let getterHits = 0;
+        Object.defineProperty(globalThis, "gProp", {
+            get() { getterHits++; return "getter_" + getterHits; },
+            configurable: true
+        });
+        for (let i = 0; i < 4; i++) {
+            out.push(readGProp(), typeofGProp());
+        }
+
+        // Deleting `gProp` makes `typeof gProp === "undefined"` and `readGProp()` throw ReferenceError.
+        delete globalThis.gProp;
+        for (let i = 0; i < 3; i++) {
+            out.push(typeofGProp());
+            try {
+                out.push(readGProp());
+            } catch (e) {
+                out.push(e.name);
+            }
+        }
+
+        // Shadowing `globalThis.gShadow` with a top-level lexical `let` transitions the IC
+        // from `JIT_CACHE_GLOBAL_OBJ` to `JIT_CACHE_GLOBAL_VAR`.
+        (0, eval)("let gShadow = 'lex_shadow_0';");
+        for (let i = 0; i < 4; i++) {
+            if (i === 2) (0, eval)("gShadow = { nested: 'lex_obj' };");
+            const v = readGShadow();
+            out.push(typeof v === "object" ? v.nested : v, globalThis.gShadow);
+        }
+
+        // TDZ ReferenceError on uninitialized top-level lexical variable.
+        (0, eval)(`
+            function readBeforeInit() { return tdzGlobalLex; }
+            for (let k = 0; k < 3; k++) {
+                try { out.push(readBeforeInit()); } catch (e) { out.push("tdz:" + e.name); }
+            }
+            let tdzGlobalLex = "now_initialized";
+            for (let k = 0; k < 3; k++) {
+                out.push(readBeforeInit());
+            }
+        `);
+
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("global_var_ic_transitions_and_shadowing", script);
+}
+
+#[test]
+fn differential_property_write_ic_dense_array_and_last_ref_receivers() {
+    let script = r#"
+        const writeSloppy = new Function("o", "v", "o.x = v; return o.x;");
+        function writeStrict(o, v) { "use strict"; o.x = v; return o.x; }
+        function lastRefProp(i) { return ({ a: { b: "prop_" + i } }).a.b; }
+        function lastRefMethod(i) {
+            return ({ tag: "m_" + i, f(s) { return this.tag + ":" + s; } }).f("ok");
+        }
+        function lastRefArr(i) { return ([{ v: "el_" + i }])[0].v; }
+        function arrRead(a, idx) { return a[idx]; }
+        function arrWrite(a, idx, v) { a[idx] = v; return a[idx]; }
+        function arrCallEl(a, idx, arg) { return a[idx](arg); }
+
+        const out = [];
+        for (let i = 0; i < 8; i++) {
+            const o = { x: i, y: "keep_" + i };
+            out.push(writeSloppy(o, { payload: "s_" + i }).payload);
+            out.push(writeStrict(o, "strict_" + i));
+            out.push(lastRefProp(i), lastRefMethod(i), lastRefArr(i));
+        }
+
+        // Transition `x` to `writable: false`: sloppy ignores, strict throws TypeError.
+        const ro = { x: "locked", y: 2 };
+        Object.defineProperty(ro, "x", { writable: false });
+        for (let i = 0; i < 4; i++) {
+            out.push(writeSloppy(ro, "attempt_" + i));
+            try {
+                out.push(writeStrict(ro, "attempt_" + i));
+            } catch (e) {
+                out.push("ro:" + e.name);
+            }
+        }
+
+        // Transition `x` to an own or inherited setter.
+        const setterLog = [];
+        const protoWithSetter = {};
+        Object.defineProperty(protoWithSetter, "x", {
+            get() { return this._x; },
+            set(v) { setterLog.push(v); this._x = "set_" + v; }
+        });
+        for (let i = 0; i < 4; i++) {
+            const sub = Object.create(protoWithSetter);
+            out.push(writeStrict(sub, i), sub.x);
+        }
+        out.push(setterLog);
+
+        // Dense array read/write fast path + fallback transitions (OOB, negative, holes, frozen).
+        const dense = [10, 20, 30, 40];
+        const fns = [(x) => "fn0:" + x, (x) => "fn1:" + x];
+        for (let i = 0; i < 6; i++) {
+            out.push(arrRead(dense, i % 4), arrWrite(dense, i % 4, "v" + i));
+            out.push(arrCallEl(fns, i & 1, i));
+            out.push(arrRead(dense, -1), arrRead(dense, 99));
+        }
+        // Extending length via `a[a.length] = ...`
+        out.push(arrWrite(dense, dense.length, "appended"), dense.length);
+
+        // Sparse hole lookup inheriting from Array.prototype briefly
+        const holey = [1, , 3];
+        Array.prototype[1] = "proto_hole";
+        try {
+            for (let i = 0; i < 4; i++) {
+                out.push(arrRead(holey, 0), arrRead(holey, 1), arrRead(holey, 2));
+            }
+        } finally {
+            delete Array.prototype[1];
+        }
+
+        // Frozen array write throws in strict helper / fails on non-writable element
+        const frozen = Object.freeze(["a", "b"]);
+        for (let i = 0; i < 3; i++) {
+            try {
+                (function () { "use strict"; frozen[0] = "mutate"; })();
+            } catch (e) {
+                out.push("frozen:" + e.name);
+            }
+            out.push(arrRead(frozen, 0));
+        }
+
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter(
+        "property_write_ic_dense_array_and_last_ref_receivers",
+        script,
+    );
+}
+
+#[test]
+fn differential_non_empty_vstack_cleanup_and_in_place_loc_mutations() {
+    let script = r#"
+        function tailTarget(v) { return "tail:" + v; }
+
+        function switchReturnAndTail(tag, n) {
+            switch ("key_" + tag) {
+                case "key_ret":
+                    return { msg: "hit_" + n };
+                case "key_undef":
+                    return;
+                case "key_tail":
+                    return tailTarget("t_" + n);
+                default:
+                    return "def_" + n;
+            }
+        }
+
+        function forInEarlyExit(obj, stopKey) {
+            for (const k in obj) {
+                if (k === stopKey) {
+                    switch ("inner_" + k) {
+                        case "inner_b":
+                            return "stopped_at_" + obj[k];
+                        default:
+                            return;
+                    }
+                }
+            }
+            return "completed";
+        }
+
+        // Tests `lower_frame_mode` `IncLoc` and `AddLoc` when `valueOf()` throws inside `try/catch`
+        // OR mutates the captured local variable via closure before returning.
+        function incLocCatchPreservesOriginal(mode) {
+            let x = mode === 0
+                ? { tag: "orig_obj", valueOf() { throw new Error("inc_boom"); } }
+                : "orig_str";
+            try {
+                if (mode === 0) {
+                    x++;
+                } else {
+                    x += { toString() { throw new Error("add_boom"); } };
+                }
+            } catch (e) {
+                return [e.message, typeof x === "object" ? x.tag : x];
+            }
+            return ["no_err", x];
+        }
+
+        function incLocClosureMutation(step) {
+            let x = {
+                valueOf() {
+                    x = { leakProbe: "reassigned_" + step };
+                    return 10 + step;
+                }
+            };
+            const observe = () => x;
+            x++;
+            return [x, observe()];
+        }
+
+        const out = [];
+        for (let i = 0; i < 6; i++) {
+            out.push(
+                switchReturnAndTail("ret", i),
+                switchReturnAndTail("undef", i) === undefined,
+                switchReturnAndTail("tail", i),
+                switchReturnAndTail("other", i),
+                forInEarlyExit({ a: "1", b: "2_" + i, c: "3" }, "b"),
+                forInEarlyExit({ a: "1", c: "3" }, "c") === undefined,
+                incLocCatchPreservesOriginal(0),
+                incLocCatchPreservesOriginal(1),
+                incLocClosureMutation(i)
+            );
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter(
+        "non_empty_vstack_cleanup_and_in_place_loc_mutations",
+        script,
+    );
+}
+
+#[test]
+fn differential_self_recursion_tail_calls_and_c_to_jit_callbacks() {
+    let script = r#"
+        // Self-recursion with optional/default-like missing args, extra args, and mutated args (`PutArg`).
+        function recArity(n, acc, extra) {
+            if (acc === undefined) acc = 1;
+            if (n <= 0) return acc + ":" + (extra === undefined ? "none" : extra);
+            n = n - 1; // mutates formal arg (`PutArg`)
+            if ((n & 1) === 0) {
+                return recArity(n, acc + 2); // fewer args than `arg_count`
+            } else {
+                return recArity(n, acc + 3, "e" + n, "ignored_extra"); // more args than `arg_count`
+            }
+        }
+
+        // Deep self-recursion throwing an Error must preserve recursive stack trace frames.
+        function recThrow(depth) {
+            if (depth <= 0) {
+                throw new Error("boom_at_bottom");
+            }
+            return 1 + recThrow(depth - 1);
+        }
+
+        // C-to-JIT direct callback invocations (`Array.prototype.sort`, `map`, `String.prototype.replace`).
+        function cmpDesc(a, b) {
+            return b - a;
+        }
+        function cmpThrowing(a, b) {
+            if (a === -999 || b === -999) throw new RangeError("bad_elem");
+            return a - b;
+        }
+
+        const out = [];
+        for (let i = 0; i < 6; i++) {
+            out.push(recArity(5 + i));
+        }
+
+        for (let i = 0; i < 3; i++) {
+            try {
+                recThrow(6);
+            } catch (e) {
+                const frames = String(e.stack || "")
+                    .split("\n")
+                    .filter((line) => line.includes("recThrow")).length;
+                out.push(e.message, frames >= 6);
+            }
+        }
+
+        for (let i = 0; i < 4; i++) {
+            const arr = [5, 1.5, -3, 12, 0, 8, 4.25, -0.5];
+            arr.sort(cmpDesc);
+            const mapped = arr.map(function scale(v, idx) { return v * 2 + idx; });
+            const rep = "a1b22c333".replace(/\d+/g, function repl(m) { return "[" + (Number(m) * 3) + "]"; });
+            out.push(arr, mapped, rep);
+        }
+
+        for (let i = 0; i < 3; i++) {
+            try {
+                [4, 2, -999, 1].sort(cmpThrowing);
+            } catch (e) {
+                out.push(e.name + ":" + e.message);
+            }
+        }
+
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("self_recursion_tail_calls_and_c_to_jit_callbacks", script);
+}
+
+#[test]
+fn jit_mid_recursion_disable_toggle_falls_back_cleanly() {
+    use rong::JSFunc;
+
+    let rt = rong::quickjs::RongJS::runtime();
+    let ctx = rt.context();
+    jit::init(
+        &ctx,
+        JitConfig {
+            hot_threshold: 1,
+            ..JitConfig::default()
+        },
+    )
+    .unwrap();
+
+    let disable_midway = JSFunc::new(&ctx, |ctx: rong::quickjs::JSContext, n: i32| {
+        if n == 5 {
+            jit::set_enabled(&ctx, false);
+        }
+        Ok::<i32, rong::RongJSError>(n)
+    })
+    .unwrap();
+    ctx.global().set("hostHook", disable_midway).unwrap();
+
+    let sum: i32 = ctx
+        .eval(Source::from_bytes(
+            r#"
+            function recToggle(n) {
+                hostHook(n);
+                if (n <= 0) return 0;
+                return n + recToggle(n - 1);
+            }
+            // First call compiles & runs in JIT; midway at n == 5 disables JIT so remaining
+            // recursive self-calls dynamically branch from `check_en_blk` to `general_blk` -> interpreter!
+            const a = recToggle(10);
+            const b = recToggle(4);
+            a * 100 + b;
+            "#,
+        ))
+        .unwrap();
+    assert_eq!(sum, 55 * 100 + 10);
+    if jit::is_supported() {
+        let stats = jit::stats(&ctx).unwrap();
+        assert!(stats.compiled_functions >= 1, "stats={stats:?}");
+        assert!(stats.interpreter_fallbacks >= 1, "stats={stats:?}");
+    }
+}
+
+#[test]
+fn differential_hashed_shape_ic_transitions_and_borrowed_receivers() {
+    let script = r#"
+        function rwProp(o, v) {
+            const before = o.x;
+            o.x = before + v;
+            return o.x;
+        }
+
+        function midReassignProp() {
+            let a = { x: 10 };
+            let b = { x: 20 };
+            // Must write into original `a`, not reassigned `b`!
+            a.x = (a = b, 99);
+            return [a.x, b.x];
+        }
+
+        function midReassignArray() {
+            let a = [1, 2, 3];
+            let b = [4, 5, 6];
+            a[(a = b, 1)] = 77;
+            return [a[1], b[1]];
+        }
+
+        function borrowAcrossThrowingRhs(o, bad) {
+            o.x = bad.boom + 1;
+            return o.x;
+        }
+
+        function pairLoc01(arr, idx) {
+            var a = arr;
+            var i = idx;
+            return a[i] + (i + 1);
+        }
+
+        const out = [];
+        // 1. Monomorphic hashed shape warm-up -> polymorphic same-slot -> different-slot -> freeze/getter
+        const m1 = { x: 1, y: 2 };
+        const m2 = { x: 5, z: 9 };
+        const m3 = { pad: 0, x: 100 };
+        for (let i = 0; i < 6; i++) {
+            out.push(rwProp(m1, i));
+        }
+        for (let i = 0; i < 4; i++) {
+            out.push(rwProp(m2, 10), rwProp(m1, 1), rwProp(m3, 2));
+        }
+        // Convert m1.x to read-only (throws TypeError in strict mode), then getter/setter
+        Object.defineProperty(m1, "x", { writable: false });
+        try {
+            out.push(rwProp(m1, 50));
+        } catch (e) {
+            out.push(e.name, m1.x);
+        }
+
+        let backing = 7;
+        const gsObj = {};
+        Object.defineProperty(gsObj, "x", {
+            get() { return backing * 2; },
+            set(v) { backing = v + 1; },
+            configurable: true,
+        });
+        out.push(rwProp(gsObj, 3), backing);
+
+        // Unhashed dictionary object (>70 properties + delete)
+        const dict = {};
+        for (let k = 0; k < 80; k++) dict["p" + k] = k;
+        dict.x = 300;
+        delete dict.p10;
+        for (let i = 0; i < 4; i++) {
+            out.push(rwProp(dict, 5));
+        }
+
+        // 2. Borrowed receiver mid-expression reassignment & throwing RHS unwinding
+        for (let i = 0; i < 4; i++) {
+            out.push(midReassignProp(), midReassignArray(), pairLoc01([10, 20, 30], i % 3));
+        }
+        const surv = { x: 42, payload: { nested: "alive" } };
+        const thrower = { get boom() { throw new Error("rhs-boom"); } };
+        for (let i = 0; i < 4; i++) {
+            try {
+                borrowAcrossThrowingRhs(surv, thrower);
+            } catch (e) {
+                out.push(e.message, surv.x, surv.payload.nested);
+            }
+        }
+
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("hashed_shape_ic_transitions_and_borrowed_receivers", script);
+}
+
+#[test]
+fn differential_typed_array_inline_read_write_and_edge_cases() {
+    let script = r#"
+        function stepTyped(i8, u8, u8c, i32, f64, idx, vi, vf) {
+            i8[idx] = vi;
+            u8[idx] = vi;
+            u8c[idx] = vi;
+            i32[idx] = vi;
+            f64[idx] = vf;
+            return [
+                i8[idx],
+                u8[idx],
+                u8c[idx],
+                i32[idx],
+                Object.is(f64[idx], -0) ? "-0" : (Number.isNaN(f64[idx]) ? "NaN" : f64[idx]),
+            ];
+        }
+
+        const i8 = new Int8Array(4);
+        const u8 = new Uint8Array(4);
+        const u8c = new Uint8ClampedArray(4);
+        const i32 = new Int32Array(4);
+        const f64 = new Float64Array(4);
+
+        const inputs = [
+            [0, -1, -0.0],
+            [1, -128, NaN],
+            [2, 300, 42],
+            [3, -2147483648, 3.141592653589793],
+            [0, 2147483647, -1e100],
+            // Out-of-bounds & negative indices
+            [4, 99, 1.5],
+            [-1, 77, 2.5],
+        ];
+        const out = [];
+        for (let r = 0; r < 3; r++) {
+            for (const [idx, vi, vf] of inputs) {
+                out.push(stepTyped(i8, u8, u8c, i32, f64, idx, vi, vf));
+            }
+        }
+
+        // Detached ArrayBuffer via transfer() if supported
+        if (typeof ArrayBuffer.prototype.transfer === "function") {
+            const ab = new ArrayBuffer(16);
+            const view = new Int32Array(ab);
+            view[0] = 1234;
+            const readView = (a, k) => a[k];
+            const writeView = (a, k, v) => { a[k] = v; return a[k]; };
+            out.push(readView(view, 0), writeView(view, 1, 5678));
+            ab.transfer();
+            out.push(readView(view, 0), writeView(view, 1, 9999), view.length);
+        }
+
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("typed_array_inline_read_write_and_edge_cases", script);
+}

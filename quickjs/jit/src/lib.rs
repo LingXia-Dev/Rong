@@ -119,8 +119,11 @@ mod engine {
                     "unsupported QuickJS JSValue layout (size={val_size}, layout_ok={layout_ok})"
                 ));
             }
+            let mut layout = std::mem::MaybeUninit::<sys::QJSJitLayout>::zeroed();
+            unsafe { sys::QJS_JitGetLayout(layout.as_mut_ptr()) };
+            let layout = unsafe { layout.assume_init() };
             let stack_limit_ptr = unsafe { sys::QJS_JitStackLimitPtr(rt) } as usize;
-            let backend = CraneliftBackend::new(stack_limit_ptr)?;
+            let backend = CraneliftBackend::new(stack_limit_ptr, layout)?;
             Ok(Self {
                 config,
                 backend,
@@ -153,15 +156,23 @@ mod engine {
                 }
             };
 
-            let read_sites = decoded
+            let cache_sites = decoded
                 .insns
                 .iter()
                 .filter(|insn| {
-                    matches!(insn.op, Op::GetField(_) | Op::GetField2(_) | Op::GetLength)
+                    matches!(
+                        insn.op,
+                        Op::GetField(_)
+                            | Op::GetField2(_)
+                            | Op::GetLength
+                            | Op::PutField(_)
+                            | Op::GetVar(_)
+                            | Op::GetVarUndef(_)
+                    )
                 })
                 .count() as u32;
-            let caches = if read_sites > 0 {
-                unsafe { sys::QJS_JitAllocCaches(ctx, bc, read_sites) }
+            let caches = if cache_sites > 0 {
+                unsafe { sys::QJS_JitAllocCaches(ctx, bc, cache_sites) }
             } else {
                 std::ptr::null_mut()
             };
