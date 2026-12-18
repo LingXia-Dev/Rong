@@ -1505,8 +1505,9 @@ fn require_owned(owned: bool) {
 #[allow(clippy::too_many_arguments)]
 /// A binary operator: an inline path for two ints (and, for strict equality, values whose tags
 /// decide it), and otherwise `QJS_JitBinarySlow`, which takes both operands from their slots and
-/// leaves the result in `dst_off`. Everything else, floats included, is the runtime's, which
-/// keeps each site small.
+/// leaves the result in `dst_off`. With `inline_floats`, which a loop asks for, arithmetic and
+/// ordering on two numbers is inline too; without it everything else is the runtime's, which
+/// keeps the site small.
 fn emit_frame_binary_op(
     b: &mut FunctionBuilder,
     (f_bin_slow, f_free_pair): (
@@ -1520,6 +1521,7 @@ fn emit_frame_binary_op(
     rhs_off: i32,
     dst_off: i32,
     op: Op,
+    inline_floats: bool,
     exc_block: Block,
 ) {
     let slow_opcode = match op {
@@ -1558,7 +1560,7 @@ fn emit_frame_binary_op(
         b.ins().stack_store(types::I64, t, slot, dst_off + 8);
     };
 
-    let has_int_path = !matches!(op, Op::Div | Op::Pow | Op::Mul | Op::In);
+    let has_int_path = !matches!(op, Op::Div | Op::Pow | Op::In);
     if has_int_path {
         let u1 = b.ins().stack_load(types::I64, types::I64, slot, lhs_off);
         let t1 = b
@@ -1596,6 +1598,22 @@ fn emit_frame_binary_op(
                 let fits = b.ins().icmp(IntCC::Equal, r64, back);
                 let ok_blk = b.create_block();
                 b.ins().brif(fits, ok_blk, &[], slow_blk, &[]);
+                b.switch_to_block(ok_blk);
+                store_int(b, r32, TAG_INT);
+            }
+            Op::Mul => {
+                // A product that fits an int; a zero one may have to be -0, which the helper
+                // decides.
+                let a64 = b.ins().sextend(types::I64, a32);
+                let b64 = b.ins().sextend(types::I64, b32);
+                let r64 = b.ins().imul(a64, b64);
+                let r32 = b.ins().ireduce(types::I32, r64);
+                let back = b.ins().sextend(types::I64, r32);
+                let fits = b.ins().icmp(IntCC::Equal, r64, back);
+                let nonzero = b.ins().icmp_imm_s(IntCC::NotEqual, r64, 0);
+                let ok = b.ins().band(fits, nonzero);
+                let ok_blk = b.create_block();
+                b.ins().brif(ok, ok_blk, &[], slow_blk, &[]);
                 b.switch_to_block(ok_blk);
                 store_int(b, r32, TAG_INT);
             }
@@ -1703,6 +1721,74 @@ fn emit_frame_binary_op(
     }
 
     b.switch_to_block(slow_blk);
+    if inline_floats
+        && matches!(
+            op,
+            Op::Add | Op::Sub | Op::Mul | Op::Lt | Op::Lte | Op::Gt | Op::Gte
+        )
+    {
+        // Two numbers that are not two ints (or two ints whose sum left the int range, which a
+        // double holds exactly): the float result, tagged as the helper would tag it. Two ints
+        // multiplied stay the helper's, which keeps an int product an int.
+        let u1 = b.ins().stack_load(types::I64, types::I64, slot, lhs_off);
+        let t1 = b
+            .ins()
+            .stack_load(types::I64, types::I64, slot, lhs_off + 8);
+        let u2 = b.ins().stack_load(types::I64, types::I64, slot, rhs_off);
+        let t2 = b
+            .ins()
+            .stack_load(types::I64, types::I64, slot, rhs_off + 8);
+        let int1 = b.ins().icmp_imm_s(IntCC::Equal, t1, TAG_INT);
+        let int2 = b.ins().icmp_imm_s(IntCC::Equal, t2, TAG_INT);
+        let flt1 = b.ins().icmp_imm_s(IntCC::Equal, t1, TAG_FLOAT64);
+        let flt2 = b.ins().icmp_imm_s(IntCC::Equal, t2, TAG_FLOAT64);
+        let num1 = b.ins().bor(int1, flt1);
+        let num2 = b.ins().bor(int2, flt2);
+        let mut numbers = b.ins().band(num1, num2);
+        if matches!(op, Op::Mul) {
+            let a_float = b.ins().bor(flt1, flt2);
+            numbers = b.ins().band(numbers, a_float);
+        }
+        let float_blk = b.create_block();
+        let helper_blk = b.create_block();
+        b.set_cold_block(helper_blk);
+        b.ins().brif(numbers, float_blk, &[], helper_blk, &[]);
+
+        b.switch_to_block(float_blk);
+        let to_f64 = |b: &mut FunctionBuilder, u: Value, is_int: Value| {
+            let i32_v = b.ins().ireduce(types::I32, u);
+            let from_int = b.ins().fcvt_from_sint(types::F64, i32_v);
+            let from_bits = b.ins().bitcast(types::F64, MemFlagsData::new(), u);
+            b.ins().select(is_int, from_int, from_bits)
+        };
+        let d1 = to_f64(b, u1, int1);
+        let d2 = to_f64(b, u2, int2);
+        let compare = match op {
+            Op::Lt => Some(FloatCC::LessThan),
+            Op::Lte => Some(FloatCC::LessThanOrEqual),
+            Op::Gt => Some(FloatCC::GreaterThan),
+            Op::Gte => Some(FloatCC::GreaterThanOrEqual),
+            _ => None,
+        };
+        if let Some(cc) = compare {
+            let r = b.ins().fcmp(cc, d1, d2);
+            let r32 = b.ins().uextend(types::I32, r);
+            store_int(b, r32, TAG_BOOL);
+        } else {
+            let r = match op {
+                Op::Add => b.ins().fadd(d1, d2),
+                Op::Sub => b.ins().fsub(d1, d2),
+                _ => b.ins().fmul(d1, d2),
+            };
+            let bits = b.ins().bitcast(types::I64, MemFlagsData::new(), r);
+            let tag = b.ins().iconst(types::I64, TAG_FLOAT64);
+            b.ins().stack_store(types::I64, bits, slot, dst_off);
+            b.ins().stack_store(types::I64, tag, slot, dst_off + 8);
+        }
+        b.ins().jump(done_blk, &[]);
+
+        b.switch_to_block(helper_blk);
+    }
     let lhs_ptr = b.ins().stack_addr(ptr_ty, slot, lhs_off);
     let rhs_ptr = b.ins().stack_addr(ptr_ty, slot, rhs_off);
     let dst_ptr = b.ins().stack_addr(ptr_ty, slot, dst_off);
@@ -4357,38 +4443,19 @@ fn lower_frame_mode(
             | Op::StrictNeq => {
                 let s0 = slot_off(sp - 2);
                 let s1 = slot_off(sp - 1);
-                if in_loop[insn_idx] {
-                    let lhs = pop_frame_slot(b, frame_slot, s0);
-                    let rhs = pop_frame_slot(b, frame_slot, s1);
-                    let res = emit_val_binary_op(
-                        b,
-                        env,
-                        p_ctx,
-                        frame_slot,
-                        free_scratch_off,
-                        scratch0_off,
-                        scratch1_off,
-                        lhs,
-                        rhs,
-                        insn.op,
-                        &[],
-                        exc_block,
-                    );
-                    store_slot_val(b, frame_slot, s0, res);
-                } else {
-                    emit_frame_binary_op(
-                        b,
-                        (env.f.f_bin_slow, env.f.f_free_pair),
-                        ptr_ty,
-                        p_ctx,
-                        frame_slot,
-                        s0,
-                        s1,
-                        s0,
-                        insn.op,
-                        exc_block,
-                    );
-                }
+                emit_frame_binary_op(
+                    b,
+                    (env.f.f_bin_slow, env.f.f_free_pair),
+                    ptr_ty,
+                    p_ctx,
+                    frame_slot,
+                    s0,
+                    s1,
+                    s0,
+                    insn.op,
+                    in_loop[insn_idx],
+                    exc_block,
+                );
             }
 
             Op::Goto(target) => {
@@ -4400,22 +4467,15 @@ fn lower_frame_mode(
             }
             Op::IfFalse(target) | Op::IfTrue(target) => {
                 let s0 = slot_off(sp - 1);
-                let truthy = if in_loop[insn_idx] {
-                    let val = pop_frame_slot(b, frame_slot, s0);
-                    emit_val_to_bool(
-                        b,
-                        env,
-                        p_ctx,
-                        frame_slot,
-                        free_scratch_off,
-                        scratch0_off,
-                        val,
-                        &[],
-                        exc_block,
-                    )
-                } else {
-                    emit_frame_to_bool(b, env.f.f_to_bool, ptr_ty, p_ctx, frame_slot, s0, exc_block)
-                };
+                let truthy = emit_frame_to_bool(
+                    b,
+                    env.f.f_to_bool,
+                    ptr_ty,
+                    p_ctx,
+                    frame_slot,
+                    s0,
+                    exc_block,
+                );
                 if target <= insn.pc {
                     emit_backedge_poll(b, env.f.f_poll, p_ctx, frame_slot, poll_off, exc_block);
                 }

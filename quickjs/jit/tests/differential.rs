@@ -1981,3 +1981,80 @@ fn differential_code_outside_loops_matches_code_inside_them() {
         &out[out.len().saturating_sub(80)..]
     );
 }
+
+#[test]
+fn differential_frame_mode_loops_on_ints_and_floats() {
+    // `try` keeps these loops in frame mode, where an operator works on its slots in place:
+    // ints inline (a product too, unless it is zero or leaves the int range), two numbers as
+    // floats, and the rest through the helper.
+    let script = r#"
+        function show(x) { return Object.is(x, -0) ? "-0" : typeof x + ":" + String(x); }
+        function products(a, b, n) {
+            const out = [];
+            try { for (let i = 0; i < n; i++) { out.push(show(a * b)); a = a * 3; b = b - 1; } }
+            catch (e) { return e.name; }
+            return out.join();
+        }
+        function mixed(n, step) {
+            let x = 0, s = 1;
+            try {
+                for (let i = 0; i < n; i++) {
+                    x = x + step; s = s * 1.5 - i;
+                    if (x > s) s = s + x;
+                    if (!(s >= x)) x = x - 0.25;
+                }
+            } catch (e) { return e.name; }
+            return show(x) + "|" + show(s);
+        }
+        function overflow(n) {
+            let a = 2147483600, b = -2147483600, m = 46340;
+            try { for (let i = 0; i < n; i++) { a = a + 7; b = b - 7; m = m * 2; } }
+            catch (e) { return e.name; }
+            return [a, b, m].map(show).join();
+        }
+        function unordered(n) {
+            let c = 0, v = 0.5;
+            try {
+                for (let i = 0; i < n; i++) {
+                    if (v < i) c += 1;
+                    if (v >= i) c += 10;
+                    if (v > i) c += 100;
+                    if (v <= i) c += 1000;
+                    if (i === 5) v = NaN;
+                    if (i === 8) v = Infinity;
+                    if (i === 11) v = -Infinity;
+                }
+            } catch (e) { return e.name; }
+            return c;
+        }
+        function strings(n) {
+            let s = "", k = 0;
+            try { for (let i = 0; i < n; i++) { s = s + i; k = k + (s < "5") + (s * 1 > 100); } }
+            catch (e) { return e.name; }
+            return s + ":" + k;
+        }
+        function throws(n) {
+            let x = 1;
+            const bad = { valueOf() { throw new RangeError("bad " + x); } };
+            try { for (let i = 0; i < n; i++) { x = x * 2; if (i === 6) x = x + bad; } }
+            catch (e) { return e.message; }
+            return x;
+        }
+        function truths(list) {
+            let t = 0;
+            try { for (let i = 0; i < list.length; i++) { if (list[i]) t += 1 << i; while (list[i] && t < 0) t = 0; } }
+            catch (e) { return e.name; }
+            return t;
+        }
+        const out = [];
+        for (let round = 0; round < 3; round++) {
+            out.push(products(-1, 0, 4), products(0, -3, 3), products(65536, 65536, 3), products(1.5, 2, 3));
+            out.push(products(-0, 5, 2), products("3", 4, 2), products(46341, 46341, 2), products(10n, 2n, 2));
+            out.push(mixed(40, 1), mixed(40, 0.1), mixed(5, 2147483647), overflow(10), unordered(14));
+            out.push(strings(12), throws(10));
+            out.push(truths([0, 1, -0, 0.5, NaN, "", "a", null, undefined, {}, [], true, false, 10n, 0n]));
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("frame_mode_loops_on_ints_and_floats", script);
+}
