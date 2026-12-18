@@ -38,6 +38,25 @@ impl S3Namespace {
         }
     }
 
+    /// Prefix an object key with the namespace. A namespaced key may not contain `.` or `..`
+    /// segments: S3 keeps them literally, but a proxy or server that normalises paths would
+    /// resolve `../` out of the namespace.
+    pub(crate) fn apply_key(prefix: Option<&str>, key: &str) -> JSResult<String> {
+        if prefix.is_some()
+            && key
+                .split('/')
+                .any(|segment| segment == "." || segment == "..")
+        {
+            return Err(HostError::new(
+                "E_INVALID_ARG",
+                "S3 object key must not contain '.' or '..' segments in a namespace",
+            )
+            .with_name("TypeError")
+            .into());
+        }
+        Ok(Self::apply(prefix, key))
+    }
+
     pub(crate) fn apply(prefix: Option<&str>, path: &str) -> String {
         match prefix {
             Some(prefix) => format!("{prefix}{path}"),
@@ -86,5 +105,20 @@ mod tests {
             S3Namespace::strip(None, "raw/key.txt").expect("raw key"),
             "raw/key.txt"
         );
+    }
+
+    #[test]
+    fn namespaced_keys_reject_dot_segments() {
+        for key in ["../other/x", "a/../b", "./a", "a/.", "a/.."] {
+            assert!(S3Namespace::apply_key(Some("ns/"), key).is_err(), "{key}");
+        }
+        for key in ["a..b", ".hidden", "a/...", "a/b."] {
+            assert_eq!(
+                S3Namespace::apply_key(Some("ns/"), key).unwrap(),
+                format!("ns/{key}")
+            );
+        }
+        // Without a namespace there is nothing to escape, and S3 keeps such keys literally.
+        assert_eq!(S3Namespace::apply_key(None, "a/../b").unwrap(), "a/../b");
     }
 }

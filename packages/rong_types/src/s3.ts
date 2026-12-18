@@ -126,7 +126,7 @@ export declare class S3File {
   exists(): Promise<boolean>;
   /** Read object metadata without downloading its body. */
   stat(): Promise<S3StatResult>;
-  /** Generate a presigned URL (async in rust-s3). */
+  /** Generate a presigned URL. */
   presign(options?: S3PresignOptions): Promise<string>;
   /** Create a lazy reference to a byte range of this object. */
   slice(start: number, end?: number): S3File;

@@ -1,18 +1,16 @@
 use crate::config::S3Config;
 use crate::file::{S3File, resolve_body};
 use crate::namespace::S3Namespace;
+use crate::protocol;
+use crate::sigv4::s3_error;
 use crate::types::{
     S3ClientListOptions, S3ClientOptions, S3ClientPresignOptions, S3ClientWriteOptions,
-    S3ListEntry, S3ListResult, S3StatResult, list_max_keys, presign_expiration,
+    S3ListResult, S3StatResult, list_max_keys, presign_expiration,
 };
 use rong::function::*;
 use rong::*;
 use std::borrow::Cow;
 use std::rc::Rc;
-
-fn s3_error(msg: impl Into<String>) -> RongJSError {
-    HostError::new("ERR_S3", msg).with_name("S3Error").into()
-}
 
 /// S3-compatible object storage client.
 #[js_class]
@@ -171,40 +169,34 @@ impl S3Client {
         self.reject_config_override(&options, &["type"])?;
         let options = typed_options::<S3ClientWriteOptions>(&options)?;
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
-        let config = if let Some(ref options) = options {
-            self.config.merge_options(Some(options))
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
+        let merged;
+        let config: &S3Config = if let Some(ref options) = options {
+            merged = self.config.merge_options(Some(options));
+            &merged
         } else {
-            (*self.config).clone()
+            &self.config
         };
-        let bucket = config.create_bucket()?;
+        config.validate_credentials()?;
         let (content_bytes, content_type) = resolve_body(&data)?;
+        let len = content_bytes.len();
         let ct = if let Some(ref options) = options {
-            options.content_type.clone().or(content_type)
+            options.content_type.as_deref().or(content_type)
         } else {
             content_type
         };
-        let ct_str = ct.as_deref().unwrap_or("application/octet-stream");
+        let ct_str = ct.unwrap_or("application/octet-stream");
 
-        bucket
-            .put_object_with_content_type(&path, &content_bytes, ct_str)
-            .await
-            .map_err(|e| s3_error(format!("PUT {}: {}", path, e)))?;
-
-        Ok(content_bytes.len() as f64)
+        protocol::put_object(config, &path, content_bytes, ct_str).await?;
+        Ok(len as f64)
     }
 
     /// Delete an object.
     #[js_method]
     async fn delete(&self, ctx: JSContext, path: String) -> JSResult<()> {
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
-        let bucket = self.config.create_bucket()?;
-        bucket
-            .delete_object(&path)
-            .await
-            .map_err(|e| s3_error(format!("DELETE {}: {}", path, e)))?;
-        Ok(())
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
+        protocol::delete_object(&self.config, &path).await
     }
 
     /// Delete an object (alias of `delete`).
@@ -217,43 +209,34 @@ impl S3Client {
     #[js_method]
     async fn exists(&self, ctx: JSContext, path: String) -> JSResult<bool> {
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
-        let bucket = self.config.create_bucket()?;
-        match bucket.head_object(&path).await {
-            Ok(_) => Ok(true),
-            Err(s3::error::S3Error::HttpFailWithBody(404, _)) => Ok(false),
-            Err(error) => Err(s3_error(format!("HEAD {}: {}", path, error))),
-        }
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
+        Ok(protocol::head_object(&self.config, &path).await?.is_some())
     }
 
     /// Return an object's size in bytes.
     #[js_method]
     async fn size(&self, ctx: JSContext, path: String) -> JSResult<f64> {
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
-        let bucket = self.config.create_bucket()?;
-        let (head, _status) = bucket
-            .head_object(&path)
-            .await
-            .map_err(|e| s3_error(format!("HEAD {}: {}", path, e)))?;
-        Ok(head.content_length.unwrap_or(0) as f64)
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
+        let head = protocol::head_object(&self.config, &path)
+            .await?
+            .ok_or_else(|| s3_error(format!("HEAD {path}: HTTP 404 (Not Found)")))?;
+        Ok(head.content_length as f64)
     }
 
     /// Read object metadata without downloading its body.
     #[js_method]
     async fn stat(&self, ctx: JSContext, path: String) -> JSResult<S3StatResult> {
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
-        let bucket = self.config.create_bucket()?;
-        let (head, _status) = bucket
-            .head_object(&path)
-            .await
-            .map_err(|e| s3_error(format!("HEAD {}: {}", path, e)))?;
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
+        let head = protocol::head_object(&self.config, &path)
+            .await?
+            .ok_or_else(|| s3_error(format!("HEAD {path}: HTTP 404 (Not Found)")))?;
 
         Ok(S3StatResult {
-            etag: head.e_tag,
+            etag: head.etag,
             last_modified: head.last_modified,
-            size: head.content_length.unwrap_or(0) as f64,
+            size: head.content_length as f64,
             content_type: head.content_type,
         })
     }
@@ -269,40 +252,22 @@ impl S3Client {
         self.reject_config_override(&options, &["expiresIn", "method"])?;
         let options = typed_options::<S3ClientPresignOptions>(&options)?;
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
-        let config = if let Some(ref options) = options {
-            self.config.merge_options(Some(options))
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
+        let merged;
+        let config: &S3Config = if let Some(ref options) = options {
+            merged = self.config.merge_options(Some(options));
+            &merged
         } else {
-            (*self.config).clone()
+            &self.config
         };
-        let bucket = config.create_bucket()?;
 
         let expires_in = presign_expiration(options.as_ref().and_then(|o| o.expires_in))?;
-
         let method = options
             .as_ref()
-            .and_then(|o| o.method.clone())
-            .unwrap_or_else(|| "GET".to_string());
+            .and_then(|o| o.method.as_deref())
+            .unwrap_or("GET");
 
-        match method.to_uppercase().as_str() {
-            "GET" => bucket
-                .presign_get(&path, expires_in, None)
-                .await
-                .map_err(|e| s3_error(format!("presign GET: {}", e))),
-            "PUT" => bucket
-                .presign_put(&path, expires_in, None, None)
-                .await
-                .map_err(|e| s3_error(format!("presign PUT: {}", e))),
-            "DELETE" => bucket
-                .presign_delete(&path, expires_in)
-                .await
-                .map_err(|e| s3_error(format!("presign DELETE: {}", e))),
-            other => Err(HostError::new(
-                "ERR_S3_INVALID_METHOD",
-                format!("Unsupported presign method: {}", other),
-            )
-            .into()),
-        }
+        protocol::presign(config, &path, method, expires_in)
     }
 
     /// List objects in the configured bucket.
@@ -311,67 +276,32 @@ impl S3Client {
         self.reject_config_override(&options, &["prefix", "maxKeys", "startAfter"])?;
         let options = typed_options::<S3ClientListOptions>(&options)?;
         let namespace = self.resolved_namespace(&ctx)?;
-        let config = if let Some(ref options) = options {
-            self.config.merge_options(Some(options))
+        let merged;
+        let config: &S3Config = if let Some(ref options) = options {
+            merged = self.config.merge_options(Some(options));
+            &merged
         } else {
-            (*self.config).clone()
+            &self.config
         };
-        let bucket = config.create_bucket()?;
 
         let user_prefix = options
             .as_ref()
-            .and_then(|o| o.prefix.clone())
-            .unwrap_or_default();
-
-        let prefix = S3Namespace::apply(namespace.as_deref(), &user_prefix);
-
+            .and_then(|o| o.prefix.as_deref())
+            .unwrap_or("");
+        let prefix = S3Namespace::apply(namespace.as_deref(), user_prefix);
         let max_keys = list_max_keys(options.as_ref().and_then(|o| o.max_keys))?;
-
         let start_after = options
             .as_ref()
-            .and_then(|o| o.start_after.clone())
-            .map(|s| S3Namespace::apply(namespace.as_deref(), &s));
+            .and_then(|o| o.start_after.as_deref())
+            .map(|s| S3Namespace::apply(namespace.as_deref(), s));
 
-        let results = bucket
-            .list(prefix, None)
-            .await
-            .map_err(|e| s3_error(format!("LIST: {}", e)))?;
-
-        let mut contents = Vec::new();
-        let mut total_count = 0usize;
-        let mut is_truncated = false;
-
-        'outer: for page in &results {
-            for obj in &page.contents {
-                if let Some(ref after) = start_after
-                    && obj.key <= *after
-                {
-                    continue;
-                }
-                if let Some(max) = max_keys
-                    && total_count >= max
-                {
-                    is_truncated = true;
-                    break 'outer;
-                }
-
-                // Treat an out-of-namespace response as a server isolation
-                // violation instead of exposing the raw key to JavaScript.
-                let key = S3Namespace::strip(namespace.as_deref(), &obj.key)?;
-
-                contents.push(S3ListEntry {
-                    key,
-                    size: obj.size as f64,
-                    last_modified: obj.last_modified.to_string(),
-                    etag: obj.e_tag.clone(),
-                });
-                total_count += 1;
-            }
-        }
-
-        Ok(S3ListResult {
-            contents,
-            is_truncated,
-        })
+        protocol::list_objects(
+            config,
+            namespace.as_deref(),
+            &prefix,
+            start_after.as_deref(),
+            max_keys,
+        )
+        .await
     }
 }

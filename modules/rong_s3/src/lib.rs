@@ -6,7 +6,10 @@ mod client;
 mod config;
 mod file;
 mod namespace;
+mod protocol;
+mod sigv4;
 mod types;
+mod xml;
 
 pub use client::S3Client;
 pub use config::S3Config;

@@ -155,7 +155,7 @@ if [ "${ENGINE}" = "quickjs" ]; then
   cargo clippy -p rong -p rong_quickjs -p rong_quickjs_jit --lib --tests --no-default-features --features "${engine_features},quickjs-jit" -- -D warnings
 fi
 # The opt-in network observer adds code paths the default feature set skips.
-cargo clippy -p rong_rt -p rong_http --lib --tests --no-default-features --features "${engine_features},network-observer" -- -D warnings
+cargo clippy -p rong_rt -p rong_http -p rong_s3 --lib --tests --no-default-features --features "${engine_features},network-observer" -- -D warnings
 '''
 
 [tasks.clippy-engine-windows]
@@ -204,7 +204,7 @@ if ($env:ENGINE -eq "quickjs") {
 }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 # The opt-in network observer adds code paths the default feature set skips.
-& cargo clippy -p rong_rt -p rong_http --lib --tests "--no-default-features" "--features=$engineFeatures,network-observer" -- -D warnings
+& cargo clippy -p rong_rt -p rong_http -p rong_s3 --lib --tests "--no-default-features" "--features=$engineFeatures,network-observer" -- -D warnings
 exit $LASTEXITCODE
 ''',
 ]
