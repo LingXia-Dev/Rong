@@ -151,6 +151,19 @@ fn apply_jit_hooks(src: &mut String) {
         "JS_CallInternal jit hook",
     );
 
+    // 4a. Calls from C (array callbacks, sort comparators, accessors, the host) come through
+    // JS_Call. A compiled callee needs none of JS_CallInternal's interpreter frame, whose
+    // prologue costs more than a short callback, so it is entered from here. The check lives
+    // in JS_Call and not at the top of JS_CallInternal, where it would also sit in front of
+    // every interpreted call. A callee without an entry (not hot yet, or not compilable) goes
+    // on to JS_CallInternal and its hook as before.
+    inject_once(
+        src,
+        "JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,\n                int argc, JSValueConst *argv)\n{\n",
+        "JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,\n                int argc, JSValueConst *argv)\n{\n#ifdef CONFIG_RONG_JIT\n    if (JS_VALUE_GET_TAG(func_obj) == JS_TAG_OBJECT) {\n        JSObject *p = JS_VALUE_GET_OBJ(func_obj);\n        if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {\n            JSFunctionBytecode *b = p->u.func.function_bytecode;\n            if (b->jit_entry != NULL && ctx->rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL) {\n                JSValue jit_ret, jit_new_target = JS_UNDEFINED;\n                if (unlikely(js_poll_interrupts(ctx)))\n                    return JS_EXCEPTION;\n                if (likely(QJS_JitInvokeDirect(ctx, b, &func_obj, &this_obj, &jit_new_target, argc, argv, &jit_ret)))\n                    return jit_ret;\n            }\n        }\n    }\n#endif\n",
+        "JS_Call jit entry",
+    );
+
     // 4b. The shapes a compiled function's caches hold are children of its bytecode: a shape
     // holds its prototype, which can lead back to the function.
     inject_once(

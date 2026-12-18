@@ -1638,3 +1638,107 @@ fn differential_array_elements_with_a_loop_counter_index() {
     "#;
     assert_jit_matches_interpreter("array_elements_with_a_loop_counter_index", script);
 }
+
+#[test]
+fn differential_calls_from_c_enter_compiled_code() {
+    // Builtins and accessors call back through JS_Call, which enters a compiled callee
+    // directly. Every callback below is compiled on its first call and entered that way after.
+    let script = r#"
+        "use strict";
+        function twice(x, i) { return x * 2 + i; }
+        function byValue(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
+        function add(acc, x) { return acc + x; }
+        function argCount() { return arguments.length; }
+        function third(a, b, c) { return c === undefined ? "none" : c; }
+        function self() { return this === undefined ? "undefined" : typeof this; }
+        const out = [];
+        const data = [5, 3, 9, 1, 7, 2];
+        for (let round = 0; round < 3; round++) {
+            out.push(data.map(twice).join(), data.slice().sort(byValue).join(), data.reduce(add, round));
+            out.push(data.filter((x) => x > 2 + round).length, data.find((x) => x > 6), data.every((x) => x > 0));
+            let seen = 0;
+            data.forEach((x) => { seen += x; });
+            out.push(seen, Array.from({ length: 3 }, (_, i) => i * round).join());
+            out.push("a-b-c".replace(/[a-c]/g, (m) => m.toUpperCase() + round));
+            out.push(JSON.stringify({ a: 1, b: [2, 3] }, (k, v) => (typeof v === "number" ? v + round : v)));
+            out.push(JSON.parse("[1,2,{\"c\":3}]", (k, v) => (typeof v === "number" ? v * 2 : v))[2].c);
+            const m = new Map([[1, 2], [3, 4]]);
+            let ms = 0;
+            m.forEach((v, k) => { ms += v * k; });
+            out.push(ms, [...new Set(data)].length);
+            // Fewer and more arguments than parameters, and `this` as given.
+            out.push(argCount.call(null), argCount.apply(null, [1, 2, 3]), Reflect.apply(third, null, [1]));
+            out.push(Reflect.apply(third, null, [1, 2, 3, 4]), self.call(undefined), self.call(5), self.bind("s")());
+        }
+        // Accessors, conversion hooks and proxy traps are called from C too.
+        const box = {
+            n: 1,
+            get twice() { return this.n * 2; },
+            set twice(v) { this.n = v / 2; },
+            valueOf() { return this.n + 100; },
+            toString() { return "box" + this.n; },
+            toJSON() { return { n: this.n }; },
+        };
+        const proxy = new Proxy({ v: 1 }, {
+            get(t, k) { return k === "v" ? t.v + 1 : undefined; },
+            set(t, k, v) { t[k] = v * 2; return true; },
+            has(t, k) { return k === "v"; },
+        });
+        for (let round = 0; round < 3; round++) {
+            box.twice = 10 + round;
+            proxy.v = round;
+            out.push(box.twice, box + 1, `${box}`, JSON.stringify(box), proxy.v, "v" in proxy, "w" in proxy);
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("calls_from_c_enter_compiled_code", script);
+}
+
+#[test]
+fn differential_calls_from_c_that_throw_or_reenter() {
+    let script = r#"
+        function failAt(n) {
+            let calls = 0;
+            return function (x) {
+                if (++calls === n) throw new RangeError("call " + calls + " of " + x);
+                return x + 1;
+            };
+        }
+        function thrower(x) { if (x === 3) throw { plain: x }; return x; }
+        function compareOrThrow(a, b) { if (a === 4 || b === 4) throw new TypeError("no fours"); return a - b; }
+        function describe(run) {
+            try { return "ok:" + JSON.stringify(run()); }
+            catch (e) { return "threw:" + (e instanceof Error ? e.name + ":" + e.message : JSON.stringify(e)); }
+        }
+        // A callback that runs the same builtin again, and one that calls itself through C.
+        function nest(depth) { return depth === 0 ? [0] : [depth].map((d) => nest(d - 1).length + d); }
+        function sortInside(a, b) { return [b, a].sort((x, y) => x - y)[0] === a ? -1 : 1; }
+        function viaCall(n) { return n === 0 ? 0 : 1 + viaCall.call(null, n - 1); }
+        function overflow(n) { return 1 + overflow.call(null, n + 1); }
+        function cleanup(log) {
+            return [1, 2, 3].map((x) => {
+                try { if (x === 2) throw new Error("two"); return x; }
+                finally { log.push("f" + x); }
+            });
+        }
+        const out = [];
+        for (let round = 0; round < 3; round++) {
+            out.push(describe(() => [1, 2, 3, 4].map(failAt(3 + (round % 2)))));
+            out.push(describe(() => [1, 2, 3].forEach(thrower)), describe(() => [1, 2].forEach(thrower)));
+            out.push(describe(() => [5, 4, 3, 2, 1].sort(compareOrThrow)), describe(() => [3, 2, 1].sort(compareOrThrow)));
+            out.push(describe(() => [1, 2, 3].reduce((acc, x) => { if (x === 3) throw "str"; return acc + x; })));
+            out.push(describe(() => nest(6)), describe(() => [3, 1, 2].sort(sortInside)), describe(() => viaCall(200)));
+            const log = [];
+            out.push(describe(() => cleanup(log)), log.join());
+            let kind = "none";
+            try { overflow(0); } catch (e) { kind = e instanceof RangeError ? "RangeError" : String(e); }
+            out.push(kind);
+            // The runtime is usable after the overflow unwound through C and compiled frames.
+            out.push(describe(() => [1, 2, 3].map((x) => x * round)));
+            const getter = { get bad() { throw new Error("getter " + round); }, get good() { return round; } };
+            out.push(describe(() => getter.bad), describe(() => getter.good));
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("calls_from_c_that_throw_or_reenter", script);
+}
