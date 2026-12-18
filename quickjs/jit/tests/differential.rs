@@ -1882,3 +1882,102 @@ fn differential_calls_to_the_function_itself_and_to_its_namesakes() {
     "#;
     assert_jit_matches_interpreter("calls_to_the_function_itself_and_to_its_namesakes", script);
 }
+
+#[test]
+fn differential_code_outside_loops_matches_code_inside_them() {
+    // Outside a loop an operator, a truth test, a property read and a global read are the small
+    // sequence that calls a helper; inside one they are the inline fast paths. The same
+    // operation is run both ways, in frame mode (`try`) and in SSA mode, over every kind of
+    // operand, and the answers are also compared with each other.
+    let script = r#"
+        function show(x) {
+            if (Object.is(x, -0)) return "-0";
+            if (typeof x === "object" && x !== null) return "object:" + JSON.stringify(x);
+            return typeof x + ":" + String(x);
+        }
+        const OPS = ["+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^", "<", "<=", ">", ">=",
+            "==", "!=", "===", "!==", "in", "instanceof", "&&", "||", "??"];
+        const caught = " } catch (e) { return 'threw:' + e.name; }";
+        const framed = OPS.map((op) => new Function("a", "b", "try { return a " + op + " b;" + caught));
+        const framedLoop = OPS.map((op) => new Function("a", "b",
+            "let r; try { for (let i = 0; i < 2; i++) r = a " + op + " b; return r;" + caught));
+        const plain = OPS.map((op) => new Function("a", "b", "return a " + op + " b;"));
+        const plainLoop = OPS.map((op) => new Function("a", "b",
+            "let r; for (let i = 0; i < 2; i++) r = a " + op + " b; return r;"));
+        const truthy = new Function("x", "try { if (x) return 'T'; return !x ? 'F' : '?';" + caught);
+        const truthyLoop = new Function("x",
+            "let r = ''; try { for (let i = 0; i < 2; i++) { if (x) r += 'T'; else r += 'F'; } return r[0];" + caught);
+        const calls = [];
+        const values = [
+            0, -0, 1, -1, 7, 2147483647, -2147483648, 0.5, -2.5, 1e21, NaN, Infinity, "", "7", "abc",
+            null, undefined, true, false, {}, [], [3], 10n, Symbol.iterator, Array,
+            { valueOf() { calls.push("v"); return 4; } },
+            { valueOf() { throw new URIError("no value"); } },
+        ];
+        function run(f, a, b) {
+            try { const r = f(a, b); return typeof r === "string" && r.startsWith("threw:") ? r : show(r); }
+            catch (e) { return "threw:" + e.name; }
+        }
+        const out = [];
+        let disagreements = 0;
+        for (let round = 0; round < 2; round++) {
+            for (const a of values) {
+                const t = [truthy(a), truthyLoop(a)];
+                if (t[0] !== t[1]) disagreements++;
+                out.push(t[0]);
+                for (const b of values) {
+                    for (let i = 0; i < OPS.length; i++) {
+                        const r = [run(framed[i], a, b), run(framedLoop[i], a, b), run(plain[i], a, b), run(plainLoop[i], a, b)];
+                        if (r[0] !== r[1] || r[0] !== r[2] || r[2] !== r[3]) disagreements++;
+                        out.push(r[0]);
+                    }
+                }
+            }
+        }
+
+        // Global and property reads in straight-line SSA code, and in a loop.
+        var gVar = 1;
+        let gLet = 2;
+        const gConst = 3;
+        let budget = 0, refills = 0;
+        const refill = () => { budget = 3; refills++; return false; };
+        function checkpointed(x) { if (--budget < 0 && refill()) throw new Error("abort"); return x + budget; }
+        function globals() { return [typeof neverDeclared, gVar, gLet, gConst, globalThis.gVar, Math.PI > 3].join(); }
+        function globalsLoop() { let s; for (let i = 0; i < 2; i++) s = [typeof neverDeclared, gVar, gLet, gConst, globalThis.gVar, Math.PI > 3].join(); return s; }
+        function missing() { return neverDeclared; }
+        function early() { return declaredLater; }
+        function fields(o) { return o.a + ":" + o.b + ":" + o.length; }
+        function fieldsLoop(o) { let s = ""; for (let i = 0; i < 2; i++) s = o.a + ":" + o.b + ":" + o.length; return s; }
+        const base = { a: "proto-a", get b() { if (this.fail) throw new RangeError("getter b"); return "proto-b"; } };
+        const objects = [
+            { a: 1, b: 2 }, { b: 2, a: 1, length: 9 }, Object.create(base), Object.assign(Object.create(base), { fail: true }),
+            [1, 2, 3], "str", 42, null, undefined, new Proxy({}, { get(t, k) { return "px-" + String(k); } }), function named(x, y) {},
+        ];
+        const changing = { a: 1, b: 2 };
+        for (let round = 0; round < 4; round++) {
+            out.push(globals(), globalsLoop(), run(missing), run(early), checkpointed(round), refills);
+            if (globals() !== globalsLoop()) disagreements++;
+            for (const o of objects) {
+                const r = [run(fields, o), run(fieldsLoop, o)];
+                if (r[0] !== r[1]) disagreements++;
+                out.push(r[0]);
+            }
+            out.push(run(fields, changing), run(fieldsLoop, changing));
+            if (round === 0) delete changing.a;
+            if (round === 1) changing.a = "again";
+            if (round === 2) Object.defineProperty(changing, "b", { get() { return "now a getter"; } });
+            gVar += 10; gLet += 10;
+            if (round === 1) Object.defineProperty(globalThis, "gVar", { value: "redefined", writable: true });
+        }
+        let declaredLater = "late";
+        out.push(run(early), calls.length, "disagreements:" + disagreements);
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("code_outside_loops_matches_code_inside_them", script);
+    let (out, _) = eval_with_jit(script, true);
+    assert!(
+        out.ends_with("\"disagreements:0\"]"),
+        "the two forms of an operation disagree: {}",
+        &out[out.len().saturating_sub(80)..]
+    );
+}

@@ -773,6 +773,7 @@ struct Helpers {
     box_this: FuncId,
     call: FuncId,
     binary_slow: FuncId,
+    free_pair: FuncId,
     unary_slow: FuncId,
     post_inc_slow: FuncId,
     push_atom_value: FuncId,
@@ -816,6 +817,7 @@ struct FuncRefs {
     f_box_this: FuncRef,
     f_call: FuncRef,
     f_bin_slow: FuncRef,
+    f_free_pair: FuncRef,
     f_un_slow: FuncRef,
     f_post_inc_slow: FuncRef,
     f_push_atom_value: FuncRef,
@@ -929,6 +931,7 @@ impl CraneliftBackend {
         builder.symbol("QJS_JitBoxThis", sys::QJS_JitBoxThis as *const u8);
         builder.symbol("QJS_JitCall", sys::QJS_JitCall as *const u8);
         builder.symbol("QJS_JitBinarySlow", sys::QJS_JitBinarySlow as *const u8);
+        builder.symbol("QJS_JitFreePair", sys::QJS_JitFreePair as *const u8);
         builder.symbol("QJS_JitUnarySlow", sys::QJS_JitUnarySlow as *const u8);
         builder.symbol("QJS_JitPostIncSlow", sys::QJS_JitPostIncSlow as *const u8);
         builder.symbol(
@@ -1057,6 +1060,12 @@ impl CraneliftBackend {
                 "QJS_JitBinarySlow",
                 &[ptr_ty, types::I32, ptr_ty, ptr_ty, ptr_ty],
                 Some(types::I32),
+            )?,
+            free_pair: decl(
+                &mut module,
+                "QJS_JitFreePair",
+                &[ptr_ty, ptr_ty, ptr_ty],
+                None,
             )?,
             unary_slow: decl(
                 &mut module,
@@ -1306,6 +1315,9 @@ impl CraneliftBackend {
             f_bin_slow: self
                 .module
                 .declare_func_in_func(self.helpers.binary_slow, &mut ctx.func),
+            f_free_pair: self
+                .module
+                .declare_func_in_func(self.helpers.free_pair, &mut ctx.func),
             f_un_slow: self
                 .module
                 .declare_func_in_func(self.helpers.unary_slow, &mut ctx.func),
@@ -1427,6 +1439,7 @@ impl CraneliftBackend {
                 layout,
                 rc_off,
                 caches,
+                lean: false,
             };
             OWNERSHIP_VIOLATION.with(|v| v.set(false));
             if fast_ssa_mode {
@@ -1489,6 +1502,291 @@ fn require_owned(owned: bool) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+/// A binary operator: an inline path for two ints (and, for strict equality, values whose tags
+/// decide it), and otherwise `QJS_JitBinarySlow`, which takes both operands from their slots and
+/// leaves the result in `dst_off`. Everything else, floats included, is the runtime's, which
+/// keeps each site small.
+fn emit_frame_binary_op(
+    b: &mut FunctionBuilder,
+    (f_bin_slow, f_free_pair): (
+        cranelift_codegen::ir::FuncRef,
+        cranelift_codegen::ir::FuncRef,
+    ),
+    ptr_ty: types::Type,
+    p_ctx: Value,
+    slot: StackSlot,
+    lhs_off: i32,
+    rhs_off: i32,
+    dst_off: i32,
+    op: Op,
+    exc_block: Block,
+) {
+    let slow_opcode = match op {
+        Op::Add => sys::QJSJitOp_QJS_OP_add as i32,
+        Op::Sub => sys::QJSJitOp_QJS_OP_sub as i32,
+        Op::Mul => sys::QJSJitOp_QJS_OP_mul as i32,
+        Op::Div => sys::QJSJitOp_QJS_OP_div as i32,
+        Op::Mod => sys::QJSJitOp_QJS_OP_mod as i32,
+        Op::Pow => sys::QJSJitOp_QJS_OP_pow as i32,
+        Op::Shl => sys::QJSJitOp_QJS_OP_shl as i32,
+        Op::Sar => sys::QJSJitOp_QJS_OP_sar as i32,
+        Op::Shr => sys::QJSJitOp_QJS_OP_shr as i32,
+        Op::And => sys::QJSJitOp_QJS_OP_and as i32,
+        Op::Or => sys::QJSJitOp_QJS_OP_or as i32,
+        Op::Xor => sys::QJSJitOp_QJS_OP_xor as i32,
+        Op::Lt => sys::QJSJitOp_QJS_OP_lt as i32,
+        Op::Lte => sys::QJSJitOp_QJS_OP_lte as i32,
+        Op::Gt => sys::QJSJitOp_QJS_OP_gt as i32,
+        Op::Gte => sys::QJSJitOp_QJS_OP_gte as i32,
+        Op::Eq => sys::QJSJitOp_QJS_OP_eq as i32,
+        Op::Neq => sys::QJSJitOp_QJS_OP_neq as i32,
+        Op::StrictEq => sys::QJSJitOp_QJS_OP_strict_eq as i32,
+        Op::StrictNeq => sys::QJSJitOp_QJS_OP_strict_neq as i32,
+        Op::In => sys::QJSJitOp_QJS_OP_in as i32,
+        _ => unreachable!(),
+    };
+
+    let slow_blk = b.create_block();
+    let done_blk = b.create_block();
+    b.set_cold_block(slow_blk);
+
+    let store_int = |b: &mut FunctionBuilder, v32: Value, tag: i64| {
+        let u = b.ins().uextend(types::I64, v32);
+        let t = b.ins().iconst(types::I64, tag);
+        b.ins().stack_store(types::I64, u, slot, dst_off);
+        b.ins().stack_store(types::I64, t, slot, dst_off + 8);
+    };
+
+    let has_int_path = !matches!(op, Op::Div | Op::Pow | Op::Mul | Op::In);
+    if has_int_path {
+        let u1 = b.ins().stack_load(types::I64, types::I64, slot, lhs_off);
+        let t1 = b
+            .ins()
+            .stack_load(types::I64, types::I64, slot, lhs_off + 8);
+        let u2 = b.ins().stack_load(types::I64, types::I64, slot, rhs_off);
+        let t2 = b
+            .ins()
+            .stack_load(types::I64, types::I64, slot, rhs_off + 8);
+        // TAG_INT is 0: both are ints when the tags or to 0.
+        let tags = b.ins().bor(t1, t2);
+        let both_int = b.ins().icmp_imm_s(IntCC::Equal, tags, TAG_INT);
+        let int_blk = b.create_block();
+        let other_blk = if matches!(op, Op::StrictEq | Op::StrictNeq) {
+            b.create_block()
+        } else {
+            slow_blk
+        };
+        b.ins().brif(both_int, int_blk, &[], other_blk, &[]);
+
+        b.switch_to_block(int_blk);
+        let a32 = b.ins().ireduce(types::I32, u1);
+        let b32 = b.ins().ireduce(types::I32, u2);
+        match op {
+            Op::Add | Op::Sub => {
+                let a64 = b.ins().sextend(types::I64, a32);
+                let b64 = b.ins().sextend(types::I64, b32);
+                let r64 = if matches!(op, Op::Add) {
+                    b.ins().iadd(a64, b64)
+                } else {
+                    b.ins().isub(a64, b64)
+                };
+                let r32 = b.ins().ireduce(types::I32, r64);
+                let back = b.ins().sextend(types::I64, r32);
+                let fits = b.ins().icmp(IntCC::Equal, r64, back);
+                let ok_blk = b.create_block();
+                b.ins().brif(fits, ok_blk, &[], slow_blk, &[]);
+                b.switch_to_block(ok_blk);
+                store_int(b, r32, TAG_INT);
+            }
+            Op::Mod => {
+                // b > 0 && a >= 0 avoids -0 and INT32_MIN % -1.
+                let b_pos = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, b32, 0);
+                let a_nonneg = b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, a32, 0);
+                let safe = b.ins().band(b_pos, a_nonneg);
+                let ok_blk = b.create_block();
+                b.ins().brif(safe, ok_blk, &[], slow_blk, &[]);
+                b.switch_to_block(ok_blk);
+                let rem = b.ins().srem(a32, b32);
+                store_int(b, rem, TAG_INT);
+            }
+            Op::And | Op::Or | Op::Xor | Op::Shl | Op::Sar | Op::Shr => {
+                let r = match op {
+                    Op::And => b.ins().band(a32, b32),
+                    Op::Or => b.ins().bor(a32, b32),
+                    Op::Xor => b.ins().bxor(a32, b32),
+                    _ => {
+                        let sh = b.ins().band_imm_s(b32, 31);
+                        match op {
+                            Op::Shl => b.ins().ishl(a32, sh),
+                            Op::Sar => b.ins().sshr(a32, sh),
+                            _ => b.ins().ushr(a32, sh),
+                        }
+                    }
+                };
+                if matches!(op, Op::Shr) {
+                    // A result past i32 is a float: the runtime makes it.
+                    let neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+                    let ok_blk = b.create_block();
+                    b.ins().brif(neg, slow_blk, &[], ok_blk, &[]);
+                    b.switch_to_block(ok_blk);
+                }
+                store_int(b, r, TAG_INT);
+            }
+            _ => {
+                let cc = match op {
+                    Op::Lt => IntCC::SignedLessThan,
+                    Op::Lte => IntCC::SignedLessThanOrEqual,
+                    Op::Gt => IntCC::SignedGreaterThan,
+                    Op::Gte => IntCC::SignedGreaterThanOrEqual,
+                    Op::Eq | Op::StrictEq => IntCC::Equal,
+                    _ => IntCC::NotEqual,
+                };
+                let r = b.ins().icmp(cc, a32, b32);
+                store_int(b, r, TAG_BOOL);
+            }
+        }
+        b.ins().jump(done_blk, &[]);
+
+        if matches!(op, Op::StrictEq | Op::StrictNeq) {
+            // The same tag and bits are strictly equal unless a float (NaN), and two values of
+            // different tags among object, symbol, bool, null and undefined are not. Anything
+            // else (strings by content, numbers across int and float, BigInts) is the runtime's.
+            b.switch_to_block(other_blk);
+            let same_tag = b.ins().icmp(IntCC::Equal, t1, t2);
+            let same_bits = b.ins().icmp(IntCC::Equal, u1, u2);
+            let not_float = b.ins().icmp_imm_s(IntCC::NotEqual, t1, TAG_FLOAT64);
+            let same = b.ins().band(same_tag, same_bits);
+            let same = b.ins().band(same, not_float);
+            let simple = |b: &mut FunctionBuilder, t: Value| {
+                let is_obj = b.ins().icmp_imm_s(IntCC::Equal, t, TAG_OBJECT);
+                let is_sym = b.ins().icmp_imm_s(IntCC::Equal, t, TAG_SYMBOL);
+                let off = b.ins().iadd_imm_s(t, -TAG_BOOL);
+                let prim = b.ins().icmp_imm_s(
+                    IntCC::UnsignedLessThanOrEqual,
+                    off,
+                    TAG_UNDEFINED - TAG_BOOL,
+                );
+                let a = b.ins().bor(is_obj, is_sym);
+                b.ins().bor(a, prim)
+            };
+            let s1 = simple(b, t1);
+            let s2 = simple(b, t2);
+            let both_simple = b.ins().band(s1, s2);
+            let known = b.ins().bor(same, both_simple);
+            let known_blk = b.create_block();
+            b.ins().brif(known, known_blk, &[], slow_blk, &[]);
+            b.switch_to_block(known_blk);
+            let res = if matches!(op, Op::StrictNeq) {
+                b.ins().bxor_imm_s(same, 1)
+            } else {
+                same
+            };
+            // Operands holding references are released before the result replaces them.
+            let tags = b.ins().bor(t1, t2);
+            let any_ref = b.ins().icmp_imm_s(IntCC::SignedLessThan, tags, 0);
+            let free_blk = b.create_block();
+            let store_blk = b.create_block();
+            b.set_cold_block(free_blk);
+            b.ins().brif(any_ref, free_blk, &[], store_blk, &[]);
+            b.switch_to_block(free_blk);
+            let lhs_ptr = b.ins().stack_addr(ptr_ty, slot, lhs_off);
+            let rhs_ptr = b.ins().stack_addr(ptr_ty, slot, rhs_off);
+            b.ins().call(f_free_pair, &[p_ctx, lhs_ptr, rhs_ptr]);
+            b.ins().jump(store_blk, &[]);
+            b.switch_to_block(store_blk);
+            store_int(b, res, TAG_BOOL);
+            b.ins().jump(done_blk, &[]);
+        }
+    } else {
+        b.ins().jump(slow_blk, &[]);
+    }
+
+    b.switch_to_block(slow_blk);
+    let lhs_ptr = b.ins().stack_addr(ptr_ty, slot, lhs_off);
+    let rhs_ptr = b.ins().stack_addr(ptr_ty, slot, rhs_off);
+    let dst_ptr = b.ins().stack_addr(ptr_ty, slot, dst_off);
+    let op_v = b.ins().iconst(types::I32, slow_opcode as i64);
+    let c = b
+        .ins()
+        .call(f_bin_slow, &[p_ctx, op_v, lhs_ptr, rhs_ptr, dst_ptr]);
+    let err = b.inst_results(c)[0];
+    b.ins().brif(err, exc_block, &[], done_blk, &[]);
+
+    b.switch_to_block(done_blk);
+}
+
+/// Truthiness of a frame slot's value, which is consumed: inline for ints, bools, null and
+/// undefined, otherwise through `QJS_JitToBool`, which releases it.
+fn emit_frame_to_bool(
+    b: &mut FunctionBuilder,
+    f_to_bool: cranelift_codegen::ir::FuncRef,
+    ptr_ty: types::Type,
+    p_ctx: Value,
+    slot: StackSlot,
+    off: i32,
+    exc_block: Block,
+) -> Value {
+    let u = b.ins().stack_load(types::I64, types::I64, slot, off);
+    let tag = b.ins().stack_load(types::I64, types::I64, slot, off + 8);
+    // As QuickJS: a tag up to undefined has its truthiness in the low 32 bits.
+    let is_fast = b
+        .ins()
+        .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, tag, TAG_UNDEFINED);
+    let fast_blk = b.create_block();
+    let slow_blk = b.create_block();
+    let merge_blk = b.create_block();
+    b.set_cold_block(slow_blk);
+    b.append_block_param(merge_blk, types::I32);
+    b.ins().brif(is_fast, fast_blk, &[], slow_blk, &[]);
+
+    b.switch_to_block(fast_blk);
+    let u32_val = b.ins().ireduce(types::I32, u);
+    let nz = b.ins().icmp_imm_s(IntCC::NotEqual, u32_val, 0);
+    let fast_res = b.ins().uextend(types::I32, nz);
+    b.ins().jump(merge_blk, &[fast_res.into()]);
+
+    b.switch_to_block(slow_blk);
+    let addr = b.ins().stack_addr(ptr_ty, slot, off);
+    let c = b.ins().call(f_to_bool, &[p_ctx, addr]);
+    let slow_res = b.inst_results(c)[0];
+    let is_err = b.ins().icmp_imm_s(IntCC::SignedLessThan, slow_res, 0);
+    b.ins()
+        .brif(is_err, exc_block, &[], merge_blk, &[slow_res.into()]);
+
+    b.switch_to_block(merge_blk);
+    b.block_params(merge_blk)[0]
+}
+
+/// For each instruction, whether it is in a loop: a backward jump encloses it, or the function
+/// calls itself, which makes all of it one. Code in a loop gets the inline fast paths (caches,
+/// float arithmetic); code that runs once per call gets the small sequences that leave the
+/// rest to a helper, which is most of what a UI compiles.
+fn loop_membership(decoded: &DecodedFunction, self_calls: &HashSet<usize>) -> Vec<bool> {
+    if !self_calls.is_empty() {
+        return vec![true; decoded.insns.len()];
+    }
+    let loops: Vec<(usize, usize)> = decoded
+        .insns
+        .iter()
+        .filter_map(|insn| match insn.op {
+            Op::Goto(target) | Op::IfFalse(target) | Op::IfTrue(target) if target <= insn.pc => {
+                Some((target, insn.pc))
+            }
+            _ => None,
+        })
+        .collect();
+    decoded
+        .insns
+        .iter()
+        .map(|insn| {
+            loops
+                .iter()
+                .any(|&(head, tail)| head <= insn.pc && insn.pc <= tail)
+        })
+        .collect()
+}
+
 /// The plain calls (by position) whose callee can be the running function, which get the
 /// inline path that calls the compiled entry directly. A function reaches itself by name:
 /// `names_self` says whether the instruction that pushed the callee reads a global, a closure
@@ -1531,6 +1829,8 @@ struct LowerEnv {
     layout: sys::QJSJitLayout,
     rc_off: i32,
     caches: *mut sys::QJSJitPropCache,
+    /// Outside loops: property and global reads call their cache helper, with no inline cache.
+    lean: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1825,7 +2125,15 @@ fn lower_fast_ssa(
     let mut vstack: Vec<StackVal> = Vec::with_capacity(decoded.stack_size as usize);
     let mut terminated = true;
 
+    let in_loop = loop_membership(decoded, self_calls);
+    let lean_env = LowerEnv { lean: true, ..*env };
+    let fat_env = env;
     for (insn_idx, insn) in decoded.insns.iter().enumerate() {
+        let env = if in_loop[insn_idx] {
+            fat_env
+        } else {
+            &lean_env
+        };
         if let Some(&blk) = pc_blocks.get(&insn.pc) {
             if !terminated {
                 require_owned(vstack.iter().all(|v| !v.borrowed));
@@ -3301,7 +3609,8 @@ fn lower_frame_mode(
     b.ins().jump(pc_blocks[&0], &[]);
 
     let mut terminated = true;
-    for insn in &decoded.insns {
+    let in_loop = loop_membership(decoded, self_calls);
+    for (insn_idx, insn) in decoded.insns.iter().enumerate() {
         if let Some(&blk) = pc_blocks.get(&insn.pc) {
             if !terminated {
                 b.ins().jump(blk, &[]);
@@ -4048,23 +4357,38 @@ fn lower_frame_mode(
             | Op::StrictNeq => {
                 let s0 = slot_off(sp - 2);
                 let s1 = slot_off(sp - 1);
-                let lhs = pop_frame_slot(b, frame_slot, s0);
-                let rhs = pop_frame_slot(b, frame_slot, s1);
-                let res = emit_val_binary_op(
-                    b,
-                    env,
-                    p_ctx,
-                    frame_slot,
-                    free_scratch_off,
-                    scratch0_off,
-                    scratch1_off,
-                    lhs,
-                    rhs,
-                    insn.op,
-                    &[],
-                    exc_block,
-                );
-                store_slot_val(b, frame_slot, s0, res);
+                if in_loop[insn_idx] {
+                    let lhs = pop_frame_slot(b, frame_slot, s0);
+                    let rhs = pop_frame_slot(b, frame_slot, s1);
+                    let res = emit_val_binary_op(
+                        b,
+                        env,
+                        p_ctx,
+                        frame_slot,
+                        free_scratch_off,
+                        scratch0_off,
+                        scratch1_off,
+                        lhs,
+                        rhs,
+                        insn.op,
+                        &[],
+                        exc_block,
+                    );
+                    store_slot_val(b, frame_slot, s0, res);
+                } else {
+                    emit_frame_binary_op(
+                        b,
+                        (env.f.f_bin_slow, env.f.f_free_pair),
+                        ptr_ty,
+                        p_ctx,
+                        frame_slot,
+                        s0,
+                        s1,
+                        s0,
+                        insn.op,
+                        exc_block,
+                    );
+                }
             }
 
             Op::Goto(target) => {
@@ -4076,18 +4400,22 @@ fn lower_frame_mode(
             }
             Op::IfFalse(target) | Op::IfTrue(target) => {
                 let s0 = slot_off(sp - 1);
-                let val = pop_frame_slot(b, frame_slot, s0);
-                let truthy = emit_val_to_bool(
-                    b,
-                    env,
-                    p_ctx,
-                    frame_slot,
-                    free_scratch_off,
-                    scratch0_off,
-                    val,
-                    &[],
-                    exc_block,
-                );
+                let truthy = if in_loop[insn_idx] {
+                    let val = pop_frame_slot(b, frame_slot, s0);
+                    emit_val_to_bool(
+                        b,
+                        env,
+                        p_ctx,
+                        frame_slot,
+                        free_scratch_off,
+                        scratch0_off,
+                        val,
+                        &[],
+                        exc_block,
+                    )
+                } else {
+                    emit_frame_to_bool(b, env.f.f_to_bool, ptr_ty, p_ctx, frame_slot, s0, exc_block)
+                };
                 if target <= insn.pc {
                     emit_backedge_poll(b, env.f.f_poll, p_ctx, frame_slot, poll_off, exc_block);
                 }
@@ -6018,6 +6346,19 @@ fn emit_val_get_var_ic(
     let cache_addr = unsafe { env.caches.add(cache_idx) } as usize as i64;
     let cache_ptr = b.ins().iconst(ptr_ty, cache_addr);
 
+    if env.lean {
+        let out_ptr = b.ins().stack_addr(ptr_ty, slot, scratch0_off);
+        let atom_v = b.ins().iconst(types::I32, atom as i64);
+        let throw_v = b.ins().iconst(types::I32, throw_ref_error as i64);
+        let c = b.ins().call(
+            env.f.f_get_var_cached,
+            &[p_ctx, atom_v, out_ptr, cache_ptr, throw_v],
+        );
+        let err = b.inst_results(c)[0];
+        emit_check_exc_ssa(b, env, p_ctx, slot, free_off, err, &[], vstack, exc_block);
+        return load_slot_val(b, slot, scratch0_off, KnownTag::Unknown);
+    }
+
     let gobj_blk = b.create_block();
     let gobj_slot_blk = b.create_block();
     let gobj_hit_blk = b.create_block();
@@ -6173,7 +6514,7 @@ fn emit_val_get_field_ic(
     *next_cache += 1;
     let ptr_ty = env.ptr_ty;
 
-    if env.caches.is_null() || obj.known.is_non_ref() {
+    if env.caches.is_null() || env.lean || obj.known.is_non_ref() {
         store_slot_val(b, slot, scratch0_off, obj);
         let out_off = if consume_obj {
             scratch0_off
