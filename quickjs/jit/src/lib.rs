@@ -13,9 +13,12 @@ use std::ffi::c_void;
 /// Configuration for the QuickJS baseline JIT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JitConfig {
-    /// Number of calls before a bytecode function is compiled to native code.
+    /// Hotness a bytecode function must reach before it is compiled to native code.
     ///
-    /// A threshold of `1` compiles on the first call; the default is `1000`. Compiling costs
+    /// Each call adds one, and so does every 16 backward jumps (loop iterations) the
+    /// interpreter runs in it, so a function that loops a lot compiles after few calls; the
+    /// compile happens on its next call. A threshold of `1` compiles on the first call; the
+    /// default is `1000`. Compiling costs
     /// on the order of 100k CPU instructions per bytecode instruction, while compiled code saves
     /// a few instructions per bytecode instruction run, so a function pays for its compile
     /// only after thousands of calls, or fewer if it loops. Lower thresholds make code that runs

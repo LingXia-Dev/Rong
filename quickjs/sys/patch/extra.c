@@ -279,6 +279,12 @@ int QJS_JitCheckValueLayout(void)
            offsetof(JSValue, u) == 0 &&
            offsetof(JSValue, tag) == 8 &&
            offsetof(JSStackFrame, prev_frame) == 0 &&
+           /* A compiled self-call writes the frame field by field; a field added to
+              JSStackFrame would be left uninitialised, so pin the whole layout. */
+           sizeof(JSStackFrame) == 80 &&
+           offsetof(JSStackFrame, is_constructor) == 61 &&
+           offsetof(JSStackFrame, cur_sp) == 64 &&
+           offsetof(JSStackFrame, cur_gc_obj) == 72 &&
            sizeof(QJSJitFrame) >= 8 &&
            (sizeof(QJSJitFrame) % 8) == 0 &&
            sizeof(JSShapeProperty) == 8 &&

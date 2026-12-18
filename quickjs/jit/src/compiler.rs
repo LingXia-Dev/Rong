@@ -15,13 +15,14 @@ use crate::decoder::{DecodedFunction, DecodedInsn, Op};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlot, StackSlotData,
-    StackSlotKind, Value, types,
+    StackSlotKind, TrapCode, Value, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 use rong_quickjs_sys as sys;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 
@@ -33,6 +34,8 @@ use std::mem::ManuallyDrop;
 ///
 /// Returns `0` when execution completed (either normal return or JS exception
 /// written to `*ret_out`), or `1` if the function bailed out to the interpreter.
+/// Generated code never returns `1`: the inline self-recursion call depends on it and
+/// traps (`SELF_CALL_BAILOUT_TRAP`) if a future lowering adds a bail-out.
 pub type CompiledFn = unsafe extern "C" fn(
     ctx: *mut sys::JSContext,
     func_obj: *const sys::JSValue,
@@ -41,6 +44,9 @@ pub type CompiledFn = unsafe extern "C" fn(
     argv: *const sys::JSValue,
     ret_out: *mut sys::JSValue,
 ) -> i32;
+
+/// User trap code for a compiled self-call that bailed out; see [`CompiledFn`].
+const SELF_CALL_BAILOUT_TRAP: u8 = 1;
 
 // QuickJS 64-bit non-NaN-boxed JSValue layout:
 //   offset 0: u   (8 bytes: int32 / f64 / ptr)
@@ -1405,6 +1411,7 @@ impl CraneliftBackend {
                 rc_off,
                 caches,
             };
+            OWNERSHIP_VIOLATION.with(|v| v.set(false));
             if fast_ssa_mode {
                 lower_fast_ssa(&mut b, &lower_env, decoded, info, &cpool_consts);
             } else {
@@ -1412,6 +1419,10 @@ impl CraneliftBackend {
             }
             b.seal_all_blocks();
             b.finalize(target_cfg);
+        }
+        if OWNERSHIP_VIOLATION.with(|v| v.replace(false)) {
+            self.module.clear_context(&mut ctx);
+            return Err("a borrowed value reached a consumer that takes ownership".to_owned());
         }
 
         #[cfg(target_os = "macos")]
@@ -1432,6 +1443,25 @@ impl CraneliftBackend {
         let code_ptr = self.module.get_finalized_function(func_id);
         let compiled: CompiledFn = unsafe { std::mem::transmute(code_ptr) };
         Ok(compiled)
+    }
+}
+
+thread_local! {
+    static OWNERSHIP_VIOLATION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A borrowed (not dup'd) value may only reach the consumers `can_borrow_at_rel_depth`
+/// allows. Handing one to a consumer that takes ownership would store or free a reference
+/// the function does not own, so the compile is rejected (the function stays in the
+/// interpreter) in release builds too. Debug builds also stop at the faulty lowering.
+#[inline]
+fn require_owned(owned: bool) {
+    debug_assert!(
+        owned,
+        "a borrowed value reached a consumer that takes ownership"
+    );
+    if !owned {
+        OWNERSHIP_VIOLATION.with(|v| v.set(true));
     }
 }
 
@@ -1738,7 +1768,7 @@ fn lower_fast_ssa(
     for (insn_idx, insn) in decoded.insns.iter().enumerate() {
         if let Some(&blk) = pc_blocks.get(&insn.pc) {
             if !terminated {
-                debug_assert!(vstack.iter().all(|v| !v.borrowed));
+                require_owned(vstack.iter().all(|v| !v.borrowed));
                 let args = vstack_block_args(&vstack);
                 b.ins().jump(blk, &args);
             }
@@ -1872,14 +1902,14 @@ fn lower_fast_ssa(
             }
             Op::Dup => {
                 let top = *vstack.last().unwrap();
-                debug_assert!(!top.borrowed);
+                require_owned(!top.borrowed);
                 emit_val_dup(b, env.rc_off, top);
                 vstack.push(top);
             }
             Op::Dup1 => {
                 let b_val = vstack.pop().unwrap();
                 let a_val = *vstack.last().unwrap();
-                debug_assert!(!a_val.borrowed && !b_val.borrowed);
+                require_owned(!a_val.borrowed && !b_val.borrowed);
                 emit_val_dup(b, env.rc_off, a_val);
                 vstack.push(a_val);
                 vstack.push(b_val);
@@ -1893,7 +1923,7 @@ fn lower_fast_ssa(
                 let base = vstack.len() - window as usize;
                 let values: Vec<StackVal> = vstack.drain(base..).collect();
                 for (i, &sv) in values.iter().enumerate() {
-                    debug_assert!(!sv.borrowed);
+                    require_owned(!sv.borrowed);
                     if !out.contains(&(i as u8)) {
                         emit_val_free(b, env, p_ctx, scratch_slot, free_scratch_off, sv);
                     }
@@ -1981,7 +2011,7 @@ fn lower_fast_ssa(
             }
             Op::PutLoc(idx) => {
                 let val = vstack.pop().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 let (vu, vt) = loc_vars[idx as usize];
                 let old =
                     StackVal::with_known(b.use_var(vu), b.use_var(vt), cur_locs[idx as usize]);
@@ -1991,7 +2021,7 @@ fn lower_fast_ssa(
             }
             Op::PutLocCheck(idx) => {
                 let val = vstack.pop().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 let (vu, vt) = loc_vars[idx as usize];
                 let old_u = b.use_var(vu);
                 let old_tag = b.use_var(vt);
@@ -2026,7 +2056,7 @@ fn lower_fast_ssa(
             }
             Op::SetLoc(idx) => {
                 let val = *vstack.last().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 emit_val_dup(b, env.rc_off, val);
                 let (vu, vt) = loc_vars[idx as usize];
                 let old =
@@ -2061,7 +2091,7 @@ fn lower_fast_ssa(
             }
             Op::PutArg(idx) => {
                 let val = vstack.pop().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 let (vu, vt) = mut_arg_vars[idx as usize];
                 let old = StackVal::unknown(b.use_var(vu), b.use_var(vt));
                 b.def_var(vu, val.u);
@@ -2070,7 +2100,7 @@ fn lower_fast_ssa(
             }
             Op::SetArg(idx) => {
                 let val = *vstack.last().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 emit_val_dup(b, env.rc_off, val);
                 let (vu, vt) = mut_arg_vars[idx as usize];
                 let old = StackVal::unknown(b.use_var(vu), b.use_var(vt));
@@ -2113,11 +2143,11 @@ fn lower_fast_ssa(
             Op::PutVarRef(idx) | Op::SetVarRef(idx) => {
                 let val = if matches!(insn.op, Op::PutVarRef(_)) {
                     let v = vstack.pop().unwrap();
-                    debug_assert!(!v.borrowed);
+                    require_owned(!v.borrowed);
                     v
                 } else {
                     let top = *vstack.last().unwrap();
-                    debug_assert!(!top.borrowed);
+                    require_owned(!top.borrowed);
                     emit_val_dup(b, env.rc_off, top);
                     top
                 };
@@ -2207,7 +2237,7 @@ fn lower_fast_ssa(
             }
             Op::DefineField(atom) => {
                 let val = vstack.pop().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 let obj = *vstack.last().unwrap();
                 store_slot_val(b, scratch_slot, scratch0_off, obj);
                 store_slot_val(b, scratch_slot, scratch1_off, val);
@@ -2232,7 +2262,7 @@ fn lower_fast_ssa(
             }
             Op::DefineArrayEl => {
                 let val = vstack.pop().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 let n = vstack.len();
                 let arr = vstack[n - 2];
                 let idx = vstack[n - 1];
@@ -2264,7 +2294,7 @@ fn lower_fast_ssa(
                 let spread = vstack.pop().unwrap();
                 let pos = vstack.pop().unwrap();
                 let arr = vstack.pop().unwrap();
-                debug_assert!(!spread.borrowed && !pos.borrowed && !arr.borrowed);
+                require_owned(!spread.borrowed && !pos.borrowed && !arr.borrowed);
                 let sp2_off = scratch0_off + (2 * JSVAL_SIZE) as i32;
                 store_slot_val(b, scratch_slot, scratch0_off, arr);
                 store_slot_val(b, scratch_slot, scratch1_off, pos);
@@ -2295,7 +2325,7 @@ fn lower_fast_ssa(
             Op::ArrayFrom(n) => {
                 let base_idx = vstack.len() - n as usize;
                 for (i, &sv) in vstack[base_idx..].iter().enumerate() {
-                    debug_assert!(!sv.borrowed);
+                    require_owned(!sv.borrowed);
                     let off = call_base_off + ((i as u32) * JSVAL_SIZE) as i32;
                     store_slot_val(b, scratch_slot, off, sv);
                 }
@@ -2346,7 +2376,7 @@ fn lower_fast_ssa(
             }
             Op::Throw => {
                 let val = vstack.pop().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 store_slot_val(b, scratch_slot, scratch0_off, val);
                 let v_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, scratch0_off);
                 b.ins().call(env.f.f_throw, &[p_ctx, v_ptr]);
@@ -2365,7 +2395,7 @@ fn lower_fast_ssa(
             Op::ToPropKey2 => {
                 let key = vstack.pop().unwrap();
                 let obj = *vstack.last().unwrap();
-                debug_assert!(!key.borrowed && !obj.borrowed);
+                require_owned(!key.borrowed && !obj.borrowed);
                 store_slot_val(b, scratch_slot, scratch0_off, obj);
                 store_slot_val(b, scratch_slot, scratch1_off, key);
                 let out_off = scratch0_off + (2 * JSVAL_SIZE) as i32;
@@ -2392,7 +2422,7 @@ fn lower_fast_ssa(
             }
             Op::Typeof | Op::ToPropKey | Op::ToObject => {
                 let val = vstack.pop().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 let opcode = match insn.op {
                     Op::Typeof => sys::QJSJitOp_QJS_OP_typeof,
                     Op::ToPropKey => sys::QJSJitOp_QJS_OP_to_propkey,
@@ -2469,7 +2499,7 @@ fn lower_fast_ssa(
             }
             Op::PutVar(atom) => {
                 let val = vstack.pop().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 store_slot_val(b, scratch_slot, scratch0_off, val);
                 let src_ptr = b.ins().stack_addr(ptr_ty, scratch_slot, scratch0_off);
                 let atom_v = b.ins().iconst(types::I32, atom as i64);
@@ -2553,7 +2583,7 @@ fn lower_fast_ssa(
             Op::PutField(atom) => {
                 let val = vstack.pop().unwrap();
                 let obj = vstack.pop().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 emit_val_put_field_ic(
                     b,
                     env,
@@ -2613,7 +2643,7 @@ fn lower_fast_ssa(
                 let val = vstack.pop().unwrap();
                 let idx = vstack.pop().unwrap();
                 let obj = vstack.pop().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 emit_val_put_array_el(
                     b,
                     env,
@@ -2664,7 +2694,7 @@ fn lower_fast_ssa(
             }
             Op::AddLoc(idx) => {
                 let rhs = vstack.pop().unwrap();
-                debug_assert!(!rhs.borrowed);
+                require_owned(!rhs.borrowed);
                 let (vu, vt) = loc_vars[idx as usize];
                 let lhs =
                     StackVal::with_known(b.use_var(vu), b.use_var(vt), cur_locs[idx as usize]);
@@ -2712,7 +2742,7 @@ fn lower_fast_ssa(
             }
             Op::PostInc | Op::PostDec => {
                 let val = vstack.pop().unwrap();
-                debug_assert!(!val.borrowed);
+                require_owned(!val.borrowed);
                 let (old_v, new_v) = emit_val_post_inc_dec(
                     b,
                     env,
@@ -2814,7 +2844,7 @@ fn lower_fast_ssa(
 
             // Control flow
             Op::Goto(target) => {
-                debug_assert!(vstack.iter().all(|v| !v.borrowed));
+                require_owned(vstack.iter().all(|v| !v.borrowed));
                 if target <= insn.pc {
                     emit_backedge_poll_ssa(
                         b,
@@ -2833,7 +2863,7 @@ fn lower_fast_ssa(
             }
             Op::IfFalse(target) | Op::IfTrue(target) => {
                 let val = vstack.pop().unwrap();
-                debug_assert!(vstack.iter().all(|v| !v.borrowed));
+                require_owned(vstack.iter().all(|v| !v.borrowed));
                 let truthy = emit_val_to_bool(
                     b,
                     env,
@@ -2874,7 +2904,7 @@ fn lower_fast_ssa(
                 let argc_usize = argc as usize;
                 let base_idx = vstack.len() - 1 - argc_usize;
                 let popped: Vec<StackVal> = vstack.drain(base_idx..).collect();
-                debug_assert!(popped.iter().all(|v| !v.borrowed));
+                require_owned(popped.iter().all(|v| !v.borrowed));
                 let callee_sv = popped[0];
                 let arg_svs = &popped[1..];
                 for (i, &asv) in arg_svs.iter().enumerate() {
@@ -2916,7 +2946,7 @@ fn lower_fast_ssa(
                 let count = 2 + argc as u32;
                 let base_idx = vstack.len() - count as usize;
                 for (i, &sv) in vstack[base_idx..].iter().enumerate() {
-                    debug_assert!(!sv.borrowed);
+                    require_owned(!sv.borrowed);
                     let off = call_base_off + ((i as u32) * JSVAL_SIZE) as i32;
                     store_slot_val(b, scratch_slot, off, sv);
                 }
@@ -2971,7 +3001,7 @@ fn lower_fast_ssa(
             // Returns
             Op::Return => {
                 let ret_v = vstack.pop().unwrap();
-                debug_assert!(!ret_v.borrowed);
+                require_owned(!ret_v.borrowed);
                 b.ins()
                     .store(MemFlagsData::trusted(), ret_v.u, p_ret_out, 0);
                 b.ins()
@@ -6126,7 +6156,7 @@ fn emit_val_get_field_ic(
     vstack: &[StackVal],
     exc_block: Block,
 ) -> StackVal {
-    debug_assert!(!consume_obj || !obj.borrowed);
+    require_owned(!consume_obj || !obj.borrowed);
     let cache_idx = *next_cache;
     *next_cache += 1;
     let ptr_ty = env.ptr_ty;
@@ -6318,7 +6348,7 @@ fn emit_val_put_field_ic(
     vstack: &[StackVal],
     exc_block: Block,
 ) {
-    debug_assert!(!val.borrowed);
+    require_owned(!val.borrowed);
     let cache_idx = *next_cache;
     *next_cache += 1;
     let ptr_ty = env.ptr_ty;
@@ -6452,7 +6482,7 @@ fn emit_val_get_array_el(
     vstack: &[StackVal],
     exc_block: Block,
 ) -> StackVal {
-    debug_assert!(!consume_obj || !obj.borrowed);
+    require_owned(!consume_obj || !obj.borrowed);
     let ptr_ty = env.ptr_ty;
     let l = &env.layout;
     let mf = MemFlagsData::trusted();
@@ -6672,7 +6702,7 @@ fn emit_val_put_array_el(
     vstack: &[StackVal],
     exc_block: Block,
 ) {
-    debug_assert!(!val.borrowed);
+    require_owned(!val.borrowed);
     let ptr_ty = env.ptr_ty;
     let l = &env.layout;
     let mf = MemFlagsData::trusted();
@@ -6989,10 +7019,15 @@ fn emit_plain_call_ssa(
         .stack_addr(ptr_ty, slot, call_base_off + JSVAL_SIZE as i32);
     let out_p = b.ins().stack_addr(ptr_ty, slot, scratch0_off);
     let argc_v = b.ins().iconst(types::I32, argc_u as i64);
-    b.ins().call(
+    let self_call = b.ins().call(
         env.f.f_self,
         &[p_ctx, p_func_obj, undef_p, argc_v, argv_p, out_p],
     );
+    // The inline self-call has no interpreter to fall back to, so it relies on compiled code
+    // never bailing out (see `CompiledFn`). Trap rather than read an unwritten `*ret_out`.
+    let self_rc = b.inst_results(self_call)[0];
+    b.ins()
+        .trapnz(self_rc, TrapCode::unwrap_user(SELF_CALL_BAILOUT_TRAP));
     let (su, stag) = (
         sload(b, slot, scratch0_off),
         sload(b, slot, scratch0_off + 8),
@@ -7117,10 +7152,15 @@ fn emit_plain_call_frame(
         .stack_addr(ptr_ty, frame_slot, func_off + JSVAL_SIZE as i32);
     let out_p = b.ins().stack_addr(ptr_ty, frame_slot, scratch0_off);
     let argc_v = b.ins().iconst(types::I32, argc_u as i64);
-    b.ins().call(
+    let self_call = b.ins().call(
         env.f.f_self,
         &[p_ctx, p_func_obj, undef_p, argc_v, argv_p, out_p],
     );
+    // The inline self-call has no interpreter to fall back to, so it relies on compiled code
+    // never bailing out (see `CompiledFn`). Trap rather than read an unwritten `*ret_out`.
+    let self_rc = b.inst_results(self_call)[0];
+    b.ins()
+        .trapnz(self_rc, TrapCode::unwrap_user(SELF_CALL_BAILOUT_TRAP));
     let (su, stag) = (
         sload(b, frame_slot, scratch0_off),
         sload(b, frame_slot, scratch0_off + 8),
