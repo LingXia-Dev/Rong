@@ -175,6 +175,126 @@ fn apply_jit_hooks(src: &mut String) {
     );
 }
 
+/// Replace text that must occur exactly once in quickjs.c.
+fn patch_once(src: &mut String, anchor: &str, replacement: &str, label: &str) {
+    let count = src.matches(anchor).count();
+    assert!(
+        count == 1,
+        "Map hash patch `{label}`: anchor found {count} times in quickjs-ng/quickjs.c, expected once"
+    );
+    *src = src.replacen(anchor, replacement, 1);
+}
+
+/// Fix and speed up the hash of Map and Set keys, in every build (quickjs-ng 0.18 has these
+/// bugs; upstream fixed them after 0.18):
+///
+/// - A rope key got another hash than the flat string with the same text, so a lookup with one
+///   missed a record keyed by the other once the table had more than one bucket.
+/// - The seed was per context, so a Map used from another context of the same runtime (a
+///   method of one realm on a map of another) found none of its keys.
+/// - String keys were hashed one character per multiply, and again for every record whenever
+///   the table grew. Records now keep their key's hash, string lookups skip records with
+///   another hash before comparing the text, and `set` hashes its key once.
+fn apply_map_hash_fixes(src: &mut String, map_hash_c: &str) {
+    // A record keeps the hash of its key. ref_count and empty share a word, so the record does
+    // not grow.
+    patch_once(
+        src,
+        "typedef struct JSMapRecord {\n    int ref_count; /* used during enumeration to avoid freeing the record */\n    bool empty; /* true if the record is deleted */\n",
+        "typedef struct JSMapRecord {\n    uint32_t ref_count : 31; /* used during enumeration to avoid freeing the record */\n    uint32_t empty : 1; /* true if the record is deleted */\n    uint32_t hash; /* of the key, see map_hash_key() */\n",
+        "JSMapRecord hash",
+    );
+
+    // The seed belongs to the runtime: every context must find the same keys.
+    patch_once(
+        src,
+        "    int class_count;    /* size of class_array */\n",
+        "    int class_count;    /* size of class_array */\n    uint32_t map_hash_seed; /* of Map and Set; they are used from any context */\n",
+        "JSRuntime map_hash_seed",
+    );
+    patch_once(
+        src,
+        "    init_list_head(&rt->job_list);\n\n    if (JS_InitAtoms(rt))",
+        "    init_list_head(&rt->job_list);\n    rt->map_hash_seed = hash64(js__gettimeofday_us()) >> 32;\n\n    if (JS_InitAtoms(rt))",
+        "JS_NewRuntime2 map_hash_seed",
+    );
+    patch_once(
+        src,
+        "    return h ^ ctx->hash_seed ^ hash32(tag);\n",
+        "    h ^= ctx->rt->map_hash_seed ^ hash32(tag);\n    /* a string's polynomial already varies in its low bits */\n    return tag == JS_TAG_STRING ? h : rong_map_hash_mix(h);\n",
+        "map_hash_key seed",
+    );
+
+    // String keys, flat or rope, hash by their text.
+    patch_once(
+        src,
+        "/* XXX: better hash ? */\nstatic uint32_t map_hash_key(",
+        &format!("{map_hash_c}\n/* XXX: better hash ? */\nstatic uint32_t map_hash_key("),
+        "map_hash.c",
+    );
+    patch_once(
+        src,
+        "    case JS_TAG_STRING:\n        h = hash_string(JS_VALUE_GET_STRING(key), 0);\n        break;\n    case JS_TAG_STRING_ROPE:\n        h = hash_string_rope(key, 0);\n        break;\n",
+        "    case JS_TAG_STRING:\n    case JS_TAG_STRING_ROPE:\n        h = rong_map_hash_string(key);\n        /* the tag goes into the hash: a rope is a string */\n        tag = JS_TAG_STRING;\n        break;\n",
+        "map_hash_key strings",
+    );
+    patch_once(
+        src,
+        "static uint32_t hash_string_rope(JSValueConst val, uint32_t h)\n",
+        "static __maybe_unused uint32_t hash_string_rope(JSValueConst val, uint32_t h)\n",
+        "hash_string_rope unused",
+    );
+
+    // Lookups take the hash; records with another hash are skipped for keys that are compared
+    // by their content.
+    patch_once(
+        src,
+        "static JSMapRecord *map_find_record(JSContext *ctx, JSMapState *s,\n                                    JSValueConst key)\n{\n    struct list_head *el;\n    JSMapRecord *mr;\n    uint32_t h;\n    h = map_hash_key(ctx, key) & (s->hash_size - 1);\n    list_for_each(el, &s->hash_table[h]) {\n        mr = list_entry(el, JSMapRecord, hash_link);\n        if (js_same_value_zero(ctx, mr->key, key))\n            return mr;\n    }\n    return NULL;\n}\n",
+        "/* h is the hash of key */\nstatic JSMapRecord *map_find_record_hash(JSContext *ctx, JSMapState *s,\n                                         JSValueConst key, uint32_t h)\n{\n    struct list_head *el;\n    JSMapRecord *mr;\n    uint32_t tag = JS_VALUE_GET_TAG(key);\n    /* Comparing strings or big integers reads them; numbers and objects\n       compare as fast as the hash does. */\n    bool by_content = (tag == JS_TAG_STRING || tag == JS_TAG_STRING_ROPE ||\n                       tag == JS_TAG_BIG_INT);\n    list_for_each(el, &s->hash_table[h & (s->hash_size - 1)]) {\n        mr = list_entry(el, JSMapRecord, hash_link);\n        if (by_content && mr->hash != h)\n            continue;\n        if (js_same_value_zero(ctx, mr->key, key))\n            return mr;\n    }\n    return NULL;\n}\n\nstatic JSMapRecord *map_find_record(JSContext *ctx, JSMapState *s,\n                                    JSValueConst key)\n{\n    return map_find_record_hash(ctx, s, key, map_hash_key(ctx, key));\n}\n",
+        "map_find_record",
+    );
+
+    // Growing the table reuses the hashes.
+    patch_once(
+        src,
+        "            h = map_hash_key(ctx, mr->key) & (new_hash_size - 1);\n",
+        "            h = mr->hash & (new_hash_size - 1);\n",
+        "map_hash_resize",
+    );
+
+    // Adding a record takes the hash, so a lookup and an insert hash the key once.
+    patch_once(
+        src,
+        "static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,\n                                   JSValueConst key)\n{\n    uint32_t h;\n    JSMapRecord *mr;\n",
+        "static JSMapRecord *map_add_record_hash(JSContext *ctx, JSMapState *s,\n                                        JSValueConst key, uint32_t h);\n\nstatic JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,\n                                   JSValueConst key)\n{\n    return map_add_record_hash(ctx, s, key, map_hash_key(ctx, key));\n}\n\n/* h is the hash of key */\nstatic JSMapRecord *map_add_record_hash(JSContext *ctx, JSMapState *s,\n                                        JSValueConst key, uint32_t h)\n{\n    JSMapRecord *mr;\n",
+        "map_add_record",
+    );
+    patch_once(
+        src,
+        "    mr->empty = false;\n",
+        "    mr->empty = false;\n    mr->hash = h;\n",
+        "map_add_record hash",
+    );
+    patch_once(
+        src,
+        "    h = map_hash_key(ctx, key) & (s->hash_size - 1);\n    list_add_tail(&mr->hash_link, &s->hash_table[h]);\n",
+        "    list_add_tail(&mr->hash_link, &s->hash_table[h & (s->hash_size - 1)]);\n",
+        "map_add_record bucket",
+    );
+    patch_once(
+        src,
+        "    JSValueConst key, value;\n    int is_set;\n",
+        "    JSValueConst key, value;\n    int is_set;\n    uint32_t h;\n",
+        "js_map_set locals",
+    );
+    patch_once(
+        src,
+        "    mr = map_find_record(ctx, s, key);\n    if (mr) {\n        JS_FreeValue(ctx, mr->value);\n    } else {\n        mr = map_add_record(ctx, s, key);\n",
+        "    h = map_hash_key(ctx, key);\n    mr = map_find_record_hash(ctx, s, key, h);\n    if (mr) {\n        JS_FreeValue(ctx, mr->value);\n    } else {\n        mr = map_add_record_hash(ctx, s, key, h);\n",
+        "js_map_set",
+    );
+}
+
 /// Merge quickjs.c + extra.c into a single file
 /// extra.c accesses quickjs internals so it must be compiled in the same translation unit.
 fn merge_quickjs_source(out_dir: &Path, jit_enabled: bool) -> PathBuf {
@@ -182,7 +302,10 @@ fn merge_quickjs_source(out_dir: &Path, jit_enabled: bool) -> PathBuf {
         .expect("Failed to read quickjs-ng/quickjs.c")
         .replace("\r\n", "\n");
     let extra_c = std::fs::read_to_string("patch/extra.c").expect("Failed to read patch/extra.c");
+    let map_hash_c =
+        std::fs::read_to_string("patch/map_hash.c").expect("Failed to read patch/map_hash.c");
 
+    apply_map_hash_fixes(&mut quickjs_c, &map_hash_c.replace("\r\n", "\n"));
     if jit_enabled {
         apply_jit_hooks(&mut quickjs_c);
     }
