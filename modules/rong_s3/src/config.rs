@@ -1,3 +1,4 @@
+use crate::sigv4::missing_credentials_error;
 use rong::*;
 use std::rc::Rc;
 
@@ -52,58 +53,28 @@ impl S3Config {
         config
     }
 
-    /// Create an s3::Bucket from this config.
-    pub fn create_bucket(&self) -> JSResult<s3::Bucket> {
+    /// Validate required S3 credentials and bucket name before issuing or signing a request.
+    pub(crate) fn validate_credentials(&self) -> JSResult<()> {
         if self.access_key_id.is_empty() || self.secret_access_key.is_empty() {
-            return Err(HostError::new(
-                "ERR_S3_MISSING_CREDENTIALS",
+            return Err(missing_credentials_error(
                 "S3 credentials are required. Pass accessKeyId and secretAccessKey in the options object.",
-            )
-            .into());
+            ));
         }
         if self.bucket.is_empty() {
-            return Err(HostError::new(
-                "ERR_S3_MISSING_CREDENTIALS",
+            return Err(missing_credentials_error(
                 "S3 bucket name is required. Pass bucket in the options object.",
-            )
-            .into());
+            ));
         }
+        Ok(())
+    }
 
-        let region = match &self.endpoint {
-            Some(endpoint) => s3::Region::Custom {
-                region: self.region.clone(),
-                endpoint: endpoint.clone(),
-            },
-            None => s3::Region::Custom {
-                region: self.region.clone(),
-                endpoint: format!("https://s3.{}.amazonaws.com", self.region),
-            },
-        };
-
-        let credentials = s3::creds::Credentials::new(
-            Some(&self.access_key_id),
-            Some(&self.secret_access_key),
-            self.session_token.as_deref(),
-            None,
-            None,
-        )
-        .map_err(|e| {
-            HostError::new(
-                "ERR_S3_MISSING_CREDENTIALS",
-                format!("Failed to create S3 credentials: {}", e),
-            )
-        })?;
-
-        let bucket = s3::Bucket::new(&self.bucket, region, credentials)
-            .map_err(|e| HostError::new("ERR_S3", format!("Failed to create S3 bucket: {}", e)))?;
-
-        let bucket = if self.virtual_hosted_style {
-            bucket
+    pub(crate) fn effective_region(&self) -> &str {
+        let trimmed = self.region.trim();
+        if trimmed.is_empty() {
+            "us-east-1"
         } else {
-            bucket.with_path_style()
-        };
-
-        Ok(*bucket)
+            trimmed
+        }
     }
 
     pub fn into_rc(self) -> Rc<S3Config> {

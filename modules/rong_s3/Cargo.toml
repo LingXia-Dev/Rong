@@ -18,25 +18,30 @@ features = ["quickjs"]
 
 [dependencies]
 rong = { workspace = true }
-tokio = { workspace = true }
-rust-s3 = { version = "0.37", default-features = false, features = ["tokio-rustls-tls", "fail-on-err"] }
-serde = { workspace = true }
-serde_json = { workspace = true }
+rong_rt = { workspace = true, default-features = false }
 bytes = { workspace = true }
 chrono = { workspace = true }
+hmac = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+sha2 = { workspace = true }
+url = "2.5"
 
 [features]
+default = []
 quickjs = ["rong/quickjs"]
 jscore = ["rong/jscore"]
 jsvm = ["rong/jsvm"]
-tls-aws-lc = ["rong/tls-aws-lc"]
-tls-ring = ["rong/tls-ring"]
+tls-aws-lc = ["rong/tls-aws-lc", "rong_rt/tls-aws-lc"]
+tls-ring = ["rong/tls-ring", "rong_rt/tls-ring"]
+network-observer = ["rong_rt/network-observer"]
 
 [dev-dependencies]
 rong_test = { path = "../../testing/rong_test" }
 rong_assert = { workspace = true }
 rong_console = { workspace = true }
 rong_timer = { workspace = true }
+tokio = { workspace = true }
 s3s = "0.14.1"
 s3s-fs = "0.14.1"
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
