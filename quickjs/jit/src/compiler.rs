@@ -45,6 +45,15 @@ pub type CompiledFn = unsafe extern "C" fn(
     ret_out: *mut sys::JSValue,
 ) -> i32;
 
+/// A compiled function and what the engine records about it.
+pub struct Compiled {
+    pub entry: CompiledFn,
+    /// Bytes of machine code.
+    pub code_len: usize,
+    /// Lowered onto a frame in memory rather than with its values in registers.
+    pub frame_mode: bool,
+}
+
 /// User trap code for a compiled self-call that bailed out; see [`CompiledFn`].
 const SELF_CALL_BAILOUT_TRAP: u8 = 1;
 
@@ -1245,7 +1254,7 @@ impl CraneliftBackend {
         decoded: &DecodedFunction,
         info: &sys::QJSJitBytecodeInfo,
         caches: *mut sys::QJSJitPropCache,
-    ) -> Result<CompiledFn, String> {
+    ) -> Result<Compiled, String> {
         if self.broken {
             return Err("cranelift module unavailable after previous compilation error".into());
         }
@@ -1439,6 +1448,9 @@ impl CraneliftBackend {
             self.broken = true;
             return Err(format!("cranelift define_function: {e}"));
         }
+        let code_len = ctx
+            .compiled_code()
+            .map_or(0, |code| code.code_buffer().len());
         self.module.clear_context(&mut ctx);
         if let Err(e) = self.module.finalize_definitions() {
             self.broken = true;
@@ -1448,8 +1460,12 @@ impl CraneliftBackend {
         drop(write_window);
 
         let code_ptr = self.module.get_finalized_function(func_id);
-        let compiled: CompiledFn = unsafe { std::mem::transmute(code_ptr) };
-        Ok(compiled)
+        let entry: CompiledFn = unsafe { std::mem::transmute(code_ptr) };
+        Ok(Compiled {
+            entry,
+            code_len,
+            frame_mode: !fast_ssa_mode,
+        })
     }
 }
 

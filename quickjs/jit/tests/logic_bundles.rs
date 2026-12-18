@@ -20,8 +20,10 @@
 //! and the clock are virtual and `Math.random` is seeded, so every mode runs the same work and
 //! prints the same `check`.
 //!
-//! The file uses only API that exists before and after the JIT changes it measures, so the
-//! same copy runs in an older checkout for comparison. Nothing is asserted about time.
+//! Each JIT line ends with what compiling cost and how the hot functions were lowered
+//! (`ssa` with values in registers, `frame` onto a frame in memory). Nothing is asserted
+//! about time. To compare with a checkout from before `jit::compile_stats` existed, take
+//! this file as first committed.
 //!
 //! ```text
 //! RONG_LOGIC_BUNDLES=/path/a/logic.js:/path/b/logic.js \
@@ -501,9 +503,20 @@ fn run(bundle: &[u8], host: &[Vec<u8>], mode: Mode, rounds: usize, repeat: usize
     let report: String = ctx
         .eval(Source::from_bytes("__bench.report()"))
         .expect("report");
-    let stats = match jit::stats(&ctx) {
-        Some(stats) => format!("{stats:?}"),
-        None => String::from("-"),
+    let stats = match (jit::stats(&ctx), jit::compile_stats(&ctx)) {
+        (Some(stats), Some(cost)) => format!(
+            "{stats:?} compile_ms={:.2} ssa={}fn/{}B frame={}fn/{}B rejected={}fn/{}B code_bytes={}",
+            ms(cost.compile_time),
+            cost.ssa_functions,
+            cost.ssa_bytecode_bytes,
+            cost.frame_functions,
+            cost.frame_bytecode_bytes,
+            cost.rejected_functions,
+            cost.rejected_bytecode_bytes,
+            cost.code_bytes,
+        ),
+        (Some(stats), None) => format!("{stats:?}"),
+        _ => String::from("-"),
     };
     if std::env::var_os("LOGIC_VERBOSE").is_some() {
         let failures: String = ctx

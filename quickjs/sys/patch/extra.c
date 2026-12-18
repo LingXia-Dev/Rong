@@ -117,6 +117,22 @@ void QJS_JitGetBytecodeInfo(const void *bc, QJSJitBytecodeInfo *out)
     out->realm = b->realm;
 }
 
+/* Writes "name file:line" for a profiler's symbol map; returns the length written. */
+uint32_t QJS_JitDescribeBytecode(JSContext *ctx, const void *bc, char *buf, uint32_t size)
+{
+    const JSFunctionBytecode *b = (const JSFunctionBytecode *)bc;
+    char name[64], file[96];
+    int n;
+    if (size == 0)
+        return 0;
+    JS_AtomGetStr(ctx, name, sizeof(name), b->func_name);
+    JS_AtomGetStr(ctx, file, sizeof(file), b->filename);
+    n = snprintf(buf, size, "%s %s:%d", name[0] ? name : "<anonymous>", file, b->line_num);
+    if (n < 0)
+        n = 0;
+    return (uint32_t)n < size ? (uint32_t)n : size - 1;
+}
+
 void *QJS_JitGetBytecodeData(const void *bc)
 {
     const JSFunctionBytecode *b = (const JSFunctionBytecode *)bc;

@@ -12,7 +12,9 @@
 use crate::{QJSContext, qjs};
 use rong_core::{HostError, JSContext, JSResult};
 
-pub use rong_quickjs_jit::{JitConfig, JitStats, compiled_opcode_counts, is_supported};
+pub use rong_quickjs_jit::{
+    JitCompileStats, JitConfig, JitStats, compiled_opcode_counts, is_supported,
+};
 
 fn raw_runtime(ctx: &JSContext<QJSContext>) -> *mut qjs::JSRuntime {
     unsafe { qjs::JS_GetRuntime(ctx.as_ref().ctx) }
@@ -57,4 +59,11 @@ pub fn compile_pending(ctx: &JSContext<QJSContext>, budget: std::time::Duration)
 pub fn stats(ctx: &JSContext<QJSContext>) -> Option<JitStats> {
     let raw = raw_runtime(ctx);
     unsafe { rong_quickjs_jit::stats_raw(raw) }
+}
+
+/// Returns what compiling has cost the runtime owning `ctx` so far and how its functions were
+/// lowered, if [`init`] was called on a supported target.
+pub fn compile_stats(ctx: &JSContext<QJSContext>) -> Option<JitCompileStats> {
+    let raw = raw_runtime(ctx);
+    unsafe { rong_quickjs_jit::compile_stats_raw(raw) }
 }
