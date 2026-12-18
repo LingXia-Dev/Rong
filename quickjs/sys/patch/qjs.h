@@ -199,6 +199,7 @@ uint64_t QJS_JitGetDirectCalls(JSRuntime *rt);
 const uintptr_t *QJS_JitStackLimitPtr(JSRuntime *rt);
 
 void QJS_JitGetBytecodeInfo(const void *bc, QJSJitBytecodeInfo *out);
+int QJS_JitNamesSelf(const void *bc, int kind, uint32_t value);
 uint32_t QJS_JitDescribeBytecode(JSContext *ctx, const void *bc, char *buf, uint32_t size);
 void QJS_JitGetLayout(QJSJitLayout *out);
 void QJS_JitInspectConst(const JSValue *cpool, uint32_t idx, uint64_t *u_out, int64_t *tag_out);

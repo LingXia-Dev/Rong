@@ -23,7 +23,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 use rong_quickjs_sys as sys;
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::ManuallyDrop;
 
 /// Signature of every JIT-compiled JS function.
@@ -1254,6 +1254,7 @@ impl CraneliftBackend {
         decoded: &DecodedFunction,
         info: &sys::QJSJitBytecodeInfo,
         caches: *mut sys::QJSJitPropCache,
+        self_calls: &HashSet<usize>,
     ) -> Result<Compiled, String> {
         if self.broken {
             return Err("cranelift module unavailable after previous compilation error".into());
@@ -1429,9 +1430,9 @@ impl CraneliftBackend {
             };
             OWNERSHIP_VIOLATION.with(|v| v.set(false));
             if fast_ssa_mode {
-                lower_fast_ssa(&mut b, &lower_env, decoded, info, &cpool_consts);
+                lower_fast_ssa(&mut b, &lower_env, decoded, info, &cpool_consts, self_calls);
             } else {
-                lower_frame_mode(&mut b, &lower_env, decoded, info, &cpool_consts);
+                lower_frame_mode(&mut b, &lower_env, decoded, info, &cpool_consts, self_calls);
             }
             b.seal_all_blocks();
             b.finalize(target_cfg);
@@ -1488,6 +1489,40 @@ fn require_owned(owned: bool) {
     }
 }
 
+/// The plain calls (by position) whose callee can be the running function, which get the
+/// inline path that calls the compiled entry directly. A function reaches itself by name:
+/// `names_self` says whether the instruction that pushed the callee reads a global, a closure
+/// variable or a local of that name. The callee is looked for behind the argument pushes in
+/// straight-line code only; a call found to be anything else goes through `QJS_JitCall`,
+/// which is always right, so a miss costs the shortcut and nothing more.
+pub(crate) fn self_call_sites(
+    decoded: &DecodedFunction,
+    names_self: impl Fn(&Op) -> bool,
+) -> HashSet<usize> {
+    let mut sites = HashSet::new();
+    for (at, insn) in decoded.insns.iter().enumerate() {
+        let (Op::Call(argc) | Op::TailCall(argc)) = insn.op else {
+            continue;
+        };
+        // Values still above the callee as the walk goes back.
+        let mut above = argc as u32;
+        let mut k = at;
+        while k > 0 && !decoded.block_starts.contains(&decoded.insns[k].pc) {
+            k -= 1;
+            let prev = &decoded.insns[k];
+            let (pops, pushes) = prev.op.stack_effect();
+            if above < pushes {
+                if pushes == 1 && names_self(&prev.op) {
+                    sites.insert(insn.pc);
+                }
+                break;
+            }
+            above = above - pushes + pops;
+        }
+    }
+    sites
+}
+
 #[derive(Clone, Copy)]
 struct LowerEnv {
     f: FuncRefs,
@@ -1500,7 +1535,8 @@ struct LowerEnv {
 
 #[derive(Clone, Copy)]
 struct SelfCallCtx {
-    jf_slot: StackSlot,
+    /// The inline frame a call to the function itself pushes; `None` when no call can be one.
+    jf_slot: Option<StackSlot>,
     jf_init_var: Option<Variable>,
     undef_this_slot: StackSlot,
     undef_this_off: i32,
@@ -1520,6 +1556,7 @@ fn lower_fast_ssa(
     decoded: &DecodedFunction,
     info: &sys::QJSJitBytecodeInfo,
     cpool_consts: &[(u64, i64)],
+    self_calls: &HashSet<usize>,
 ) {
     let ptr_ty = env.ptr_ty;
     let ssa_types = analyze_known_tags(decoded, cpool_consts);
@@ -1580,25 +1617,25 @@ fn lower_fast_ssa(
     let undef_this_off = (4 * JSVAL_SIZE) as i32;
     let call_base_off = (base_scratch_slots * JSVAL_SIZE) as i32;
 
-    let jf_slot = if has_plain_call {
+    let jf_slot = if self_calls.is_empty() {
+        None
+    } else {
         Some(b.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             env.layout.jf_size,
             3,
         )))
-    } else {
-        None
     };
     let total_frame_bytes = scratch_bytes + jf_slot.map_or(0, |_| env.layout.jf_size);
 
     emit_prologue_stack_check(b, env, p_ctx, p_ret_out, scratch_slot, total_frame_bytes);
 
-    let self_call_ctx = jf_slot.map(|jfs| {
+    let self_call_ctx = has_plain_call.then(|| {
         let jf_init_var = b.declare_var(types::I8);
         let z8 = b.ins().iconst(types::I8, 0);
         b.def_var(jf_init_var, z8);
         SelfCallCtx {
-            jf_slot: jfs,
+            jf_slot,
             jf_init_var: Some(jf_init_var),
             undef_this_slot: scratch_slot,
             undef_this_off,
@@ -2944,6 +2981,7 @@ fn lower_fast_ssa(
                     scratch0_off,
                     call_base_off,
                     self_call_ctx.unwrap(),
+                    self_calls.contains(&insn.pc),
                     callee_sv,
                     arg_svs,
                     &popped,
@@ -3100,6 +3138,7 @@ fn lower_frame_mode(
     decoded: &DecodedFunction,
     info: &sys::QJSJitBytecodeInfo,
     cpool_consts: &[(u64, i64)],
+    self_calls: &HashSet<usize>,
 ) {
     let ptr_ty = env.ptr_ty;
     let mut next_cache = 0usize;
@@ -3150,14 +3189,14 @@ fn lower_frame_mode(
     let undef_this_off = ((total_slots + 4) * JSVAL_SIZE) as i32;
     let poll_off = ((total_slots + 5) * JSVAL_SIZE) as i32;
 
-    let jf_slot = if has_plain_call {
+    let jf_slot = if self_calls.is_empty() {
+        None
+    } else {
         Some(b.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             env.layout.jf_size,
             3,
         )))
-    } else {
-        None
     };
     let var_refs_bytes = if decoded.binds_frame {
         (decoded.var_ref_count as u32).max(1) * 8
@@ -3169,10 +3208,10 @@ fn lower_frame_mode(
 
     emit_prologue_stack_check(b, env, p_ctx, p_ret_out, frame_slot, total_stack_bytes);
 
-    let self_call_ctx = jf_slot.map(|jfs| {
+    let self_call_ctx = has_plain_call.then(|| {
         store_slot_const(b, frame_slot, undef_this_off, 0, TAG_UNDEFINED);
         SelfCallCtx {
-            jf_slot: jfs,
+            jf_slot,
             jf_init_var: None,
             undef_this_slot: frame_slot,
             undef_this_off,
@@ -4078,6 +4117,7 @@ fn lower_frame_mode(
                     argc_u,
                     is_tail,
                     self_call_ctx.unwrap(),
+                    self_calls.contains(&insn.pc),
                     exc_block,
                 );
                 if is_tail {
@@ -6840,7 +6880,9 @@ fn emit_store_static_jit_frame_fields(b: &mut FunctionBuilder, env: &LowerEnv, s
     let ptr_ty = env.ptr_ty;
     let l = &env.layout;
     let mf = MemFlagsData::trusted();
-    let jfp = b.ins().stack_addr(ptr_ty, sc.jf_slot, 0);
+    let jfp = b
+        .ins()
+        .stack_addr(ptr_ty, sc.jf_slot.expect("a self-call site"), 0);
     let zp = b.ins().iconst(ptr_ty, 0);
     let z32 = b.ins().iconst(types::I32, 0);
     let z64 = b.ins().iconst(types::I64, 0);
@@ -6895,7 +6937,9 @@ fn emit_push_inline_jit_frame(
 
     let prev_sf = b.ins().load(ptr_ty, mf, rt, l.rt_current_sf_off as i32);
     let obj_tag = b.ins().iconst(types::I64, TAG_OBJECT);
-    let jfp = b.ins().stack_addr(ptr_ty, sc.jf_slot, 0);
+    let jfp = b
+        .ins()
+        .stack_addr(ptr_ty, sc.jf_slot.expect("a self-call site"), 0);
     b.ins().store(mf, prev_sf, jfp, l.sf_prev_frame_off as i32);
     b.ins()
         .store(mf, caller_func_u, jfp, l.sf_cur_func_off as i32);
@@ -6916,6 +6960,7 @@ fn emit_plain_call_ssa(
     scratch0_off: i32,
     call_base_off: i32,
     sc: SelfCallCtx,
+    may_be_self: bool,
     callee_sv: StackVal,
     arg_svs: &[StackVal],
     popped: &[StackVal],
@@ -6928,6 +6973,22 @@ fn emit_plain_call_ssa(
         MemFlagsData::trusted(),
         arg_svs.len() as u32,
     );
+    if !may_be_self {
+        return emit_general_call_ssa(
+            b,
+            env,
+            p_ctx,
+            slot,
+            free_off,
+            scratch0_off,
+            call_base_off,
+            sc,
+            callee_sv,
+            argc_u,
+            vstack,
+            exc_block,
+        );
+    }
     let (ck_self, ck_en, poll_blk, poll_fail) = (
         b.create_block(),
         b.create_block(),
@@ -7020,6 +7081,44 @@ fn emit_plain_call_ssa(
     b.ins().jump(done_blk, &[su.into(), stag.into()]);
 
     b.switch_to_block(gen_blk);
+    let res = emit_general_call_ssa(
+        b,
+        env,
+        p_ctx,
+        slot,
+        free_off,
+        scratch0_off,
+        call_base_off,
+        sc,
+        callee_sv,
+        argc_u,
+        vstack,
+        exc_block,
+    );
+    b.ins().jump(done_blk, &[res.u.into(), res.tag.into()]);
+
+    b.switch_to_block(done_blk);
+    StackVal::unknown(b.block_params(done_blk)[0], b.block_params(done_blk)[1])
+}
+
+/// A plain call through `QJS_JitCall`, the arguments already in the call slots: the whole of
+/// a call whose callee cannot be the running function.
+#[allow(clippy::too_many_arguments)]
+fn emit_general_call_ssa(
+    b: &mut FunctionBuilder,
+    env: &LowerEnv,
+    p_ctx: Value,
+    slot: StackSlot,
+    free_off: i32,
+    scratch0_off: i32,
+    call_base_off: i32,
+    sc: SelfCallCtx,
+    callee_sv: StackVal,
+    argc_u: u32,
+    vstack: &[StackVal],
+    exc_block: Block,
+) -> StackVal {
+    let ptr_ty = env.ptr_ty;
     store_slot_val(b, slot, call_base_off, callee_sv);
     store_slot_const(b, sc.undef_this_slot, sc.undef_this_off, 0, TAG_UNDEFINED);
     let gfp = b.ins().stack_addr(ptr_ty, slot, call_base_off);
@@ -7040,14 +7139,10 @@ fn emit_plain_call_ssa(
         Some((gfp, argc_u + 1)),
     );
     emit_check_exc_ssa(b, env, p_ctx, slot, free_off, err, &[], vstack, exc_block);
-    let (gu, gtag) = (
+    StackVal::unknown(
         sload(b, slot, scratch0_off),
         sload(b, slot, scratch0_off + 8),
-    );
-    b.ins().jump(done_blk, &[gu.into(), gtag.into()]);
-
-    b.switch_to_block(done_blk);
-    StackVal::unknown(b.block_params(done_blk)[0], b.block_params(done_blk)[1])
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7062,8 +7157,23 @@ fn emit_plain_call_frame(
     argc_u: u32,
     is_tail: bool,
     sc: SelfCallCtx,
+    may_be_self: bool,
     exc_block: Block,
 ) -> StackVal {
+    if !may_be_self {
+        return emit_general_call_frame(
+            b,
+            env,
+            p_ctx,
+            frame_slot,
+            scratch0_off,
+            func_off,
+            argc_u,
+            is_tail,
+            sc,
+            exc_block,
+        );
+    }
     let (ptr_ty, l, mf) = (env.ptr_ty, &env.layout, MemFlagsData::trusted());
     let (ck_self, ck_en, poll_blk) = (b.create_block(), b.create_block(), b.create_block());
     let (self_blk, self_exc, self_ok, gen_blk, done_blk) = (
@@ -7162,6 +7272,40 @@ fn emit_plain_call_frame(
     b.ins().jump(done_blk, &[su.into(), stag.into()]);
 
     b.switch_to_block(gen_blk);
+    let res = emit_general_call_frame(
+        b,
+        env,
+        p_ctx,
+        frame_slot,
+        scratch0_off,
+        func_off,
+        argc_u,
+        is_tail,
+        sc,
+        exc_block,
+    );
+    b.ins().jump(done_blk, &[res.u.into(), res.tag.into()]);
+
+    b.switch_to_block(done_blk);
+    StackVal::unknown(b.block_params(done_blk)[0], b.block_params(done_blk)[1])
+}
+
+/// A plain call through `QJS_JitCall` on the frame's slots: the whole of a call whose callee
+/// cannot be the running function.
+#[allow(clippy::too_many_arguments)]
+fn emit_general_call_frame(
+    b: &mut FunctionBuilder,
+    env: &LowerEnv,
+    p_ctx: Value,
+    frame_slot: StackSlot,
+    scratch0_off: i32,
+    func_off: i32,
+    argc_u: u32,
+    is_tail: bool,
+    sc: SelfCallCtx,
+    exc_block: Block,
+) -> StackVal {
+    let ptr_ty = env.ptr_ty;
     let gfp = b.ins().stack_addr(ptr_ty, frame_slot, func_off);
     let gtp = b
         .ins()
@@ -7178,14 +7322,10 @@ fn emit_plain_call_frame(
     };
     let err = emit_call(b, env.f.f_call, p_ctx, [gfp, gtp, gap, gop], gav, fopt);
     emit_check_exc(b, err, exc_block);
-    let (gu, gtag) = (
+    StackVal::unknown(
         sload(b, frame_slot, scratch0_off),
         sload(b, frame_slot, scratch0_off + 8),
-    );
-    b.ins().jump(done_blk, &[gu.into(), gtag.into()]);
-
-    b.switch_to_block(done_blk);
-    StackVal::unknown(b.block_params(done_blk)[0], b.block_params(done_blk)[1])
+    )
 }
 
 fn emit_call(

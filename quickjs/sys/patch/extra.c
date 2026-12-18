@@ -117,6 +117,30 @@ void QJS_JitGetBytecodeInfo(const void *bc, QJSJitBytecodeInfo *out)
     out->realm = b->realm;
 }
 
+/* Whether a global (kind 0, by atom), a closure variable (1) or a local (2) has the function's
+   own name: a call through one of them can be a call to the function itself. */
+int QJS_JitNamesSelf(const void *bc, int kind, uint32_t value)
+{
+    const JSFunctionBytecode *b = bc;
+    JSAtom name = b->func_name, other = JS_ATOM_NULL;
+    if (name == JS_ATOM_NULL || name == JS_ATOM_empty_string)
+        return 0;
+    switch (kind) {
+    case 0:
+        other = (JSAtom)value;
+        break;
+    case 1:
+        if (b->closure_var && value < (uint32_t)b->closure_var_count)
+            other = b->closure_var[value].var_name;
+        break;
+    case 2:
+        if (b->vardefs && value < (uint32_t)b->var_count)
+            other = b->vardefs[b->arg_count + value].var_name;
+        break;
+    }
+    return other == name;
+}
+
 /* Writes "name file:line" for a profiler's symbol map; returns the length written. */
 uint32_t QJS_JitDescribeBytecode(JSContext *ctx, const void *bc, char *buf, uint32_t size)
 {

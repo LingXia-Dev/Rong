@@ -234,7 +234,16 @@ mod engine {
             } else {
                 std::ptr::null_mut()
             };
-            match self.backend.compile(&decoded, &info, caches) {
+            let self_calls = compiler::self_call_sites(&decoded, |op| {
+                let (kind, value) = match *op {
+                    Op::GetVar(atom) | Op::GetVarUndef(atom) => (0, atom),
+                    Op::GetVarRef(idx) => (1, idx as u32),
+                    Op::GetLoc(idx) | Op::GetLocCheck(idx) => (2, idx as u32),
+                    _ => return false,
+                };
+                unsafe { sys::QJS_JitNamesSelf(bc.cast(), kind, value) != 0 }
+            });
+            match self.backend.compile(&decoded, &info, caches, &self_calls) {
                 Ok(compiled) => {
                     let func = compiled.entry;
                     let code = unsafe { std::slice::from_raw_parts(info.buf, info.len as usize) };

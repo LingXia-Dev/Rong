@@ -1809,3 +1809,76 @@ fn differential_frame_mode_property_element_and_global_reads() {
     "#;
     assert_jit_matches_interpreter("frame_mode_property_element_and_global_reads", script);
 }
+
+#[test]
+fn differential_calls_to_the_function_itself_and_to_its_namesakes() {
+    // A call gets the inline path to the compiled entry only where the callee is read by the
+    // function's own name; these are the ways that name can be, and can fail to be, the
+    // function.
+    let script = r#"
+        function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+        const fact = function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); };
+        function outer(k) { function inner(n) { return n === 0 ? k : 2 + inner(n - 1); } return inner(20); }
+        // The name is a local holding something else, an argument, or an alias.
+        function shadow(n) { var shadow = function (x) { return x * 3; }; return shadow(n); }
+        function param(f, n) { return n === 0 ? 0 : 1 + f(f, n - 1); }
+        function alias(n) { var again = alias; return n === 0 ? 0 : 1 + again(n - 1); }
+        // The same name as a global function, which is what the call reaches.
+        const namesake = { fib(n) { return n < 2 ? 100 : fib(n - 1) + 1; } };
+        function rebound(n) { return n === 0 ? "base" : rebound(n - 1); }
+        function nest(n) { return n <= 0 ? 0 : nest(nest(n - 2) - 1) + 1; }
+        function branchy(n) { return n === 0 ? 0 : branchy(n > 5 ? n - 2 : n - 1) + 1; }
+        function throwsDeep(n) { if (n === 0) throw new Error("bottom"); return 1 + throwsDeep(n - 1); }
+        function catchSelf(n) {
+            try { return n === 0 ? (() => { throw new RangeError("r"); })() : catchSelf(n - 1) + 1; }
+            catch (e) { return n; }
+            finally { cleanups++; }
+        }
+        function overflow(n) { return overflow(n + 1) + 1; }
+        function overflowInTry(n) { try { return overflowInTry(n + 1) + 1; } finally { cleanups++; } }
+        function tail(n, acc) { "use strict"; return n === 0 ? acc : tail(n - 1, acc + n); }
+        function even(n) { return n === 0 ? true : odd(n - 1); }
+        function odd(n) { return n === 0 ? false : even(n - 1); }
+        function sloppyThis(n) { return n === 0 ? typeof this : sloppyThis(n - 1); }
+        function strictThis(n) { "use strict"; return n === 0 ? typeof this : strictThis(n - 1); }
+        function more(n) { return n === 0 ? arguments.length : more(n - 1, 1, 2); }
+        function fewer(a, b, c) { return a === 0 ? String(b) + String(c) : fewer(a - 1); }
+        function capture(n) { const here = n; return n === 0 ? [() => here] : [() => here].concat(capture(n - 1)); }
+        function viaObjects(n) { return n === 0 ? [] : [{ n }].concat(viaObjects(n - 1)); }
+        let cleanups = 0;
+        function describe(run) {
+            try { return "ok:" + JSON.stringify(run()); }
+            catch (e) { return "threw:" + (e instanceof Error ? e.name + ":" + e.message.slice(0, 12) : String(e)); }
+        }
+        const out = [];
+        for (let round = 0; round < 4; round++) {
+            out.push(fib(15), fact(10), outer(round), shadow(round), param(param, 10), alias(12));
+            out.push(namesake.fib(8), namesake.fib(1), nest(9), branchy(20));
+            out.push(describe(() => throwsDeep(30)), catchSelf(10), cleanups);
+            let kind = "none";
+            try { overflow(0); } catch (e) { kind = e instanceof RangeError ? "RangeError" : String(e); }
+            out.push(kind);
+            kind = "none";
+            try { overflowInTry(0); } catch (e) { kind = e instanceof RangeError ? "RangeError" : String(e); }
+            out.push(kind, cleanups > 0);
+            cleanups = 0;
+            out.push(tail(1000, 0), even(101), sloppyThis(3), strictThis(3), more(3), fewer(2, "b", "c"));
+            out.push(capture(5).map((f) => f()).join(), viaObjects(4).length, rebound(5));
+            if (round === 1) {
+                // The running function is no longer what its name reads.
+                const original = rebound;
+                rebound = (n) => "replaced:" + n;
+                out.push(original(3), original(0), rebound(2));
+                rebound = original;
+            }
+            if (round === 2) {
+                const original = fib;
+                fib = (n) => -n;
+                out.push(original(10), namesake.fib(5));
+                fib = original;
+            }
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("calls_to_the_function_itself_and_to_its_namesakes", script);
+}
