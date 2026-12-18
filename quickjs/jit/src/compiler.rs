@@ -101,6 +101,13 @@ impl KnownTag {
         self == KnownTag::Imm(TAG_INT)
     }
 
+    /// Statically something other than a `TAG_INT`, so never an array index the inline
+    /// element paths take. `Numeric` is not: a loop counter is one until it overflows.
+    #[inline]
+    fn is_never_int(self) -> bool {
+        matches!(self, KnownTag::Imm(tag) if tag != TAG_INT)
+    }
+
     #[inline]
     fn is_f64(self) -> bool {
         self == KnownTag::Imm(TAG_FLOAT64)
@@ -6487,7 +6494,7 @@ fn emit_val_get_array_el(
     let l = &env.layout;
     let mf = MemFlagsData::trusted();
 
-    if obj.known.is_non_ref() || (idx.known.is_non_ref() && !idx.known.is_int()) {
+    if obj.known.is_non_ref() || idx.known.is_never_int() {
         if idx.borrowed {
             emit_val_dup(b, env.rc_off, idx);
         }
@@ -6709,7 +6716,7 @@ fn emit_val_put_array_el(
     let s1_off = scratch0_off + JSVAL_SIZE as i32;
     let s2_off = scratch0_off + (2 * JSVAL_SIZE) as i32;
 
-    if obj.known.is_non_ref() || (idx.known.is_non_ref() && !idx.known.is_int()) {
+    if obj.known.is_non_ref() || idx.known.is_never_int() {
         if obj.borrowed {
             emit_val_dup(b, env.rc_off, obj);
         }

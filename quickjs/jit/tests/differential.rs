@@ -1571,3 +1571,70 @@ fn differential_typed_array_inline_read_write_and_edge_cases() {
     "#;
     assert_jit_matches_interpreter("typed_array_inline_read_write_and_edge_cases", script);
 }
+
+#[test]
+fn differential_array_elements_with_a_loop_counter_index() {
+    // `i++` types the index as "int or float", which used to send every element access of a
+    // counted loop to the C helper; it now takes the inline path and must leave it correctly
+    // when the counter stops being an in-range int.
+    let script = r#"
+        function sum(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }
+        function fill(a, n) { for (let i = 0; i < n; i++) a[i] = i * 2; return a.length; }
+        function grow(a, to) { for (let i = a.length; i < to; i++) a[i] = i; return a.length; }
+        function halves(a) {
+            let s = "";
+            for (let i = 0; i < 3; i += 0.5) s += String(a[i]) + ",";
+            return s;
+        }
+        function down(a) {
+            let s = "";
+            for (let i = 2; i > -3; i--) s += String(a[i]) + ",";
+            return s;
+        }
+        function holes() {
+            const a = [1, , 3];
+            let s = "";
+            for (let i = 0; i < 5; i++) s += String(a[i]) + ",";
+            return s;
+        }
+        function writeHalves(a) {
+            for (let i = 0; i < 2; i += 0.5) a[i] = i;
+            return Object.keys(a).join() + "|" + a.length;
+        }
+        function pastInt32(a) {
+            const seen = [];
+            let i = 2147483646;
+            for (let k = 0; k < 3; k++) { seen.push(String(a[i])); a[i] = k; i++; }
+            return seen.join() + "|" + a.length + "|" + Object.keys(a).slice(-3).join();
+        }
+        function typed(t) {
+            let s = 0;
+            for (let i = -1; i < t.length + 2; i++) {
+                const v = t[i];
+                s += v === undefined ? 1000 : v;
+                t[i] = i * 3;
+            }
+            for (let i = 0; i < 2; i += 0.25) t[i] = 7;
+            return s + "|" + Array.from(t).join();
+        }
+        function chars(str) { let s = ""; for (let i = 0; i < str.length + 1; i++) s += str[i] + "."; return s; }
+        function keyed(o) { let s = 0; for (let i = 0; i < 4; i++) { o[i] = (o[i] || 0) + i; s += o[i]; } return s; }
+        function nested(rows) {
+            let s = 0;
+            for (let r = 0; r < rows.length; r++) for (let c = 0; c < rows[r].length; c++) s += rows[r][c] * (c + 1);
+            return s;
+        }
+
+        const out = [];
+        for (let round = 0; round < 3; round++) {
+            const a = [5, 6, 7, 8];
+            out.push(sum(a), fill(a, 6), sum(a), grow(a, 9), a.join(), halves(a), down(a), holes());
+            out.push(writeHalves([9, 9]), pastInt32([1, 2]));
+            out.push(typed(new Int32Array(3)), typed(new Float64Array(2)), typed(new Uint8Array(3)));
+            out.push(chars("héy"), keyed({ 1: 10 }), keyed([1, 2]), nested([[1, 2], [3], [], [4, 5, 6]]));
+            out.push(sum([1.5, 2.5, "x"]), sum({ length: 2, 0: 4, 1: 5 }));
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("array_elements_with_a_loop_counter_index", script);
+}
