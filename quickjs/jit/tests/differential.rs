@@ -1742,3 +1742,70 @@ fn differential_calls_from_c_that_throw_or_reenter() {
     "#;
     assert_jit_matches_interpreter("calls_from_c_that_throw_or_reenter", script);
 }
+
+#[test]
+fn differential_frame_mode_property_element_and_global_reads() {
+    // `try` keeps every function here in frame mode, where a read or a write is one helper
+    // call on the operand slots.
+    let script = r#"
+        var gCount = 0;
+        let lexical = 10;
+        function Box(v) { this.v = v; }
+        Box.prototype.twice = function () { return this.v * 2; };
+        Object.defineProperty(Box.prototype, "boom", { get() { throw new RangeError("boom " + this.v); } });
+        Object.defineProperty(Box.prototype, "locked", {
+            get() { return 1; },
+            set(x) { throw new TypeError("locked " + x); },
+        });
+        function show(e) { return e instanceof Error ? e.name + ":" + e.message : "plain:" + JSON.stringify(e); }
+        function read(o, k) {
+            try { gCount++; return [o.v, o.length, o[k], lexical, typeof missingGlobal].join("|"); }
+            catch (e) { return show(e); }
+        }
+        function write(o, k, x) {
+            try { o.v = x; o[k] = x; o.locked = x; return "ok"; }
+            catch (e) { return show(e) + ":" + JSON.stringify(o); }
+        }
+        function method(o) { try { return o.twice() + o.boom; } catch (e) { return show(e); } }
+        function keep(o) { try { return o.v + ":" + o.v.length + ":" + o.twice; } catch (e) { return show(e); } }
+        function undefinedGlobal() { try { return notDefinedAnywhere + 1; } catch (e) { return show(e); } }
+        function tdz() { try { return laterLexical; } catch (e) { return e.name; } }
+        function deleted() { try { return goesAway; } catch (e) { return e.name; } }
+        function accessor() { try { return viaGetter; } catch (e) { return show(e); } }
+        function captured(n) {
+            const acc = [];
+            const push = (x) => { acc.push(x + n); return acc.length; };
+            try { for (let i = 0; i < 3; i++) push(i); const o = { acc, n }; return o.acc.length + o.n + acc[1]; }
+            catch (e) { return show(e); }
+        }
+        function frozenWrite(o) { "use strict"; try { o.v = 1; return "wrote"; } catch (e) { return e.name; } }
+        globalThis.goesAway = "here";
+        let getterCalls = 0;
+        Object.defineProperty(globalThis, "viaGetter", {
+            configurable: true,
+            get() { if (++getterCalls % 3 === 0) throw new EvalError("getter " + getterCalls); return getterCalls; },
+        });
+        const proxy = new Proxy({ v: "p" }, {
+            get(t, k) { if (k === "length") throw { thrown: "proxy" }; return t[k]; },
+            set(t, k, x) { if (x === 2) throw new SyntaxError("proxy set"); t[k] = x; return true; },
+        });
+        const receivers = [
+            new Box(1), new Box("s"), [7, 8, 9], "text", 5, null, undefined, { v: 3, k: 4 },
+            Object.create(new Box(6)), proxy, new Uint8Array([1, 2]), Object.freeze({ v: 0 }),
+        ];
+        const out = [];
+        for (let round = 0; round < 4; round++) {
+            for (const o of receivers) {
+                out.push(read(o, round % 2 ? "v" : 1), method(o), keep(o));
+                out.push(write(o, round % 2 ? "k" : 0, round), frozenWrite(o));
+            }
+            out.push(undefinedGlobal(), tdz(), deleted(), accessor(), captured(round), gCount);
+            if (round === 1) delete globalThis.goesAway;
+            if (round === 2) globalThis.goesAway = "back";
+        }
+        let laterLexical = 5;
+        out.push(tdz());
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("frame_mode_property_element_and_global_reads", script);
+}

@@ -3751,21 +3751,32 @@ fn lower_frame_mode(
                 b.switch_to_block(done_blk);
             }
 
+            // Frame mode calls the cache helpers on the slots in place. The inline cache
+            // expansion the SSA lowering uses is some 150 IR instructions and 20 blocks per
+            // property access: worth it in a hot loop, but most of the cost of compiling the
+            // call- and property-heavy functions that need a frame, which gain little from it.
             Op::GetVar(atom) | Op::GetVarUndef(atom) => {
-                let res = emit_val_get_var_ic(
-                    b,
-                    env,
-                    p_ctx,
-                    frame_slot,
-                    free_scratch_off,
-                    scratch0_off,
-                    atom,
-                    matches!(insn.op, Op::GetVar(_)),
-                    &mut next_cache,
-                    &[],
-                    exc_block,
-                );
-                store_slot_val(b, frame_slot, slot_off(sp), res);
+                let throw_ref_error = matches!(insn.op, Op::GetVar(_));
+                let cache = frame_cache_ptr(b, env, &mut next_cache);
+                let dst_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp));
+                let atom_v = b.ins().iconst(types::I32, atom as i64);
+                let c = match cache {
+                    Some(cache) => {
+                        let throw_v = b.ins().iconst(types::I32, throw_ref_error as i64);
+                        b.ins().call(
+                            env.f.f_get_var_cached,
+                            &[p_ctx, atom_v, dst_ptr, cache, throw_v],
+                        )
+                    }
+                    None if throw_ref_error => {
+                        b.ins().call(env.f.f_get_var, &[p_ctx, atom_v, dst_ptr])
+                    }
+                    None => b
+                        .ins()
+                        .call(env.f.f_get_var_undef, &[p_ctx, atom_v, dst_ptr]),
+                };
+                let err = b.inst_results(c)[0];
+                emit_check_exc(b, err, exc_block);
             }
             Op::PutVar(atom) => {
                 let src = slot_off(sp - 1);
@@ -3777,151 +3788,73 @@ fn lower_frame_mode(
                 emit_check_exc(b, err, exc_block);
             }
 
-            Op::GetField(atom) => {
-                let s0 = slot_off(sp - 1);
-                let obj = pop_frame_slot(b, frame_slot, s0);
-                let res = emit_val_get_field_ic(
-                    b,
-                    env,
-                    p_ctx,
-                    frame_slot,
-                    free_scratch_off,
-                    scratch0_off,
-                    scratch1_off,
-                    obj,
-                    atom,
-                    true,
-                    &mut next_cache,
-                    &[],
-                    exc_block,
-                );
-                store_slot_val(b, frame_slot, s0, res);
-            }
-            Op::GetLength => {
-                let s0 = slot_off(sp - 1);
-                let obj = pop_frame_slot(b, frame_slot, s0);
-                let atom = unsafe { sys::QJS_JitAtomLength() };
-                let res = emit_val_get_field_ic(
-                    b,
-                    env,
-                    p_ctx,
-                    frame_slot,
-                    free_scratch_off,
-                    scratch0_off,
-                    scratch1_off,
-                    obj,
-                    atom,
-                    true,
-                    &mut next_cache,
-                    &[],
-                    exc_block,
-                );
-                store_slot_val(b, frame_slot, s0, res);
-            }
-            Op::GetField2(atom) => {
-                let s0 = slot_off(sp - 1);
-                let s1 = slot_off(sp);
-                let obj = load_slot_val(b, frame_slot, s0, KnownTag::Unknown);
-                let res = emit_val_get_field_ic(
-                    b,
-                    env,
-                    p_ctx,
-                    frame_slot,
-                    free_scratch_off,
-                    scratch0_off,
-                    scratch1_off,
-                    obj,
-                    atom,
-                    false,
-                    &mut next_cache,
-                    &[],
-                    exc_block,
-                );
-                store_slot_val(b, frame_slot, s1, res);
+            Op::GetField(_) | Op::GetLength | Op::GetField2(_) => {
+                // The value replaces the object in its slot, or for get_field2 lands above it.
+                let atom = match insn.op {
+                    Op::GetField(atom) | Op::GetField2(atom) => atom,
+                    _ => unsafe { sys::QJS_JitAtomLength() },
+                };
+                let cache = frame_cache_ptr(b, env, &mut next_cache);
+                let obj_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 1));
+                let out_ptr = if matches!(insn.op, Op::GetField2(_)) {
+                    b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp))
+                } else {
+                    obj_ptr
+                };
+                let atom_v = b.ins().iconst(types::I32, atom as i64);
+                let c = match cache {
+                    Some(cache) => b.ins().call(
+                        env.f.f_get_field_cached,
+                        &[p_ctx, obj_ptr, atom_v, out_ptr, cache],
+                    ),
+                    None => b
+                        .ins()
+                        .call(env.f.f_get_field, &[p_ctx, obj_ptr, atom_v, out_ptr]),
+                };
+                let err = b.inst_results(c)[0];
+                emit_check_exc(b, err, exc_block);
             }
             Op::PutField(atom) => {
-                let s_obj = slot_off(sp - 2);
-                let s_val = slot_off(sp - 1);
-                let obj = pop_frame_slot(b, frame_slot, s_obj);
-                let val = pop_frame_slot(b, frame_slot, s_val);
-                emit_val_put_field_ic(
-                    b,
-                    env,
-                    p_ctx,
-                    frame_slot,
-                    free_scratch_off,
-                    scratch0_off,
-                    scratch1_off,
-                    obj,
-                    atom,
-                    val,
-                    &mut next_cache,
-                    &[],
-                    exc_block,
-                );
+                let cache = frame_cache_ptr(b, env, &mut next_cache);
+                let obj_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 2));
+                let val_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 1));
+                let atom_v = b.ins().iconst(types::I32, atom as i64);
+                let c = match cache {
+                    Some(cache) => b.ins().call(
+                        env.f.f_put_field_cached,
+                        &[p_ctx, obj_ptr, atom_v, val_ptr, cache],
+                    ),
+                    None => b
+                        .ins()
+                        .call(env.f.f_put_field, &[p_ctx, obj_ptr, atom_v, val_ptr]),
+                };
+                let err = b.inst_results(c)[0];
+                emit_check_exc(b, err, exc_block);
             }
-            Op::GetArrayEl => {
-                let s_obj = slot_off(sp - 2);
-                let s_idx = slot_off(sp - 1);
-                let obj = pop_frame_slot(b, frame_slot, s_obj);
-                let idx = pop_frame_slot(b, frame_slot, s_idx);
-                let res = emit_val_get_array_el(
-                    b,
-                    env,
-                    p_ctx,
-                    frame_slot,
-                    free_scratch_off,
-                    scratch0_off,
-                    scratch1_off,
-                    obj,
-                    idx,
-                    true,
-                    &[],
-                    exc_block,
-                );
-                store_slot_val(b, frame_slot, s_obj, res);
-            }
-            Op::GetArrayEl2 => {
-                let s_obj = slot_off(sp - 2);
-                let s_idx = slot_off(sp - 1);
-                let obj = load_slot_val(b, frame_slot, s_obj, KnownTag::Unknown);
-                let idx = pop_frame_slot(b, frame_slot, s_idx);
-                let res = emit_val_get_array_el(
-                    b,
-                    env,
-                    p_ctx,
-                    frame_slot,
-                    free_scratch_off,
-                    scratch0_off,
-                    scratch1_off,
-                    obj,
-                    idx,
-                    false,
-                    &[],
-                    exc_block,
-                );
-                store_slot_val(b, frame_slot, s_idx, res);
+            Op::GetArrayEl | Op::GetArrayEl2 => {
+                // The element replaces the object, or for get_array_el2 the index above it.
+                let obj_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 2));
+                let idx_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 1));
+                let out_ptr = if matches!(insn.op, Op::GetArrayEl2) {
+                    idx_ptr
+                } else {
+                    obj_ptr
+                };
+                let c = b
+                    .ins()
+                    .call(env.f.f_get_array_el, &[p_ctx, obj_ptr, idx_ptr, out_ptr]);
+                let err = b.inst_results(c)[0];
+                emit_check_exc(b, err, exc_block);
             }
             Op::PutArrayEl => {
-                let s_obj = slot_off(sp - 3);
-                let s_idx = slot_off(sp - 2);
-                let s_val = slot_off(sp - 1);
-                let obj = pop_frame_slot(b, frame_slot, s_obj);
-                let idx = pop_frame_slot(b, frame_slot, s_idx);
-                let val = pop_frame_slot(b, frame_slot, s_val);
-                emit_val_put_array_el(
-                    b,
-                    env,
-                    p_ctx,
-                    frame_slot,
-                    free_scratch_off,
-                    scratch0_off,
-                    obj,
-                    idx,
-                    val,
-                    &[],
-                    exc_block,
-                );
+                let obj_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 3));
+                let idx_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 2));
+                let val_ptr = b.ins().stack_addr(ptr_ty, frame_slot, slot_off(sp - 1));
+                let c = b
+                    .ins()
+                    .call(env.f.f_put_array_el, &[p_ctx, obj_ptr, idx_ptr, val_ptr]);
+                let err = b.inst_results(c)[0];
+                emit_check_exc(b, err, exc_block);
             }
 
             Op::IncLoc(idx) | Op::DecLoc(idx) => {
@@ -4290,6 +4223,22 @@ fn store_slot_val(b: &mut FunctionBuilder, slot: StackSlot, off: i32, sv: StackV
 /// Moves a `JSValue` out of `frame_slot[off]` into SSA registers and clears the frame slot to
 /// `JS_UNDEFINED` so frame unwinding/epilogue will not double-free it.
 #[inline]
+/// The address of the next property cache of a frame-mode function, in bytecode order as
+/// the engine allocated them; `None` when the function has no caches.
+fn frame_cache_ptr(
+    b: &mut FunctionBuilder,
+    env: &LowerEnv,
+    next_cache: &mut usize,
+) -> Option<Value> {
+    let site = *next_cache;
+    *next_cache += 1;
+    if env.caches.is_null() {
+        return None;
+    }
+    let addr = unsafe { env.caches.add(site) } as usize as i64;
+    Some(b.ins().iconst(env.ptr_ty, addr))
+}
+
 fn pop_frame_slot(b: &mut FunctionBuilder, slot: StackSlot, off: i32) -> StackVal {
     let sv = load_slot_val(b, slot, off, KnownTag::Unknown);
     store_slot_const(b, slot, off, 0, TAG_UNDEFINED);
