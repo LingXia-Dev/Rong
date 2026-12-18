@@ -169,7 +169,7 @@ impl S3Client {
         self.reject_config_override(&options, &["type"])?;
         let options = typed_options::<S3ClientWriteOptions>(&options)?;
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
         let merged;
         let config: &S3Config = if let Some(ref options) = options {
             merged = self.config.merge_options(Some(options));
@@ -195,7 +195,7 @@ impl S3Client {
     #[js_method]
     async fn delete(&self, ctx: JSContext, path: String) -> JSResult<()> {
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
         protocol::delete_object(&self.config, &path).await
     }
 
@@ -209,7 +209,7 @@ impl S3Client {
     #[js_method]
     async fn exists(&self, ctx: JSContext, path: String) -> JSResult<bool> {
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
         Ok(protocol::head_object(&self.config, &path).await?.is_some())
     }
 
@@ -217,7 +217,7 @@ impl S3Client {
     #[js_method]
     async fn size(&self, ctx: JSContext, path: String) -> JSResult<f64> {
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
         let head = protocol::head_object(&self.config, &path)
             .await?
             .ok_or_else(|| s3_error(format!("HEAD {path}: HTTP 404 (Not Found)")))?;
@@ -228,7 +228,7 @@ impl S3Client {
     #[js_method]
     async fn stat(&self, ctx: JSContext, path: String) -> JSResult<S3StatResult> {
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
         let head = protocol::head_object(&self.config, &path)
             .await?
             .ok_or_else(|| s3_error(format!("HEAD {path}: HTTP 404 (Not Found)")))?;
@@ -252,7 +252,7 @@ impl S3Client {
         self.reject_config_override(&options, &["expiresIn", "method"])?;
         let options = typed_options::<S3ClientPresignOptions>(&options)?;
         let namespace = self.resolved_namespace(&ctx)?;
-        let path = S3Namespace::apply(namespace.as_deref(), &path);
+        let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
         let merged;
         let config: &S3Config = if let Some(ref options) = options {
             merged = self.config.merge_options(Some(options));

@@ -6,6 +6,24 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Changed
+
+- `rong_s3` no longer depends on `rust-s3`: it signs requests (SigV4) and parses
+  S3's XML itself, and sends them through `rong_rt`. Behaviour that changes:
+  - The `acl` option is now sent as `x-amz-acl` on writes. Before, it was
+    accepted but ignored. Buckets with ACLs disabled (the AWS default for new
+    buckets) reject writes that set it, so drop `acl` there.
+  - `slice()` on a sliced `S3File` is relative to the parent slice (as
+    `Blob.slice()`), and ranged reads send a `Range` header instead of
+    downloading the whole object.
+  - An empty key, and in a namespace a key with `.` or `..` segments, throw a
+    `TypeError`.
+  - Requests are retried up to twice on a transport error or an HTTP
+    500/502/503/504 response, with 200 ms and 400 ms backoff.
+  - `HTTPS_PROXY` and similar environment variables are no longer read; S3
+    uses `rong_rt`'s proxy setting, as `fetch` does.
+  - Errors carry S3's error code and message, e.g. `HTTP 404 (NoSuchKey: ...)`.
+
 ## [0.9.0] - 2026-12-13
 
 Rong 0.9.0 is a large release with breaking changes. It adds an

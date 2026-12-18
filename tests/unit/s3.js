@@ -299,6 +299,49 @@ describe("S3 operations", () => {
     assert.equal(n, 3);
   });
 
+  // ─── key encoding and edge cases ───────────────────────────────
+
+  // Characters SigV4 must percent-encode; all are valid in file names on every CI host
+  // (s3s-fs stores keys as files), so no `?`, `*`, `:`, `<`, `>`, `|` or `"`.
+  const SPECIAL_KEY = `rong-test-${Date.now()}/a b+c%d=e&f~g#h(1)!'中文.txt`;
+
+  test("special-character key round-trips through write, stat, read, list, delete", async () => {
+    await client.write(SPECIAL_KEY, "special");
+    assert.equal(await client.file(SPECIAL_KEY).text(), "special");
+    assert.equal((await client.stat(SPECIAL_KEY)).size, 7);
+    const prefix = SPECIAL_KEY.slice(0, SPECIAL_KEY.indexOf("/") + 1);
+    const listed = await client.list({ prefix });
+    assert.equal(listed.contents.length, 1);
+    assert.equal(listed.contents[0].key, SPECIAL_KEY);
+    await client.delete(SPECIAL_KEY);
+    assert.equal(await client.exists(SPECIAL_KEY), false);
+  });
+
+  test("write() of an empty body stores an empty object", async () => {
+    const key = `rong-test-${Date.now()}-empty.txt`;
+    assert.equal(await client.write(key, ""), 0);
+    assert.equal(await client.size(key), 0);
+    assert.equal(await client.file(key).text(), "");
+    await client.delete(key);
+  });
+
+  test("an empty key is rejected instead of addressing the bucket", async () => {
+    for (const op of [
+      () => client.write("", "x"),
+      () => client.delete(""),
+      () => client.exists("/"),
+      () => client.file("").text(),
+    ]) {
+      let error;
+      try {
+        await op();
+      } catch (caught) {
+        error = caught;
+      }
+      assert(error instanceof TypeError, `empty key should throw TypeError, got ${error}`);
+    }
+  });
+
   // ─── exists ────────────────────────────────────────────────────
 
   test("client.exists() returns true for existing key", async () => {

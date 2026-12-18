@@ -27,6 +27,22 @@ describe("S3 namespace prefix", () => {
     assert.equal(text, CONTENT);
   });
 
+  test("rejects '.' and '..' key segments that could leave the namespace", async () => {
+    for (const op of [
+      () => s3.write("../escape.txt", "x"),
+      () => s3.file("a/../../escape.txt").text(),
+      () => s3.delete("./x"),
+    ]) {
+      let error;
+      try {
+        await op();
+      } catch (caught) {
+        error = caught;
+      }
+      assert(error instanceof TypeError, `dot segment should throw TypeError, got ${error}`);
+    }
+  });
+
   test("file() keeps the namespace transparent", () => {
     const file = s3.file(KEY);
     assert.equal(file.name, KEY);

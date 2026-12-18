@@ -58,7 +58,7 @@ impl S3File {
 
     fn resolved_key(&self, ctx: &JSContext) -> JSResult<String> {
         let namespace = self.namespace.resolve(ctx)?;
-        Ok(S3Namespace::apply(namespace.as_deref(), &self.path))
+        S3Namespace::apply_key(namespace.as_deref(), &self.path)
     }
 
     fn byte_range(&self) -> Option<(u64, Option<u64>)> {

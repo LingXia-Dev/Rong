@@ -1,13 +1,48 @@
 use crate::config::S3Config;
 use crate::namespace::S3Namespace;
-use crate::sigv4::{build_signed_request, presign_object_url, s3_error};
+use crate::sigv4::{SignedRequest, build_signed_request, presign_object_url, s3_error};
 use crate::types::{S3ListEntry, S3ListResult};
 use crate::xml::{parse_list_bucket_result, parse_s3_error};
 use bytes::Bytes;
 use chrono::Utc;
 use http::{HeaderMap, Method, StatusCode, header};
 use rong::{JSResult, RongJSError};
-use rong_rt::http::{RequestOptions, send_bytes};
+use rong_rt::http::{BytesResponse, HttpErrorKind, RequestOptions, send_bytes};
+use std::collections::HashSet;
+use std::time::Duration;
+
+/// Attempts per request, counting the first. rust-s3 retried once; S3 asks clients to retry
+/// 500/503 (`InternalError`, `SlowDown`) with backoff, so allow two retries.
+const MAX_ATTEMPTS: u32 = 3;
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 500 | 502 | 503 | 504)
+}
+
+/// Sign and send a request, retrying transport failures and transient 5xx responses.
+///
+/// Every operation here (PUT of a whole object, GET, HEAD, DELETE, LIST) is idempotent, so a
+/// retry cannot apply a change twice. `build` signs afresh for each attempt, so a retry
+/// carries a current `x-amz-date`.
+async fn send_signed<F>(op: &str, target: &str, mut build: F) -> JSResult<BytesResponse>
+where
+    F: FnMut() -> JSResult<SignedRequest>,
+{
+    let mut attempt = 1;
+    loop {
+        let result = send_bytes(build()?, RequestOptions::new()).await;
+        let retry = match &result {
+            Ok(response) => is_retryable_status(response.status),
+            Err(e) => e.kind() == HttpErrorKind::Transport,
+        };
+        if !retry || attempt >= MAX_ATTEMPTS {
+            return result.map_err(|e| s3_error(format!("{op} {target}: {e}")));
+        }
+        tokio::time::sleep(RETRY_BASE_DELAY * 2u32.pow(attempt - 1)).await;
+        attempt += 1;
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct HeadMetadata {
@@ -63,18 +98,18 @@ pub(crate) async fn put_object(
         extra_headers.push(("x-amz-acl", acl));
     }
 
-    let request = build_signed_request(
-        Method::PUT,
-        config,
-        Some(key),
-        &[],
-        &extra_headers,
-        body,
-        Utc::now(),
-    )?;
-    let response = send_bytes(request, RequestOptions::new())
-        .await
-        .map_err(|e| s3_error(format!("PUT {key}: {e}")))?;
+    let response = send_signed("PUT", key, || {
+        build_signed_request(
+            Method::PUT,
+            config,
+            Some(key),
+            &[],
+            &extra_headers,
+            body.clone(),
+            Utc::now(),
+        )
+    })
+    .await?;
 
     if !response.status.is_success() {
         return Err(format_http_failure(
@@ -112,18 +147,18 @@ pub(crate) async fn get_object(
         extra_headers.push(("range", rh.as_str()));
     }
 
-    let request = build_signed_request(
-        Method::GET,
-        config,
-        Some(key),
-        &[],
-        &extra_headers,
-        Bytes::new(),
-        Utc::now(),
-    )?;
-    let response = send_bytes(request, RequestOptions::new())
-        .await
-        .map_err(|e| s3_error(format!("GET {key}: {e}")))?;
+    let response = send_signed("GET", key, || {
+        build_signed_request(
+            Method::GET,
+            config,
+            Some(key),
+            &[],
+            &extra_headers,
+            Bytes::new(),
+            Utc::now(),
+        )
+    })
+    .await?;
 
     if response.status == StatusCode::PARTIAL_CONTENT {
         return Ok(response.body);
@@ -154,18 +189,18 @@ pub(crate) async fn get_object(
 }
 
 pub(crate) async fn delete_object(config: &S3Config, key: &str) -> JSResult<()> {
-    let request = build_signed_request(
-        Method::DELETE,
-        config,
-        Some(key),
-        &[],
-        &[],
-        Bytes::new(),
-        Utc::now(),
-    )?;
-    let response = send_bytes(request, RequestOptions::new())
-        .await
-        .map_err(|e| s3_error(format!("DELETE {key}: {e}")))?;
+    let response = send_signed("DELETE", key, || {
+        build_signed_request(
+            Method::DELETE,
+            config,
+            Some(key),
+            &[],
+            &[],
+            Bytes::new(),
+            Utc::now(),
+        )
+    })
+    .await?;
 
     if !response.status.is_success() {
         return Err(format_http_failure(
@@ -179,18 +214,18 @@ pub(crate) async fn delete_object(config: &S3Config, key: &str) -> JSResult<()> 
 }
 
 pub(crate) async fn head_object(config: &S3Config, key: &str) -> JSResult<Option<HeadMetadata>> {
-    let request = build_signed_request(
-        Method::HEAD,
-        config,
-        Some(key),
-        &[],
-        &[],
-        Bytes::new(),
-        Utc::now(),
-    )?;
-    let response = send_bytes(request, RequestOptions::new())
-        .await
-        .map_err(|e| s3_error(format!("HEAD {key}: {e}")))?;
+    let response = send_signed("HEAD", key, || {
+        build_signed_request(
+            Method::HEAD,
+            config,
+            Some(key),
+            &[],
+            &[],
+            Bytes::new(),
+            Utc::now(),
+        )
+    })
+    .await?;
 
     if response.status == StatusCode::NOT_FOUND {
         return Ok(None);
@@ -225,6 +260,8 @@ pub(crate) fn presign(
     presign_object_url(method, config, key, expires_in, Utc::now())
 }
 
+const MAX_EMPTY_TRUNCATED_PAGES: u32 = 16;
+
 pub(crate) async fn list_objects(
     config: &S3Config,
     namespace: Option<&str>,
@@ -235,6 +272,10 @@ pub(crate) async fn list_objects(
     let mut contents = Vec::new();
     let mut continuation_token: Option<String> = None;
     let mut is_truncated = false;
+    // A server that hands back a token it already gave, or keeps returning empty truncated
+    // pages, would otherwise keep this loop (and its memory) growing forever.
+    let mut seen_tokens: HashSet<String> = HashSet::new();
+    let mut empty_truncated_pages = 0u32;
 
     loop {
         let page_max = match max_keys {
@@ -258,18 +299,18 @@ pub(crate) async fn list_objects(
             query.push(("continuation-token", token.as_str()));
         }
 
-        let request = build_signed_request(
-            Method::GET,
-            config,
-            None,
-            &query,
-            &[],
-            Bytes::new(),
-            Utc::now(),
-        )?;
-        let response = send_bytes(request, RequestOptions::new())
-            .await
-            .map_err(|e| s3_error(format!("LIST: {e}")))?;
+        let response = send_signed("LIST", &config.bucket, || {
+            build_signed_request(
+                Method::GET,
+                config,
+                None,
+                &query,
+                &[],
+                Bytes::new(),
+                Utc::now(),
+            )
+        })
+        .await?;
 
         if !response.status.is_success() {
             return Err(format_http_failure(
@@ -285,6 +326,7 @@ pub(crate) async fn list_objects(
         let page = parse_list_bucket_result(xml_text)
             .map_err(|e| s3_error(format!("LIST: failed to parse XML response: {e}")))?;
 
+        let page_was_empty = page.contents.is_empty();
         for obj in page.contents {
             if let Some(after) = start_after
                 && obj.key.as_str() <= after
@@ -324,12 +366,27 @@ pub(crate) async fn list_objects(
         if !page.is_truncated {
             break;
         }
+        if page_was_empty {
+            empty_truncated_pages += 1;
+            if empty_truncated_pages >= MAX_EMPTY_TRUNCATED_PAGES {
+                return Err(s3_error(format!(
+                    "LIST: S3 returned {MAX_EMPTY_TRUNCATED_PAGES} empty truncated pages in a row"
+                )));
+            }
+        } else {
+            empty_truncated_pages = 0;
+        }
 
         let Some(next_tok) = page.next_continuation_token else {
             return Err(s3_error(
                 "LIST: S3 returned IsTruncated=true without NextContinuationToken",
             ));
         };
+        if !seen_tokens.insert(next_tok.clone()) {
+            return Err(s3_error(
+                "LIST: S3 repeated a NextContinuationToken; refusing to loop",
+            ));
+        }
         continuation_token = Some(next_tok);
     }
 

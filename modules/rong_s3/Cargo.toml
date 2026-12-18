@@ -25,6 +25,7 @@ hmac = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 sha2 = { workspace = true }
+tokio = { workspace = true }
 url = "2.5"
 
 [features]
@@ -41,7 +42,6 @@ rong_test = { path = "../../testing/rong_test" }
 rong_assert = { workspace = true }
 rong_console = { workspace = true }
 rong_timer = { workspace = true }
-tokio = { workspace = true }
 s3s = "0.14.1"
 s3s-fs = "0.14.1"
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
