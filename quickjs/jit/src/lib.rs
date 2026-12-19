@@ -13,9 +13,12 @@ use std::ffi::c_void;
 /// Configuration for the QuickJS baseline JIT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JitConfig {
-    /// Number of calls before a bytecode function is compiled to native code.
+    /// Hotness a bytecode function must reach before it is compiled to native code.
     ///
-    /// A threshold of `1` compiles on the first call; the default is `1000`. Compiling costs
+    /// Each call adds one, and so does every 16 backward jumps (loop iterations) the
+    /// interpreter runs in it, so a function that loops a lot compiles after few calls; the
+    /// compile happens on its next call. A threshold of `1` compiles on the first call; the
+    /// default is `1000`. Compiling costs
     /// on the order of 100k CPU instructions per bytecode instruction, while compiled code saves
     /// a few instructions per bytecode instruction run, so a function pays for its compile
     /// only after thousands of calls, or fewer if it loops. Lower thresholds make code that runs
@@ -56,6 +59,31 @@ pub struct JitStats {
     pub interpreter_fallbacks: u64,
 }
 
+/// What compiling has cost a runtime and how its functions were lowered: the numbers a
+/// benchmark needs to tell time spent compiling from time saved running.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct JitCompileStats {
+    /// Functions compiled with their values in registers (the fast lowering).
+    pub ssa_functions: u64,
+    /// Bytecode bytes of those functions.
+    pub ssa_bytecode_bytes: u64,
+    /// Functions compiled onto a frame in memory, as the interpreter keeps one: they capture
+    /// locals, catch exceptions or use an opcode that needs the frame. Their code does the
+    /// interpreter's work without its dispatch, so it gains much less.
+    pub frame_functions: u64,
+    /// Bytecode bytes of those functions.
+    pub frame_bytecode_bytes: u64,
+    /// Functions that reached the threshold and could not be compiled.
+    pub rejected_functions: u64,
+    /// Bytecode bytes of those functions.
+    pub rejected_bytecode_bytes: u64,
+    /// Bytes of machine code emitted.
+    pub code_bytes: u64,
+    /// Time spent compiling, failed attempts included.
+    pub compile_time: std::time::Duration,
+}
+
 /// How many times each QuickJS opcode has been compiled to native code in this process, indexed
 /// by opcode number. Counted when a function compiles, never on a call: a coverage test reads it
 /// to check that every opcode the JIT claims is really compiled by some test.
@@ -85,6 +113,7 @@ mod engine {
     use super::*;
     use crate::compiler::{CompiledFn, CraneliftBackend};
     use crate::decoder::{Op, decode_bytecode};
+    use std::io::Write;
 
     /// Sentinel stored in `JSFunctionBytecode::jit_data` for functions that
     /// cannot be compiled so we do not retry compilation on subsequent calls.
@@ -105,6 +134,10 @@ mod engine {
         config: JitConfig,
         backend: CraneliftBackend,
         stats: JitStats,
+        compile_stats: JitCompileStats,
+        /// `/tmp/perf-<pid>.map`, the symbol map Linux `perf` and other samplers read, when
+        /// `RONG_JIT_PERF_MAP` is set: one `start size name` line per compiled function.
+        perf_map: Option<std::fs::File>,
         enabled: bool,
         /// Bytecode queued by a deferred config, oldest first.
         pending: std::collections::VecDeque<*mut c_void>,
@@ -119,8 +152,11 @@ mod engine {
                     "unsupported QuickJS JSValue layout (size={val_size}, layout_ok={layout_ok})"
                 ));
             }
+            let mut layout = std::mem::MaybeUninit::<sys::QJSJitLayout>::zeroed();
+            unsafe { sys::QJS_JitGetLayout(layout.as_mut_ptr()) };
+            let layout = unsafe { layout.assume_init() };
             let stack_limit_ptr = unsafe { sys::QJS_JitStackLimitPtr(rt) } as usize;
-            let backend = CraneliftBackend::new(stack_limit_ptr)?;
+            let backend = CraneliftBackend::new(stack_limit_ptr, layout)?;
             Ok(Self {
                 config,
                 backend,
@@ -128,6 +164,14 @@ mod engine {
                     supported: true,
                     ..JitStats::default()
                 },
+                compile_stats: JitCompileStats::default(),
+                perf_map: std::env::var_os("RONG_JIT_PERF_MAP").and_then(|_| {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(format!("/tmp/perf-{}.map", std::process::id()))
+                        .ok()
+                }),
                 enabled: true,
                 pending: std::collections::VecDeque::new(),
             })
@@ -140,6 +184,24 @@ mod engine {
             ctx: *mut sys::JSContext,
             bc: *mut c_void,
         ) -> Option<*const CompiledEntry> {
+            let started = std::time::Instant::now();
+            let entry = self.compile_untimed(ctx, bc);
+            self.compile_stats.compile_time += started.elapsed();
+            entry
+        }
+
+        fn reject(&mut self, bc: *mut c_void, bytecode_len: u32) {
+            unsafe { sys::QJS_JitSetBytecodeData(bc, JIT_REJECTED) };
+            self.stats.rejected_functions += 1;
+            self.compile_stats.rejected_functions += 1;
+            self.compile_stats.rejected_bytecode_bytes += u64::from(bytecode_len);
+        }
+
+        fn compile_untimed(
+            &mut self,
+            ctx: *mut sys::JSContext,
+            bc: *mut c_void,
+        ) -> Option<*const CompiledEntry> {
             let mut info = std::mem::MaybeUninit::<sys::QJSJitBytecodeInfo>::zeroed();
             unsafe { sys::QJS_JitGetBytecodeInfo(bc, info.as_mut_ptr()) };
             let info = unsafe { info.assume_init() };
@@ -147,26 +209,43 @@ mod engine {
             let decoded = match decode_bytecode(&info, self.config.max_bytecode_bytes) {
                 Ok(d) => d,
                 Err(_) => {
-                    unsafe { sys::QJS_JitSetBytecodeData(bc, JIT_REJECTED) };
-                    self.stats.rejected_functions += 1;
+                    self.reject(bc, info.len);
                     return None;
                 }
             };
 
-            let read_sites = decoded
+            let cache_sites = decoded
                 .insns
                 .iter()
                 .filter(|insn| {
-                    matches!(insn.op, Op::GetField(_) | Op::GetField2(_) | Op::GetLength)
+                    matches!(
+                        insn.op,
+                        Op::GetField(_)
+                            | Op::GetField2(_)
+                            | Op::GetLength
+                            | Op::PutField(_)
+                            | Op::GetVar(_)
+                            | Op::GetVarUndef(_)
+                    )
                 })
                 .count() as u32;
-            let caches = if read_sites > 0 {
-                unsafe { sys::QJS_JitAllocCaches(ctx, bc, read_sites) }
+            let caches = if cache_sites > 0 {
+                unsafe { sys::QJS_JitAllocCaches(ctx, bc, cache_sites) }
             } else {
                 std::ptr::null_mut()
             };
-            match self.backend.compile(&decoded, &info, caches) {
-                Ok(func) => {
+            let self_calls = compiler::self_call_sites(&decoded, |op| {
+                let (kind, value) = match *op {
+                    Op::GetVar(atom) | Op::GetVarUndef(atom) => (0, atom),
+                    Op::GetVarRef(idx) => (1, idx as u32),
+                    Op::GetLoc(idx) | Op::GetLocCheck(idx) => (2, idx as u32),
+                    _ => return false,
+                };
+                unsafe { sys::QJS_JitNamesSelf(bc.cast(), kind, value) != 0 }
+            });
+            match self.backend.compile(&decoded, &info, caches, &self_calls) {
+                Ok(compiled) => {
+                    let func = compiled.entry;
                     let code = unsafe { std::slice::from_raw_parts(info.buf, info.len as usize) };
                     for insn in &decoded.insns {
                         COMPILED_OPCODES[code[insn.pc] as usize]
@@ -181,11 +260,39 @@ mod engine {
                         sys::QJS_JitSetBytecodeEntry(bc, Some(func));
                     }
                     self.stats.compiled_functions += 1;
+                    let stats = &mut self.compile_stats;
+                    stats.code_bytes += compiled.code_len as u64;
+                    if compiled.frame_mode {
+                        stats.frame_functions += 1;
+                        stats.frame_bytecode_bytes += u64::from(info.len);
+                    } else {
+                        stats.ssa_functions += 1;
+                        stats.ssa_bytecode_bytes += u64::from(info.len);
+                    }
+                    if let Some(map) = self.perf_map.as_mut() {
+                        let mut name = [0u8; 192];
+                        let len = unsafe {
+                            sys::QJS_JitDescribeBytecode(
+                                ctx,
+                                bc,
+                                name.as_mut_ptr().cast(),
+                                name.len() as u32,
+                            )
+                        } as usize;
+                        let mode = if compiled.frame_mode { "frame" } else { "ssa" };
+                        let _ = writeln!(
+                            map,
+                            "{:x} {:x} js:{mode}:{} {}",
+                            func as usize,
+                            compiled.code_len,
+                            info.len,
+                            String::from_utf8_lossy(&name[..len.min(name.len())]),
+                        );
+                    }
                     Some(entry as *const CompiledEntry)
                 }
                 Err(_) => {
-                    unsafe { sys::QJS_JitSetBytecodeData(bc, JIT_REJECTED) };
-                    self.stats.rejected_functions += 1;
+                    self.reject(bc, info.len);
                     None
                 }
             }
@@ -386,6 +493,18 @@ mod engine {
         taken
     }
 
+    /// Returns what compiling has cost `rt` so far, if the JIT is initialized on it.
+    ///
+    /// # Safety
+    /// `rt` must be a valid, live `*mut JSRuntime` pointer.
+    pub unsafe fn compile_stats_raw(rt: *mut sys::JSRuntime) -> Option<JitCompileStats> {
+        let existing = unsafe { sys::QJS_GetJitOpaque(rt) };
+        if existing.is_null() {
+            return None;
+        }
+        Some(unsafe { &*(existing as *const JitEngine) }.compile_stats)
+    }
+
     /// Returns a snapshot of JIT statistics for `rt`, if initialized.
     ///
     /// # Safety
@@ -431,6 +550,10 @@ mod engine {
     ) -> usize {
         0
     }
+
+    pub unsafe fn compile_stats_raw(_rt: *mut sys::JSRuntime) -> Option<JitCompileStats> {
+        None
+    }
 }
 
-pub use engine::{compile_pending_raw, init_raw, set_enabled_raw, stats_raw};
+pub use engine::{compile_pending_raw, compile_stats_raw, init_raw, set_enabled_raw, stats_raw};

@@ -122,6 +122,46 @@ void QJS_JitGetBytecodeInfo(const void *bc, QJSJitBytecodeInfo *out)
     out->realm = b->realm;
 }
 
+/* Whether a global (kind 0, by atom), a closure variable (1) or a local (2) has the function's
+   own name: a call through one of them can be a call to the function itself. */
+int QJS_JitNamesSelf(const void *bc, int kind, uint32_t value)
+{
+    const JSFunctionBytecode *b = bc;
+    JSAtom name = b->func_name, other = JS_ATOM_NULL;
+    if (name == JS_ATOM_NULL || name == JS_ATOM_empty_string)
+        return 0;
+    switch (kind) {
+    case 0:
+        other = (JSAtom)value;
+        break;
+    case 1:
+        if (b->closure_var && value < (uint32_t)b->closure_var_count)
+            other = b->closure_var[value].var_name;
+        break;
+    case 2:
+        if (b->vardefs && value < (uint32_t)b->var_count)
+            other = b->vardefs[b->arg_count + value].var_name;
+        break;
+    }
+    return other == name;
+}
+
+/* Writes "name file:line" for a profiler's symbol map; returns the length written. */
+uint32_t QJS_JitDescribeBytecode(JSContext *ctx, const void *bc, char *buf, uint32_t size)
+{
+    const JSFunctionBytecode *b = (const JSFunctionBytecode *)bc;
+    char name[64], file[96];
+    int n;
+    if (size == 0)
+        return 0;
+    JS_AtomGetStr(ctx, name, sizeof(name), b->func_name);
+    JS_AtomGetStr(ctx, file, sizeof(file), b->filename);
+    n = snprintf(buf, size, "%s %s:%d", name[0] ? name : "<anonymous>", file, b->line_num);
+    if (n < 0)
+        n = 0;
+    return (uint32_t)n < size ? (uint32_t)n : size - 1;
+}
+
 void *QJS_JitGetBytecodeData(const void *bc)
 {
     const JSFunctionBytecode *b = (const JSFunctionBytecode *)bc;
@@ -160,17 +200,157 @@ typedef struct QJSJitFrame {
     JSValue new_target;
 } QJSJitFrame;
 
+void QJS_JitGetLayout(QJSJitLayout *out)
+{
+    JSObject dummy_obj;
+    uint8_t *raw_obj = (uint8_t *)&dummy_obj;
+    uint32_t flags_off = (uint32_t)sizeof(JSGCObjectHeader);
+    JSShapeProperty dummy_prs;
+    uint32_t w_get = 0, w_put_mask = 0, w_put_val = 0;
+
+    memset(out, 0, sizeof(*out));
+    memset(&dummy_obj, 0, sizeof(dummy_obj));
+    dummy_obj.is_exotic = 1;
+    out->obj_is_exotic_mask = raw_obj[flags_off];
+
+    memset(&dummy_obj, 0, sizeof(dummy_obj));
+    dummy_obj.fast_array = 1;
+    out->obj_fast_array_mask = raw_obj[flags_off];
+
+    memset(&dummy_prs, 0, sizeof(dummy_prs));
+    dummy_prs.flags = JS_PROP_TMASK;
+    memcpy(&w_get, &dummy_prs, sizeof(uint32_t));
+
+    memset(&dummy_prs, 0, sizeof(dummy_prs));
+    dummy_prs.flags = JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH;
+    memcpy(&w_put_mask, &dummy_prs, sizeof(uint32_t));
+
+    memset(&dummy_prs, 0, sizeof(dummy_prs));
+    dummy_prs.flags = JS_PROP_WRITABLE;
+    memcpy(&w_put_val, &dummy_prs, sizeof(uint32_t));
+
+    out->obj_class_id_off = (uint32_t)offsetof(JSObject, class_id);
+    out->obj_flags_off = flags_off;
+    out->class_id_array = (uint16_t)JS_CLASS_ARRAY;
+    out->class_id_bytecode_func = (uint16_t)JS_CLASS_BYTECODE_FUNCTION;
+    out->class_id_uint8c_array = (uint16_t)JS_CLASS_UINT8C_ARRAY;
+    out->class_id_int8_array = (uint16_t)JS_CLASS_INT8_ARRAY;
+    out->class_id_uint8_array = (uint16_t)JS_CLASS_UINT8_ARRAY;
+    out->class_id_int32_array = (uint16_t)JS_CLASS_INT32_ARRAY;
+    out->class_id_float64_array = (uint16_t)JS_CLASS_FLOAT64_ARRAY;
+    out->obj_shape_off = (uint32_t)offsetof(JSObject, shape);
+    out->obj_prop_off = (uint32_t)offsetof(JSObject, prop);
+    out->obj_array_values_off = (uint32_t)offsetof(JSObject, u.array.u.values);
+    out->obj_array_count_off = (uint32_t)offsetof(JSObject, u.array.count);
+    out->obj_typed_array_off = (uint32_t)offsetof(JSObject, u.typed_array);
+    out->ta_buffer_off = (uint32_t)offsetof(JSTypedArray, buffer);
+    out->obj_array_buffer_off = (uint32_t)offsetof(JSObject, u.array_buffer);
+    out->abuf_immutable_off = (uint32_t)offsetof(JSArrayBuffer, immutable);
+    out->shape_prop_hash_mask_off = (uint32_t)offsetof(JSShape, prop_hash_mask);
+    out->shape_prop_count_off = (uint32_t)offsetof(JSShape, prop_count);
+    out->shape_proto_off = (uint32_t)offsetof(JSShape, proto);
+    out->shape_hash_table_off = (uint32_t)offsetof(JSShape, hash_table);
+    out->shape_prop_flags_mask_get = w_get;
+    out->shape_prop_flags_mask_put = w_put_mask;
+    out->shape_prop_flags_val_put = w_put_val;
+    out->cache_shape_off = (uint32_t)offsetof(QJSJitPropCache, shape);
+    out->cache_idx_off = (uint32_t)offsetof(QJSJitPropCache, idx);
+    out->cache_var_prop_count_off = (uint32_t)offsetof(QJSJitPropCache, var_prop_count);
+    out->cache_kind_off = (uint32_t)offsetof(QJSJitPropCache, kind);
+    out->ctx_rt_off = (uint32_t)offsetof(JSContext, rt);
+#ifdef JS_NAN_BOXING
+    /* JSValue is a bare uint64_t here; QJS_JitCheckValueLayout rejects the JIT anyway. */
+    out->ctx_global_obj_off = (uint32_t)offsetof(JSContext, global_obj);
+    out->ctx_global_var_obj_off = (uint32_t)offsetof(JSContext, global_var_obj);
+#else
+    out->ctx_global_obj_off =
+        (uint32_t)(offsetof(JSContext, global_obj) + offsetof(JSValue, u));
+    out->ctx_global_var_obj_off =
+        (uint32_t)(offsetof(JSContext, global_var_obj) + offsetof(JSValue, u));
+#endif
+    out->rt_current_sf_off = (uint32_t)offsetof(JSRuntime, current_stack_frame);
+    out->rt_jit_enabled_off = (uint32_t)offsetof(JSRuntime, jit_enabled);
+    out->rt_jit_direct_calls_off = (uint32_t)offsetof(JSRuntime, jit_direct_calls);
+    out->jf_size = (uint32_t)sizeof(QJSJitFrame);
+    out->sf_prev_frame_off = (uint32_t)offsetof(JSStackFrame, prev_frame);
+    out->sf_cur_func_off = (uint32_t)offsetof(JSStackFrame, cur_func);
+    out->sf_arg_buf_off = (uint32_t)offsetof(JSStackFrame, arg_buf);
+    out->sf_var_buf_off = (uint32_t)offsetof(JSStackFrame, var_buf);
+    out->sf_var_refs_off = (uint32_t)offsetof(JSStackFrame, var_refs);
+    out->sf_cur_pc_off = (uint32_t)offsetof(JSStackFrame, cur_pc);
+    out->sf_var_ref_count_off = (uint32_t)offsetof(JSStackFrame, var_ref_count);
+    out->sf_arg_count_off = (uint32_t)offsetof(JSStackFrame, arg_count);
+    out->sf_is_strict_mode_off = (uint32_t)offsetof(JSStackFrame, is_strict_mode);
+    out->sf_is_constructor_off = (uint32_t)offsetof(JSStackFrame, is_constructor);
+    out->sf_cur_sp_off = (uint32_t)offsetof(JSStackFrame, cur_sp);
+    out->sf_cur_gc_obj_off = (uint32_t)offsetof(JSStackFrame, cur_gc_obj);
+    out->jf_new_target_off = (uint32_t)offsetof(QJSJitFrame, new_target);
+}
+
+void QJS_JitInspectConst(const JSValue *cpool, uint32_t idx, uint64_t *u_out, int64_t *tag_out)
+{
+#ifdef JS_NAN_BOXING
+    /* Unreachable: the JIT never compiles on NaN-boxing (32-bit) builds. */
+    (void)cpool;
+    (void)idx;
+    *u_out = 0;
+    *tag_out = JS_TAG_UNDEFINED;
+#else
+    JSValue v = cpool[idx];
+    int64_t tag = v.tag;
+    uint64_t u = 0;
+    if (tag == JS_TAG_FLOAT64) {
+        double d = JS_VALUE_GET_FLOAT64(v);
+        memcpy(&u, &d, sizeof(uint64_t));
+    } else if (tag < 0) {
+        u = (uint64_t)(uintptr_t)JS_VALUE_GET_PTR(v);
+    } else if (tag == JS_TAG_INT || tag == JS_TAG_BOOL || tag == JS_TAG_CATCH_OFFSET ||
+               tag == JS_TAG_SHORT_BIG_INT) {
+        u = (uint64_t)(uint32_t)JS_VALUE_GET_INT(v);
+    }
+    *u_out = u;
+    *tag_out = tag;
+#endif
+}
+
 int QJS_JitCheckValueLayout(void)
 {
 #ifdef JS_NAN_BOXING
     return 0;
 #else
+    QJSJitLayout l;
+    QJS_JitGetLayout(&l);
     return sizeof(JSValue) == 16 &&
            offsetof(JSValue, u) == 0 &&
            offsetof(JSValue, tag) == 8 &&
            offsetof(JSStackFrame, prev_frame) == 0 &&
+           /* A compiled self-call writes the frame field by field; a field added to
+              JSStackFrame would be left uninitialised, so pin the whole layout. */
+           sizeof(JSStackFrame) == 80 &&
+           offsetof(JSStackFrame, is_constructor) == 61 &&
+           offsetof(JSStackFrame, cur_sp) == 64 &&
+           offsetof(JSStackFrame, cur_gc_obj) == 72 &&
            sizeof(QJSJitFrame) >= 8 &&
-           (sizeof(QJSJitFrame) % 8) == 0;
+           (sizeof(QJSJitFrame) % 8) == 0 &&
+           sizeof(JSShapeProperty) == 8 &&
+           offsetof(JSShapeProperty, atom) == 4 &&
+           sizeof(JSProperty) == 16 &&
+           offsetof(JSProperty, u.value) == 0 &&
+           sizeof(((JSObject *)0)->class_id) == 2 &&
+           sizeof(((JSObject *)0)->u.array.count) == 4 &&
+           sizeof(((JSShape *)0)->prop_count) == 4 &&
+           sizeof(((JSShape *)0)->prop_hash_mask) == 4 &&
+           sizeof(((QJSJitPropCache *)0)->var_prop_count) == 4 &&
+           sizeof(((JSStackFrame *)0)->is_strict_mode) == 1 &&
+           sizeof(((JSStackFrame *)0)->is_constructor) == 1 &&
+           sizeof(((JSArrayBuffer *)0)->immutable) == 1 &&
+           l.obj_is_exotic_mask != 0 &&
+           l.obj_fast_array_mask != 0 &&
+           (l.obj_is_exotic_mask & l.obj_fast_array_mask) == 0 &&
+           l.shape_prop_flags_mask_get != 0 &&
+           l.shape_prop_flags_val_put != 0 &&
+           (l.shape_prop_flags_mask_put & l.shape_prop_flags_val_put) ==
+               l.shape_prop_flags_val_put;
 #endif
 }
 
@@ -262,6 +442,29 @@ int QJS_JitInvoke(
     );
 }
 
+int QJS_JitInvokeDirect(
+    JSContext *caller_ctx,
+    const void *bc,
+    const JSValue *func_obj,
+    const JSValue *this_obj,
+    const JSValue *new_target,
+    int argc,
+    const JSValue *argv,
+    JSValue *ret_out
+)
+{
+    const JSFunctionBytecode *b = (const JSFunctionBytecode *)bc;
+    JSRuntime *rt = caller_ctx->rt;
+    JSContext *exec_ctx = b->realm ? b->realm : caller_ctx;
+    rt->jit_direct_calls++;
+    if (likely(jit_invoke_impl(exec_ctx, b->jit_entry, b, func_obj, this_obj, new_target, argc,
+                               argv, ret_out) == 0)) {
+        return 1;
+    }
+    rt->jit_direct_calls--;
+    return 0;
+}
+
 int QJS_JitPollInterrupts(JSContext *ctx)
 {
     return js_poll_interrupts(ctx);
@@ -304,7 +507,7 @@ int QJS_JitBoxThis(JSContext *ctx, const JSValue *this_obj, JSValue *out)
     JSValue v = *this_obj;
     uint32_t tag = JS_VALUE_GET_TAG(v);
     JSValue val;
-    if (tag == JS_TAG_OBJECT) {
+    if ((int32_t)tag == JS_TAG_OBJECT) {
         val = JS_DupValue(ctx, v);
     } else if (tag == JS_TAG_NULL || tag == JS_TAG_UNDEFINED) {
         val = JS_DupValue(ctx, ctx->global_obj);
@@ -718,7 +921,7 @@ int QJS_JitOp(
     case OP_typeof_is_undefined:
     case OP_typeof_is_function: {
         JSAtom want = opcode == OP_typeof_is_undefined ? JS_ATOM_undefined : JS_ATOM_function;
-        bool is = js_operator_typeof(ctx, sp[-1]) == want;
+        bool is = (JSAtom)js_operator_typeof(ctx, sp[-1]) == want;
         JS_FreeValue(ctx, sp[-1]);
         sp[-1] = js_bool(is);
         break;
@@ -1281,7 +1484,7 @@ void QJS_JitMarkCaches(JSRuntime *rt, void *bc, JS_MarkFunc *mark_func)
    does. */
 #define JIT_CACHE_MAX_FILLS 16
 
-enum { JIT_CACHE_EMPTY, JIT_CACHE_OWN, JIT_CACHE_PROTO };
+enum { JIT_CACHE_EMPTY, JIT_CACHE_OWN, JIT_CACHE_PROTO, JIT_CACHE_GLOBAL_VAR, JIT_CACHE_GLOBAL_OBJ };
 
 static void jit_cache_set(JSRuntime *rt, QJSJitPropCache *cache, int kind, JSShape *sh,
                           uint32_t idx)
@@ -1335,7 +1538,7 @@ static int jit_get_field_cached(JSContext *ctx, const JSValue *obj, uint32_t ato
         JSShapeProperty *prs;
         JSObject *o;
         if (likely(cache->kind == JIT_CACHE_OWN)) {
-            if (likely(jit_slot_is(p, cache->idx, (JSAtom)atom))) {
+            if (likely(sh == cache->shape || jit_slot_is(p, cache->idx, (JSAtom)atom))) {
                 *out = js_dup(p->prop[cache->idx].u.value);
                 return 0;
             }
@@ -1352,10 +1555,23 @@ static int jit_get_field_cached(JSContext *ctx, const JSValue *obj, uint32_t ato
             if (prs) {
                 if (unlikely(prs->flags & JS_PROP_TMASK))
                     goto generic;
-                if (o == p)
-                    jit_cache_set(ctx->rt, cache, JIT_CACHE_OWN, NULL, (uint32_t)(pr - p->prop));
-                else if (o == sh->proto && sh->is_hashed)
+                if (o == p) {
+                    uint32_t slot_idx = (uint32_t)(pr - p->prop);
+                    JSShape *pinned_sh = sh->is_hashed ? sh : NULL;
+                    if (cache->kind != JIT_CACHE_OWN || cache->idx != slot_idx ||
+                        cache->shape != pinned_sh) {
+                        /* If switching between two different hashed shapes that share the same
+                           slot index, drop the monomorphic shape pointer so the slot guard handles
+                           polymorphic shapes inline without churning the cache. */
+                        if (cache->kind == JIT_CACHE_OWN && cache->idx == slot_idx &&
+                            cache->shape != NULL) {
+                            pinned_sh = NULL;
+                        }
+                        jit_cache_set(ctx->rt, cache, JIT_CACHE_OWN, pinned_sh, slot_idx);
+                    }
+                } else if (o == sh->proto && sh->is_hashed) {
                     jit_cache_set(ctx->rt, cache, JIT_CACHE_PROTO, sh, (uint32_t)(pr - o->prop));
+                }
                 *out = js_dup(pr->u.value);
                 return 0;
             }
@@ -1384,6 +1600,48 @@ static int jit_put_field(JSContext *ctx, const JSValue *obj, uint32_t atom, cons
         JS_PROP_THROW_STRICT
     );
     return ret < 0 ? 1 : 0;
+}
+
+static int jit_put_field_cached(JSContext *ctx, const JSValue *obj, uint32_t atom,
+                                const JSValue *val, QJSJitPropCache *cache)
+{
+    if (likely(JS_VALUE_GET_TAG(*obj) == JS_TAG_OBJECT &&
+               !__JS_AtomIsTaggedInt((JSAtom)atom))) {
+        JSObject *p = JS_VALUE_GET_OBJ(*obj);
+        JSShape *sh = p->shape;
+        if (likely(cache->kind == JIT_CACHE_OWN)) {
+            if (likely(sh == cache->shape)) {
+                set_value(ctx, &p->prop[cache->idx].u.value, JS_DupValue(ctx, *val));
+                return 0;
+            }
+            if (cache->idx < (uint32_t)sh->prop_count) {
+                JSShapeProperty *cprs = &get_shape_prop(sh)[cache->idx];
+                if (likely(cprs->atom == (JSAtom)atom &&
+                           (cprs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) ==
+                               JS_PROP_WRITABLE)) {
+                    if (cache->shape != NULL) {
+                        jit_cache_set(ctx->rt, cache, JIT_CACHE_OWN, NULL, cache->idx);
+                    }
+                    set_value(ctx, &p->prop[cache->idx].u.value, JS_DupValue(ctx, *val));
+                    return 0;
+                }
+            }
+        }
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, p, (JSAtom)atom);
+        if (prs && likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) ==
+                          JS_PROP_WRITABLE)) {
+            uint32_t slot_idx = (uint32_t)(pr - p->prop);
+            JSShape *pinned_sh = sh->is_hashed ? sh : NULL;
+            if (cache->kind == JIT_CACHE_OWN && cache->idx == slot_idx && cache->shape != NULL) {
+                pinned_sh = NULL;
+            }
+            jit_cache_set(ctx->rt, cache, JIT_CACHE_OWN, pinned_sh, slot_idx);
+            set_value(ctx, &pr->u.value, JS_DupValue(ctx, *val));
+            return 0;
+        }
+    }
+    return jit_put_field(ctx, obj, atom, val);
 }
 
 static int jit_get_array_el(JSContext *ctx, const JSValue *obj, const JSValue *idx, JSValue *out)
@@ -1416,9 +1674,64 @@ static int jit_put_array_el(JSContext *ctx, const JSValue *obj, const JSValue *i
                JS_VALUE_GET_TAG(*idx) == JS_TAG_INT)) {
         JSObject *p = JS_VALUE_GET_OBJ(*obj);
         int32_t i = JS_VALUE_GET_INT(*idx);
-        if (likely(i >= 0 && p->class_id == JS_CLASS_ARRAY && (uint32_t)i < (uint32_t)p->u.array.count)) {
-            set_value(ctx, &p->u.array.u.values[i], JS_DupValue(ctx, *val));
-            return 0;
+        if (likely(i >= 0 && (uint32_t)i < (uint32_t)p->u.array.count)) {
+            if (likely(p->class_id == JS_CLASS_ARRAY)) {
+                set_value(ctx, &p->u.array.u.values[i], JS_DupValue(ctx, *val));
+                return 0;
+            }
+            int vtag = JS_VALUE_GET_TAG(*val);
+            if ((vtag == JS_TAG_INT || vtag == JS_TAG_FLOAT64) &&
+                p->class_id >= JS_CLASS_UINT8C_ARRAY && p->class_id <= JS_CLASS_FLOAT64_ARRAY &&
+                p->class_id != JS_CLASS_BIG_INT64_ARRAY &&
+                p->class_id != JS_CLASS_BIG_UINT64_ARRAY &&
+                !typed_array_is_immutable(p)) {
+                switch (p->class_id) {
+                case JS_CLASS_INT8_ARRAY:
+                case JS_CLASS_UINT8_ARRAY:
+                    if (vtag == JS_TAG_INT) {
+                        p->u.array.u.uint8_ptr[i] = (uint8_t)JS_VALUE_GET_INT(*val);
+                        return 0;
+                    }
+                    break;
+                case JS_CLASS_UINT8C_ARRAY:
+                    if (vtag == JS_TAG_INT) {
+                        int32_t c = JS_VALUE_GET_INT(*val);
+                        p->u.array.u.uint8_ptr[i] = (uint8_t)(c < 0 ? 0 : (c > 255 ? 255 : c));
+                        return 0;
+                    }
+                    break;
+                case JS_CLASS_INT16_ARRAY:
+                case JS_CLASS_UINT16_ARRAY:
+                    if (vtag == JS_TAG_INT) {
+                        p->u.array.u.uint16_ptr[i] = (uint16_t)JS_VALUE_GET_INT(*val);
+                        return 0;
+                    }
+                    break;
+                case JS_CLASS_INT32_ARRAY:
+                case JS_CLASS_UINT32_ARRAY:
+                    if (vtag == JS_TAG_INT) {
+                        p->u.array.u.uint32_ptr[i] = (uint32_t)JS_VALUE_GET_INT(*val);
+                        return 0;
+                    }
+                    break;
+                case JS_CLASS_FLOAT32_ARRAY: {
+                    double d = vtag == JS_TAG_INT
+                        ? (double)JS_VALUE_GET_INT(*val)
+                        : JS_VALUE_GET_FLOAT64(*val);
+                    p->u.array.u.float_ptr[i] = (float)d;
+                    return 0;
+                }
+                case JS_CLASS_FLOAT64_ARRAY: {
+                    double d = vtag == JS_TAG_INT
+                        ? (double)JS_VALUE_GET_INT(*val)
+                        : JS_VALUE_GET_FLOAT64(*val);
+                    p->u.array.u.double_ptr[i] = d;
+                    return 0;
+                }
+                default:
+                    break;
+                }
+            }
         }
     }
     ret = JS_SetPropertyValue(
@@ -1516,6 +1829,62 @@ int QJS_JitPutField(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *val)
     JS_FreeValue(ctx, v);
     JS_FreeValue(ctx, o);
     return r;
+}
+
+int QJS_JitPutFieldCached(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *val,
+                          QJSJitPropCache *cache)
+{
+    int r = jit_put_field_cached(ctx, obj, atom, val, cache);
+    JSValue o = *obj, v = *val;
+    *obj = JS_UNDEFINED;
+    *val = JS_UNDEFINED;
+    JS_FreeValue(ctx, v);
+    JS_FreeValue(ctx, o);
+    return r;
+}
+
+int QJS_JitGetVarCached(JSContext *ctx, uint32_t atom, JSValue *out, QJSJitPropCache *cache,
+                        int throw_ref_error)
+{
+    JSObject *p_var = JS_VALUE_GET_OBJ(ctx->global_var_obj);
+    JSProperty *pr;
+    JSShapeProperty *prs = find_own_property(&pr, p_var, (JSAtom)atom);
+    if (prs) {
+        if (unlikely(prs->flags & JS_PROP_TMASK))
+            goto generic;
+        if (unlikely(JS_IsUninitialized(pr->u.value))) {
+            *out = JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
+            return 1;
+        }
+        /* p_var->shape is unhashed (add_property asserts ref_count == 1), so never dup it. */
+        uint32_t slot_idx = (uint32_t)(pr - p_var->prop);
+        if (cache->kind != JIT_CACHE_GLOBAL_VAR || cache->idx != slot_idx) {
+            jit_cache_set(ctx->rt, cache, JIT_CACHE_GLOBAL_VAR, NULL, slot_idx);
+        }
+        *out = js_dup(pr->u.value);
+        return 0;
+    }
+
+    if (likely(!__JS_AtomIsTaggedInt((JSAtom)atom))) {
+        JSObject *p_glob = JS_VALUE_GET_OBJ(ctx->global_obj);
+        prs = find_own_property(&pr, p_glob, (JSAtom)atom);
+        if (prs && likely(!(prs->flags & JS_PROP_TMASK) && !p_glob->is_exotic)) {
+            uint32_t slot_idx = (uint32_t)(pr - p_glob->prop);
+            uint32_t var_cnt = (uint32_t)p_var->shape->prop_count;
+            if (cache->kind == JIT_CACHE_GLOBAL_OBJ && cache->idx == slot_idx) {
+                cache->var_prop_count = var_cnt;
+            } else if (cache->fills < JIT_CACHE_MAX_FILLS) {
+                jit_cache_set(ctx->rt, cache, JIT_CACHE_GLOBAL_OBJ, NULL, slot_idx);
+                cache->var_prop_count = var_cnt;
+            }
+            *out = js_dup(pr->u.value);
+            return 0;
+        }
+    }
+
+generic:
+    *out = JS_GetGlobalVar(ctx, (JSAtom)atom, throw_ref_error != 0);
+    return JS_IsException(*out) ? 1 : 0;
 }
 
 int QJS_JitPutArrayEl(JSContext *ctx, JSValue *obj, JSValue *idx, JSValue *val)

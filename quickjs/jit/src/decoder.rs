@@ -412,6 +412,12 @@ pub struct DecodedFunction {
     pub var_ref_count: u16,
     /// Whether the running frame must point at the compiled slots (`QJS_JitBindFrame`).
     pub binds_frame: bool,
+    /// Whether any instruction writes to formal arguments (`PutArg` / `SetArg`).
+    pub mutates_args: bool,
+    /// Whether any instruction dispatches via `QJS_JitOp` (`Op::Generic`).
+    pub has_generic_op: bool,
+    /// Operand stack depth upon entry to each reachable basic block (`start_pc -> stack_before`).
+    pub block_depths: HashMap<usize, u16>,
     pub arg_count: u16,
     pub var_count: u16,
     pub stack_size: u16,
@@ -1090,8 +1096,23 @@ pub fn decode_bytecode(
         || insns.iter().any(|insn| {
             matches!(insn.op, Op::Generic { opcode, a, .. }
                 if opcode as u32 == sys::QJSJitOp_QJS_OP_put_loc_check_init as u32
+                    || opcode as u32 == sys::QJSJitOp_QJS_OP_close_loc as u32
                     || (opcode as u32 == sys::QJSJitOp_QJS_OP_special_object as u32 && a == 1))
         });
+    let mutates_args = insns
+        .iter()
+        .any(|insn| matches!(insn.op, Op::PutArg(_) | Op::SetArg(_)));
+    let has_generic_op = insns
+        .iter()
+        .any(|insn| matches!(insn.op, Op::Generic { .. }));
+    let mut block_depths = HashMap::with_capacity(block_starts.len());
+    for &start_pc in &block_starts {
+        if let Some(&idx) = pc_to_idx.get(&start_pc)
+            && let Some((d, _)) = &depths[idx]
+        {
+            block_depths.insert(start_pc, *d);
+        }
+    }
     Ok(DecodedFunction {
         insns,
         block_starts,
@@ -1100,6 +1121,9 @@ pub fn decode_bytecode(
         unwinds,
         var_ref_count: info.var_ref_count,
         binds_frame,
+        mutates_args,
+        has_generic_op,
+        block_depths,
         arg_count: info.arg_count,
         var_count: info.var_count,
         stack_size: info.stack_size,

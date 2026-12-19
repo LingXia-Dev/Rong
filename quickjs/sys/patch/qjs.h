@@ -138,6 +138,63 @@ typedef int (*QJSJitNativeFn)(
     JSValue *ret_out
 );
 
+/*
+ * Runtime-verified QuickJS internal field offsets and bitfield masks used by
+ * Cranelift inline IC, fast-array, and self-recursion lowering.
+ */
+typedef struct QJSJitLayout {
+    uint32_t obj_class_id_off;
+    uint32_t obj_flags_off;
+    uint8_t obj_is_exotic_mask;
+    uint8_t obj_fast_array_mask;
+    uint16_t class_id_array;
+    uint16_t class_id_bytecode_func;
+    uint16_t class_id_uint8c_array;
+    uint16_t class_id_int8_array;
+    uint16_t class_id_uint8_array;
+    uint16_t class_id_int32_array;
+    uint16_t class_id_float64_array;
+    uint32_t obj_shape_off;
+    uint32_t obj_prop_off;
+    uint32_t obj_array_values_off;
+    uint32_t obj_array_count_off;
+    uint32_t obj_typed_array_off;
+    uint32_t ta_buffer_off;
+    uint32_t obj_array_buffer_off;
+    uint32_t abuf_immutable_off;
+    uint32_t shape_prop_hash_mask_off;
+    uint32_t shape_prop_count_off;
+    uint32_t shape_proto_off;
+    uint32_t shape_hash_table_off;
+    uint32_t shape_prop_flags_mask_get;
+    uint32_t shape_prop_flags_mask_put;
+    uint32_t shape_prop_flags_val_put;
+    uint32_t cache_shape_off;
+    uint32_t cache_idx_off;
+    uint32_t cache_var_prop_count_off;
+    uint32_t cache_kind_off;
+    uint32_t ctx_rt_off;
+    uint32_t ctx_global_obj_off;
+    uint32_t ctx_global_var_obj_off;
+    uint32_t rt_current_sf_off;
+    uint32_t rt_jit_enabled_off;
+    uint32_t rt_jit_direct_calls_off;
+    uint32_t jf_size;
+    uint32_t sf_prev_frame_off;
+    uint32_t sf_cur_func_off;
+    uint32_t sf_arg_buf_off;
+    uint32_t sf_var_buf_off;
+    uint32_t sf_var_refs_off;
+    uint32_t sf_cur_pc_off;
+    uint32_t sf_var_ref_count_off;
+    uint32_t sf_arg_count_off;
+    uint32_t sf_is_strict_mode_off;
+    uint32_t sf_is_constructor_off;
+    uint32_t sf_cur_sp_off;
+    uint32_t sf_cur_gc_obj_off;
+    uint32_t jf_new_target_off;
+} QJSJitLayout;
+
 void QJS_SetJitHooks(
     JSRuntime *rt,
     void *opaque,
@@ -151,6 +208,10 @@ uint64_t QJS_JitGetDirectCalls(JSRuntime *rt);
 const uintptr_t *QJS_JitStackLimitPtr(JSRuntime *rt);
 
 void QJS_JitGetBytecodeInfo(const void *bc, QJSJitBytecodeInfo *out);
+int QJS_JitNamesSelf(const void *bc, int kind, uint32_t value);
+uint32_t QJS_JitDescribeBytecode(JSContext *ctx, const void *bc, char *buf, uint32_t size);
+void QJS_JitGetLayout(QJSJitLayout *out);
+void QJS_JitInspectConst(const JSValue *cpool, uint32_t idx, uint64_t *u_out, int64_t *tag_out);
 void *QJS_JitGetBytecodeData(const void *bc);
 void QJS_JitSetBytecodeData(void *bc, void *data);
 void QJS_JitSetBytecodeEntry(void *bc, QJSJitNativeFn fn);
@@ -171,6 +232,16 @@ int QJS_JitInvoke(
     const JSValue *argv,
     JSValue *ret_out
 );
+int QJS_JitInvokeDirect(
+    JSContext *caller_ctx,
+    const void *bc,
+    const JSValue *func_obj,
+    const JSValue *this_obj,
+    const JSValue *new_target,
+    int argc,
+    const JSValue *argv,
+    JSValue *ret_out
+);
 
 int QJS_JitPollInterrupts(JSContext *ctx);
 int QJS_JitCheckStack(JSContext *ctx, size_t frame_bytes);
@@ -178,12 +249,13 @@ void QJS_JitFreeLast(JSContext *ctx, const JSValue *v);
 int32_t QJS_JitRefCountOffset(void);
 
 /*
- * A property read site's cache: the slot the property was found in, on the receiver itself or,
- * with the receiver's shared shape held, on its prototype.
+ * A property read/write site's cache: the slot the property was found in, on the receiver itself
+ * or, with the receiver's shared shape held, on its prototype.
  */
 typedef struct QJSJitPropCache {
     void *shape;
     uint32_t idx;
+    uint32_t var_prop_count;
     uint16_t fills;
     uint8_t kind;
 } QJSJitPropCache;
@@ -192,6 +264,10 @@ void QJS_JitFreeCaches(JSRuntime *rt, void *bc);
 void QJS_JitMarkCaches(JSRuntime *rt, void *bc, JS_MarkFunc *mark_func);
 int QJS_JitGetFieldCached(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *out,
                           QJSJitPropCache *cache);
+int QJS_JitPutFieldCached(JSContext *ctx, JSValue *obj, uint32_t atom, JSValue *val,
+                          QJSJitPropCache *cache);
+int QJS_JitGetVarCached(JSContext *ctx, uint32_t atom, JSValue *out, QJSJitPropCache *cache,
+                        int throw_ref_error);
 int QJS_JitToBool(JSContext *ctx, JSValue *v);
 int QJS_JitBoxThis(JSContext *ctx, const JSValue *this_obj, JSValue *out);
 void QJS_JitThrowUninitialized(JSContext *ctx, uint32_t idx);

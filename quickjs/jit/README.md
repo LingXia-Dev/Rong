@@ -11,9 +11,10 @@ This crate is internal to `rong_quickjs`. Enable the `quickjs-jit` feature on
   `#ifdef CONFIG_RONG_JIT` hooks into the build-time merged `quickjs.c` when the
   `jit` feature is enabled. The vendored `quickjs-ng` submodule is untouched.
 - **Hot-function compilation**: Normal JS bytecode functions are profiled on
-  entry and compiled with Cranelift once their call count reaches
+  entry and compiled with Cranelift once their hotness reaches
   `JitConfig::hot_threshold` (1000 by default: a compile costs about as much as
-  thousands of interpreted runs of the same function).
+  thousands of interpreted runs of the same function). Each call counts one, and
+  so do every 16 loop iterations the interpreter runs in the function.
 - **Interpreter fallback**: Generators, `async` functions, `with` scopes, direct
   `eval` and `using` declarations stay in QuickJS's interpreter, as do frames
   exceeding 512 slots; `tests/coverage.rs` lists every opcode and why. Such a

@@ -993,3 +993,1070 @@ fn differential_strict_equality_conversions_and_argument_writes() {
     "#;
     assert_jit_matches_interpreter("strict_equality", script);
 }
+
+#[test]
+fn differential_to_int32_float_bitwise_and_div_demotion() {
+    let script = r#"
+        function fmt(v) {
+            if (Object.is(v, -0)) return "-0";
+            if (Number.isNaN(v)) return "NaN";
+            return String(v);
+        }
+        function bitSuite(a, b) {
+            return [
+                a & b,
+                a | b,
+                a ^ b,
+                ~a,
+                a << b,
+                a >> b,
+                fmt(a >>> b),
+                fmt((a / b) | 0),
+                fmt(a / b),
+            ];
+        }
+        function typedFloatOps(x, i) {
+            const f = x + 0.25;
+            return [
+                fmt(f + i),
+                fmt(i - f),
+                fmt(f * i),
+                fmt(f / (i || 1)),
+                (f * 1103.5) ^ (f >> 2),
+                fmt((f * -3.5) >>> 1),
+                ~f,
+                f < i,
+                f <= i,
+                f > i,
+                f >= i,
+                f === i,
+                f !== i,
+            ];
+        }
+        const vals = [
+            0, -0, 0.5, -0.5, 0.9, -0.9, -3.9, 1, -1, 31, 32, -32,
+            2147483647, 2147483647.9, 2147483648.0, -2147483648.0, -2147483649.7,
+            4294967295.9, 4294967296.0, -4294967296.0,
+            1.1e12, -1.1e12,
+            2 ** 52 + 13, -(2 ** 52 + 13),
+            2 ** 63 - 1024, 2 ** 63, 2 ** 63 + 2 ** 31, -(2 ** 63 + 2 ** 30),
+            2 ** 83 + 2 ** 31, -(2 ** 83 + 2 ** 31),
+            2 ** 84, -(2 ** 84), 2 ** 85, -(2 ** 85),
+            Number.MAX_VALUE, -Number.MAX_VALUE, Number.MIN_VALUE,
+            Infinity, -Infinity, NaN
+        ];
+        const shifts = [0, 1, 7, 31, 32, -1, 1.9, 2 ** 64 + 3, NaN, Infinity];
+        const out = [];
+        for (let r = 0; r < 3; r++) {
+            for (const a of vals) {
+                for (const b of shifts) {
+                    out.push(bitSuite(a, b));
+                }
+                out.push(typedFloatOps(a, (r * 7) - 3));
+            }
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("to_int32_float_bitwise_and_div_demotion", script);
+}
+
+#[test]
+fn differential_global_var_ic_transitions_and_shadowing() {
+    let script = r#"
+        globalThis.gProp = "init_0";
+        globalThis.gShadow = "from_global_obj";
+        let topLex = 100;
+        const topConst = { tag: "const_obj" };
+
+        function readGProp() { return gProp; }
+        function typeofGProp() { return typeof gProp; }
+        function readGShadow() { return gShadow; }
+        function readTopLex() { return [topLex, topConst.tag]; }
+
+        const out = [];
+        for (let i = 0; i < 5; i++) {
+            globalThis.gProp = "val_" + i;
+            topLex += i;
+            out.push(readGProp(), typeofGProp(), readGShadow(), readTopLex());
+        }
+
+        // Adding an unrelated top-level lexical binding via global indirect eval changes
+        // `ctx->global_var_obj->shape->prop_count` and must cleanly invalidate & refill IC.
+        (0, eval)("let unrelatedLexBinding = 777;");
+        for (let i = 0; i < 4; i++) {
+            out.push(readGProp(), readGShadow());
+        }
+
+        // Redefining `gProp` as an accessor getter must bypass `JIT_CACHE_GLOBAL_OBJ`.
+        let getterHits = 0;
+        Object.defineProperty(globalThis, "gProp", {
+            get() { getterHits++; return "getter_" + getterHits; },
+            configurable: true
+        });
+        for (let i = 0; i < 4; i++) {
+            out.push(readGProp(), typeofGProp());
+        }
+
+        // Deleting `gProp` makes `typeof gProp === "undefined"` and `readGProp()` throw ReferenceError.
+        delete globalThis.gProp;
+        for (let i = 0; i < 3; i++) {
+            out.push(typeofGProp());
+            try {
+                out.push(readGProp());
+            } catch (e) {
+                out.push(e.name);
+            }
+        }
+
+        // Shadowing `globalThis.gShadow` with a top-level lexical `let` transitions the IC
+        // from `JIT_CACHE_GLOBAL_OBJ` to `JIT_CACHE_GLOBAL_VAR`.
+        (0, eval)("let gShadow = 'lex_shadow_0';");
+        for (let i = 0; i < 4; i++) {
+            if (i === 2) (0, eval)("gShadow = { nested: 'lex_obj' };");
+            const v = readGShadow();
+            out.push(typeof v === "object" ? v.nested : v, globalThis.gShadow);
+        }
+
+        // TDZ ReferenceError on uninitialized top-level lexical variable.
+        (0, eval)(`
+            function readBeforeInit() { return tdzGlobalLex; }
+            for (let k = 0; k < 3; k++) {
+                try { out.push(readBeforeInit()); } catch (e) { out.push("tdz:" + e.name); }
+            }
+            let tdzGlobalLex = "now_initialized";
+            for (let k = 0; k < 3; k++) {
+                out.push(readBeforeInit());
+            }
+        `);
+
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("global_var_ic_transitions_and_shadowing", script);
+}
+
+#[test]
+fn differential_property_write_ic_dense_array_and_last_ref_receivers() {
+    let script = r#"
+        const writeSloppy = new Function("o", "v", "o.x = v; return o.x;");
+        function writeStrict(o, v) { "use strict"; o.x = v; return o.x; }
+        function lastRefProp(i) { return ({ a: { b: "prop_" + i } }).a.b; }
+        function lastRefMethod(i) {
+            return ({ tag: "m_" + i, f(s) { return this.tag + ":" + s; } }).f("ok");
+        }
+        function lastRefArr(i) { return ([{ v: "el_" + i }])[0].v; }
+        function arrRead(a, idx) { return a[idx]; }
+        function arrWrite(a, idx, v) { a[idx] = v; return a[idx]; }
+        function arrCallEl(a, idx, arg) { return a[idx](arg); }
+
+        const out = [];
+        for (let i = 0; i < 8; i++) {
+            const o = { x: i, y: "keep_" + i };
+            out.push(writeSloppy(o, { payload: "s_" + i }).payload);
+            out.push(writeStrict(o, "strict_" + i));
+            out.push(lastRefProp(i), lastRefMethod(i), lastRefArr(i));
+        }
+
+        // Transition `x` to `writable: false`: sloppy ignores, strict throws TypeError.
+        const ro = { x: "locked", y: 2 };
+        Object.defineProperty(ro, "x", { writable: false });
+        for (let i = 0; i < 4; i++) {
+            out.push(writeSloppy(ro, "attempt_" + i));
+            try {
+                out.push(writeStrict(ro, "attempt_" + i));
+            } catch (e) {
+                out.push("ro:" + e.name);
+            }
+        }
+
+        // Transition `x` to an own or inherited setter.
+        const setterLog = [];
+        const protoWithSetter = {};
+        Object.defineProperty(protoWithSetter, "x", {
+            get() { return this._x; },
+            set(v) { setterLog.push(v); this._x = "set_" + v; }
+        });
+        for (let i = 0; i < 4; i++) {
+            const sub = Object.create(protoWithSetter);
+            out.push(writeStrict(sub, i), sub.x);
+        }
+        out.push(setterLog);
+
+        // Dense array read/write fast path + fallback transitions (OOB, negative, holes, frozen).
+        const dense = [10, 20, 30, 40];
+        const fns = [(x) => "fn0:" + x, (x) => "fn1:" + x];
+        for (let i = 0; i < 6; i++) {
+            out.push(arrRead(dense, i % 4), arrWrite(dense, i % 4, "v" + i));
+            out.push(arrCallEl(fns, i & 1, i));
+            out.push(arrRead(dense, -1), arrRead(dense, 99));
+        }
+        // Extending length via `a[a.length] = ...`
+        out.push(arrWrite(dense, dense.length, "appended"), dense.length);
+
+        // Sparse hole lookup inheriting from Array.prototype briefly
+        const holey = [1, , 3];
+        Array.prototype[1] = "proto_hole";
+        try {
+            for (let i = 0; i < 4; i++) {
+                out.push(arrRead(holey, 0), arrRead(holey, 1), arrRead(holey, 2));
+            }
+        } finally {
+            delete Array.prototype[1];
+        }
+
+        // Frozen array write throws in strict helper / fails on non-writable element
+        const frozen = Object.freeze(["a", "b"]);
+        for (let i = 0; i < 3; i++) {
+            try {
+                (function () { "use strict"; frozen[0] = "mutate"; })();
+            } catch (e) {
+                out.push("frozen:" + e.name);
+            }
+            out.push(arrRead(frozen, 0));
+        }
+
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter(
+        "property_write_ic_dense_array_and_last_ref_receivers",
+        script,
+    );
+}
+
+#[test]
+fn differential_non_empty_vstack_cleanup_and_in_place_loc_mutations() {
+    let script = r#"
+        function tailTarget(v) { return "tail:" + v; }
+
+        function switchReturnAndTail(tag, n) {
+            switch ("key_" + tag) {
+                case "key_ret":
+                    return { msg: "hit_" + n };
+                case "key_undef":
+                    return;
+                case "key_tail":
+                    return tailTarget("t_" + n);
+                default:
+                    return "def_" + n;
+            }
+        }
+
+        function forInEarlyExit(obj, stopKey) {
+            for (const k in obj) {
+                if (k === stopKey) {
+                    switch ("inner_" + k) {
+                        case "inner_b":
+                            return "stopped_at_" + obj[k];
+                        default:
+                            return;
+                    }
+                }
+            }
+            return "completed";
+        }
+
+        // Tests `lower_frame_mode` `IncLoc` and `AddLoc` when `valueOf()` throws inside `try/catch`
+        // OR mutates the captured local variable via closure before returning.
+        function incLocCatchPreservesOriginal(mode) {
+            let x = mode === 0
+                ? { tag: "orig_obj", valueOf() { throw new Error("inc_boom"); } }
+                : "orig_str";
+            try {
+                if (mode === 0) {
+                    x++;
+                } else {
+                    x += { toString() { throw new Error("add_boom"); } };
+                }
+            } catch (e) {
+                return [e.message, typeof x === "object" ? x.tag : x];
+            }
+            return ["no_err", x];
+        }
+
+        function incLocClosureMutation(step) {
+            let x = {
+                valueOf() {
+                    x = { leakProbe: "reassigned_" + step };
+                    return 10 + step;
+                }
+            };
+            const observe = () => x;
+            x++;
+            return [x, observe()];
+        }
+
+        const out = [];
+        for (let i = 0; i < 6; i++) {
+            out.push(
+                switchReturnAndTail("ret", i),
+                switchReturnAndTail("undef", i) === undefined,
+                switchReturnAndTail("tail", i),
+                switchReturnAndTail("other", i),
+                forInEarlyExit({ a: "1", b: "2_" + i, c: "3" }, "b"),
+                forInEarlyExit({ a: "1", c: "3" }, "c") === undefined,
+                incLocCatchPreservesOriginal(0),
+                incLocCatchPreservesOriginal(1),
+                incLocClosureMutation(i)
+            );
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter(
+        "non_empty_vstack_cleanup_and_in_place_loc_mutations",
+        script,
+    );
+}
+
+#[test]
+fn differential_self_recursion_tail_calls_and_c_to_jit_callbacks() {
+    let script = r#"
+        // Self-recursion with optional/default-like missing args, extra args, and mutated args (`PutArg`).
+        function recArity(n, acc, extra) {
+            if (acc === undefined) acc = 1;
+            if (n <= 0) return acc + ":" + (extra === undefined ? "none" : extra);
+            n = n - 1; // mutates formal arg (`PutArg`)
+            if ((n & 1) === 0) {
+                return recArity(n, acc + 2); // fewer args than `arg_count`
+            } else {
+                return recArity(n, acc + 3, "e" + n, "ignored_extra"); // more args than `arg_count`
+            }
+        }
+
+        // Deep self-recursion throwing an Error must preserve recursive stack trace frames.
+        function recThrow(depth) {
+            if (depth <= 0) {
+                throw new Error("boom_at_bottom");
+            }
+            return 1 + recThrow(depth - 1);
+        }
+
+        // C-to-JIT direct callback invocations (`Array.prototype.sort`, `map`, `String.prototype.replace`).
+        function cmpDesc(a, b) {
+            return b - a;
+        }
+        function cmpThrowing(a, b) {
+            if (a === -999 || b === -999) throw new RangeError("bad_elem");
+            return a - b;
+        }
+
+        const out = [];
+        for (let i = 0; i < 6; i++) {
+            out.push(recArity(5 + i));
+        }
+
+        for (let i = 0; i < 3; i++) {
+            try {
+                recThrow(6);
+            } catch (e) {
+                const frames = String(e.stack || "")
+                    .split("\n")
+                    .filter((line) => line.includes("recThrow")).length;
+                out.push(e.message, frames >= 6);
+            }
+        }
+
+        for (let i = 0; i < 4; i++) {
+            const arr = [5, 1.5, -3, 12, 0, 8, 4.25, -0.5];
+            arr.sort(cmpDesc);
+            const mapped = arr.map(function scale(v, idx) { return v * 2 + idx; });
+            const rep = "a1b22c333".replace(/\d+/g, function repl(m) { return "[" + (Number(m) * 3) + "]"; });
+            out.push(arr, mapped, rep);
+        }
+
+        for (let i = 0; i < 3; i++) {
+            try {
+                [4, 2, -999, 1].sort(cmpThrowing);
+            } catch (e) {
+                out.push(e.name + ":" + e.message);
+            }
+        }
+
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("self_recursion_tail_calls_and_c_to_jit_callbacks", script);
+}
+
+#[test]
+fn jit_mid_recursion_disable_toggle_falls_back_cleanly() {
+    use rong::JSFunc;
+
+    let rt = rong::quickjs::RongJS::runtime();
+    let ctx = rt.context();
+    jit::init(
+        &ctx,
+        JitConfig {
+            hot_threshold: 1,
+            ..JitConfig::default()
+        },
+    )
+    .unwrap();
+
+    let disable_midway = JSFunc::new(&ctx, |ctx: rong::quickjs::JSContext, n: i32| {
+        if n == 5 {
+            jit::set_enabled(&ctx, false);
+        }
+        Ok::<i32, rong::RongJSError>(n)
+    })
+    .unwrap();
+    ctx.global().set("hostHook", disable_midway).unwrap();
+
+    let sum: i32 = ctx
+        .eval(Source::from_bytes(
+            r#"
+            function recToggle(n) {
+                hostHook(n);
+                if (n <= 0) return 0;
+                return n + recToggle(n - 1);
+            }
+            // First call compiles & runs in JIT; midway at n == 5 disables JIT so remaining
+            // recursive self-calls dynamically branch from `check_en_blk` to `general_blk` -> interpreter!
+            const a = recToggle(10);
+            const b = recToggle(4);
+            a * 100 + b;
+            "#,
+        ))
+        .unwrap();
+    assert_eq!(sum, 55 * 100 + 10);
+    if jit::is_supported() {
+        let stats = jit::stats(&ctx).unwrap();
+        assert!(stats.compiled_functions >= 1, "stats={stats:?}");
+        assert!(stats.interpreter_fallbacks >= 1, "stats={stats:?}");
+    }
+}
+
+#[test]
+fn differential_hashed_shape_ic_transitions_and_borrowed_receivers() {
+    let script = r#"
+        function rwProp(o, v) {
+            const before = o.x;
+            o.x = before + v;
+            return o.x;
+        }
+
+        function midReassignProp() {
+            let a = { x: 10 };
+            let b = { x: 20 };
+            // Must write into original `a`, not reassigned `b`!
+            a.x = (a = b, 99);
+            return [a.x, b.x];
+        }
+
+        function midReassignArray() {
+            let a = [1, 2, 3];
+            let b = [4, 5, 6];
+            a[(a = b, 1)] = 77;
+            return [a[1], b[1]];
+        }
+
+        function borrowAcrossThrowingRhs(o, bad) {
+            o.x = bad.boom + 1;
+            return o.x;
+        }
+
+        function pairLoc01(arr, idx) {
+            var a = arr;
+            var i = idx;
+            return a[i] + (i + 1);
+        }
+
+        const out = [];
+        // 1. Monomorphic hashed shape warm-up -> polymorphic same-slot -> different-slot -> freeze/getter
+        const m1 = { x: 1, y: 2 };
+        const m2 = { x: 5, z: 9 };
+        const m3 = { pad: 0, x: 100 };
+        for (let i = 0; i < 6; i++) {
+            out.push(rwProp(m1, i));
+        }
+        for (let i = 0; i < 4; i++) {
+            out.push(rwProp(m2, 10), rwProp(m1, 1), rwProp(m3, 2));
+        }
+        // Convert m1.x to read-only (throws TypeError in strict mode), then getter/setter
+        Object.defineProperty(m1, "x", { writable: false });
+        try {
+            out.push(rwProp(m1, 50));
+        } catch (e) {
+            out.push(e.name, m1.x);
+        }
+
+        let backing = 7;
+        const gsObj = {};
+        Object.defineProperty(gsObj, "x", {
+            get() { return backing * 2; },
+            set(v) { backing = v + 1; },
+            configurable: true,
+        });
+        out.push(rwProp(gsObj, 3), backing);
+
+        // Unhashed dictionary object (>70 properties + delete)
+        const dict = {};
+        for (let k = 0; k < 80; k++) dict["p" + k] = k;
+        dict.x = 300;
+        delete dict.p10;
+        for (let i = 0; i < 4; i++) {
+            out.push(rwProp(dict, 5));
+        }
+
+        // 2. Borrowed receiver mid-expression reassignment & throwing RHS unwinding
+        for (let i = 0; i < 4; i++) {
+            out.push(midReassignProp(), midReassignArray(), pairLoc01([10, 20, 30], i % 3));
+        }
+        const surv = { x: 42, payload: { nested: "alive" } };
+        const thrower = { get boom() { throw new Error("rhs-boom"); } };
+        for (let i = 0; i < 4; i++) {
+            try {
+                borrowAcrossThrowingRhs(surv, thrower);
+            } catch (e) {
+                out.push(e.message, surv.x, surv.payload.nested);
+            }
+        }
+
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("hashed_shape_ic_transitions_and_borrowed_receivers", script);
+}
+
+#[test]
+fn differential_typed_array_inline_read_write_and_edge_cases() {
+    let script = r#"
+        function stepTyped(i8, u8, u8c, i32, f64, idx, vi, vf) {
+            i8[idx] = vi;
+            u8[idx] = vi;
+            u8c[idx] = vi;
+            i32[idx] = vi;
+            f64[idx] = vf;
+            return [
+                i8[idx],
+                u8[idx],
+                u8c[idx],
+                i32[idx],
+                Object.is(f64[idx], -0) ? "-0" : (Number.isNaN(f64[idx]) ? "NaN" : f64[idx]),
+            ];
+        }
+
+        const i8 = new Int8Array(4);
+        const u8 = new Uint8Array(4);
+        const u8c = new Uint8ClampedArray(4);
+        const i32 = new Int32Array(4);
+        const f64 = new Float64Array(4);
+
+        const inputs = [
+            [0, -1, -0.0],
+            [1, -128, NaN],
+            [2, 300, 42],
+            [3, -2147483648, 3.141592653589793],
+            [0, 2147483647, -1e100],
+            // Out-of-bounds & negative indices
+            [4, 99, 1.5],
+            [-1, 77, 2.5],
+        ];
+        const out = [];
+        for (let r = 0; r < 3; r++) {
+            for (const [idx, vi, vf] of inputs) {
+                out.push(stepTyped(i8, u8, u8c, i32, f64, idx, vi, vf));
+            }
+        }
+
+        // Detached ArrayBuffer via transfer() if supported
+        if (typeof ArrayBuffer.prototype.transfer === "function") {
+            const ab = new ArrayBuffer(16);
+            const view = new Int32Array(ab);
+            view[0] = 1234;
+            const readView = (a, k) => a[k];
+            const writeView = (a, k, v) => { a[k] = v; return a[k]; };
+            out.push(readView(view, 0), writeView(view, 1, 5678));
+            ab.transfer();
+            out.push(readView(view, 0), writeView(view, 1, 9999), view.length);
+        }
+
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("typed_array_inline_read_write_and_edge_cases", script);
+}
+
+#[test]
+fn differential_array_elements_with_a_loop_counter_index() {
+    // `i++` types the index as "int or float", which used to send every element access of a
+    // counted loop to the C helper; it now takes the inline path and must leave it correctly
+    // when the counter stops being an in-range int.
+    let script = r#"
+        function sum(a) { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; }
+        function fill(a, n) { for (let i = 0; i < n; i++) a[i] = i * 2; return a.length; }
+        function grow(a, to) { for (let i = a.length; i < to; i++) a[i] = i; return a.length; }
+        function halves(a) {
+            let s = "";
+            for (let i = 0; i < 3; i += 0.5) s += String(a[i]) + ",";
+            return s;
+        }
+        function down(a) {
+            let s = "";
+            for (let i = 2; i > -3; i--) s += String(a[i]) + ",";
+            return s;
+        }
+        function holes() {
+            const a = [1, , 3];
+            let s = "";
+            for (let i = 0; i < 5; i++) s += String(a[i]) + ",";
+            return s;
+        }
+        function writeHalves(a) {
+            for (let i = 0; i < 2; i += 0.5) a[i] = i;
+            return Object.keys(a).join() + "|" + a.length;
+        }
+        function pastInt32(a) {
+            const seen = [];
+            let i = 2147483646;
+            for (let k = 0; k < 3; k++) { seen.push(String(a[i])); a[i] = k; i++; }
+            return seen.join() + "|" + a.length + "|" + Object.keys(a).slice(-3).join();
+        }
+        function typed(t) {
+            let s = 0;
+            for (let i = -1; i < t.length + 2; i++) {
+                const v = t[i];
+                s += v === undefined ? 1000 : v;
+                t[i] = i * 3;
+            }
+            for (let i = 0; i < 2; i += 0.25) t[i] = 7;
+            return s + "|" + Array.from(t).join();
+        }
+        function chars(str) { let s = ""; for (let i = 0; i < str.length + 1; i++) s += str[i] + "."; return s; }
+        function keyed(o) { let s = 0; for (let i = 0; i < 4; i++) { o[i] = (o[i] || 0) + i; s += o[i]; } return s; }
+        function nested(rows) {
+            let s = 0;
+            for (let r = 0; r < rows.length; r++) for (let c = 0; c < rows[r].length; c++) s += rows[r][c] * (c + 1);
+            return s;
+        }
+
+        const out = [];
+        for (let round = 0; round < 3; round++) {
+            const a = [5, 6, 7, 8];
+            out.push(sum(a), fill(a, 6), sum(a), grow(a, 9), a.join(), halves(a), down(a), holes());
+            out.push(writeHalves([9, 9]), pastInt32([1, 2]));
+            out.push(typed(new Int32Array(3)), typed(new Float64Array(2)), typed(new Uint8Array(3)));
+            out.push(chars("héy"), keyed({ 1: 10 }), keyed([1, 2]), nested([[1, 2], [3], [], [4, 5, 6]]));
+            out.push(sum([1.5, 2.5, "x"]), sum({ length: 2, 0: 4, 1: 5 }));
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("array_elements_with_a_loop_counter_index", script);
+}
+
+#[test]
+fn differential_calls_from_c_enter_compiled_code() {
+    // Builtins and accessors call back through JS_Call, which enters a compiled callee
+    // directly. Every callback below is compiled on its first call and entered that way after.
+    let script = r#"
+        "use strict";
+        function twice(x, i) { return x * 2 + i; }
+        function byValue(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
+        function add(acc, x) { return acc + x; }
+        function argCount() { return arguments.length; }
+        function third(a, b, c) { return c === undefined ? "none" : c; }
+        function self() { return this === undefined ? "undefined" : typeof this; }
+        const out = [];
+        const data = [5, 3, 9, 1, 7, 2];
+        for (let round = 0; round < 3; round++) {
+            out.push(data.map(twice).join(), data.slice().sort(byValue).join(), data.reduce(add, round));
+            out.push(data.filter((x) => x > 2 + round).length, data.find((x) => x > 6), data.every((x) => x > 0));
+            let seen = 0;
+            data.forEach((x) => { seen += x; });
+            out.push(seen, Array.from({ length: 3 }, (_, i) => i * round).join());
+            out.push("a-b-c".replace(/[a-c]/g, (m) => m.toUpperCase() + round));
+            out.push(JSON.stringify({ a: 1, b: [2, 3] }, (k, v) => (typeof v === "number" ? v + round : v)));
+            out.push(JSON.parse("[1,2,{\"c\":3}]", (k, v) => (typeof v === "number" ? v * 2 : v))[2].c);
+            const m = new Map([[1, 2], [3, 4]]);
+            let ms = 0;
+            m.forEach((v, k) => { ms += v * k; });
+            out.push(ms, [...new Set(data)].length);
+            // Fewer and more arguments than parameters, and `this` as given.
+            out.push(argCount.call(null), argCount.apply(null, [1, 2, 3]), Reflect.apply(third, null, [1]));
+            out.push(Reflect.apply(third, null, [1, 2, 3, 4]), self.call(undefined), self.call(5), self.bind("s")());
+        }
+        // Accessors, conversion hooks and proxy traps are called from C too.
+        const box = {
+            n: 1,
+            get twice() { return this.n * 2; },
+            set twice(v) { this.n = v / 2; },
+            valueOf() { return this.n + 100; },
+            toString() { return "box" + this.n; },
+            toJSON() { return { n: this.n }; },
+        };
+        const proxy = new Proxy({ v: 1 }, {
+            get(t, k) { return k === "v" ? t.v + 1 : undefined; },
+            set(t, k, v) { t[k] = v * 2; return true; },
+            has(t, k) { return k === "v"; },
+        });
+        for (let round = 0; round < 3; round++) {
+            box.twice = 10 + round;
+            proxy.v = round;
+            out.push(box.twice, box + 1, `${box}`, JSON.stringify(box), proxy.v, "v" in proxy, "w" in proxy);
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("calls_from_c_enter_compiled_code", script);
+}
+
+#[test]
+fn differential_calls_from_c_that_throw_or_reenter() {
+    let script = r#"
+        function failAt(n) {
+            let calls = 0;
+            return function (x) {
+                if (++calls === n) throw new RangeError("call " + calls + " of " + x);
+                return x + 1;
+            };
+        }
+        function thrower(x) { if (x === 3) throw { plain: x }; return x; }
+        function compareOrThrow(a, b) { if (a === 4 || b === 4) throw new TypeError("no fours"); return a - b; }
+        function describe(run) {
+            try { return "ok:" + JSON.stringify(run()); }
+            catch (e) { return "threw:" + (e instanceof Error ? e.name + ":" + e.message : JSON.stringify(e)); }
+        }
+        // A callback that runs the same builtin again, and one that calls itself through C.
+        function nest(depth) { return depth === 0 ? [0] : [depth].map((d) => nest(d - 1).length + d); }
+        function sortInside(a, b) { return [b, a].sort((x, y) => x - y)[0] === a ? -1 : 1; }
+        function viaCall(n) { return n === 0 ? 0 : 1 + viaCall.call(null, n - 1); }
+        function overflow(n) { return 1 + overflow.call(null, n + 1); }
+        function cleanup(log) {
+            return [1, 2, 3].map((x) => {
+                try { if (x === 2) throw new Error("two"); return x; }
+                finally { log.push("f" + x); }
+            });
+        }
+        const out = [];
+        for (let round = 0; round < 3; round++) {
+            out.push(describe(() => [1, 2, 3, 4].map(failAt(3 + (round % 2)))));
+            out.push(describe(() => [1, 2, 3].forEach(thrower)), describe(() => [1, 2].forEach(thrower)));
+            out.push(describe(() => [5, 4, 3, 2, 1].sort(compareOrThrow)), describe(() => [3, 2, 1].sort(compareOrThrow)));
+            out.push(describe(() => [1, 2, 3].reduce((acc, x) => { if (x === 3) throw "str"; return acc + x; })));
+            out.push(describe(() => nest(6)), describe(() => [3, 1, 2].sort(sortInside)), describe(() => viaCall(200)));
+            const log = [];
+            out.push(describe(() => cleanup(log)), log.join());
+            let kind = "none";
+            try { overflow(0); } catch (e) { kind = e instanceof RangeError ? "RangeError" : String(e); }
+            out.push(kind);
+            // The runtime is usable after the overflow unwound through C and compiled frames.
+            out.push(describe(() => [1, 2, 3].map((x) => x * round)));
+            const getter = { get bad() { throw new Error("getter " + round); }, get good() { return round; } };
+            out.push(describe(() => getter.bad), describe(() => getter.good));
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("calls_from_c_that_throw_or_reenter", script);
+}
+
+#[test]
+fn differential_frame_mode_property_element_and_global_reads() {
+    // `try` keeps every function here in frame mode, where a read or a write is one helper
+    // call on the operand slots.
+    let script = r#"
+        var gCount = 0;
+        let lexical = 10;
+        function Box(v) { this.v = v; }
+        Box.prototype.twice = function () { return this.v * 2; };
+        Object.defineProperty(Box.prototype, "boom", { get() { throw new RangeError("boom " + this.v); } });
+        Object.defineProperty(Box.prototype, "locked", {
+            get() { return 1; },
+            set(x) { throw new TypeError("locked " + x); },
+        });
+        function show(e) { return e instanceof Error ? e.name + ":" + e.message : "plain:" + JSON.stringify(e); }
+        function read(o, k) {
+            try { gCount++; return [o.v, o.length, o[k], lexical, typeof missingGlobal].join("|"); }
+            catch (e) { return show(e); }
+        }
+        function write(o, k, x) {
+            try { o.v = x; o[k] = x; o.locked = x; return "ok"; }
+            catch (e) { return show(e) + ":" + JSON.stringify(o); }
+        }
+        function method(o) { try { return o.twice() + o.boom; } catch (e) { return show(e); } }
+        function keep(o) { try { return o.v + ":" + o.v.length + ":" + o.twice; } catch (e) { return show(e); } }
+        function undefinedGlobal() { try { return notDefinedAnywhere + 1; } catch (e) { return show(e); } }
+        function tdz() { try { return laterLexical; } catch (e) { return e.name; } }
+        function deleted() { try { return goesAway; } catch (e) { return e.name; } }
+        function accessor() { try { return viaGetter; } catch (e) { return show(e); } }
+        function captured(n) {
+            const acc = [];
+            const push = (x) => { acc.push(x + n); return acc.length; };
+            try { for (let i = 0; i < 3; i++) push(i); const o = { acc, n }; return o.acc.length + o.n + acc[1]; }
+            catch (e) { return show(e); }
+        }
+        function frozenWrite(o) { "use strict"; try { o.v = 1; return "wrote"; } catch (e) { return e.name; } }
+        globalThis.goesAway = "here";
+        let getterCalls = 0;
+        Object.defineProperty(globalThis, "viaGetter", {
+            configurable: true,
+            get() { if (++getterCalls % 3 === 0) throw new EvalError("getter " + getterCalls); return getterCalls; },
+        });
+        const proxy = new Proxy({ v: "p" }, {
+            get(t, k) { if (k === "length") throw { thrown: "proxy" }; return t[k]; },
+            set(t, k, x) { if (x === 2) throw new SyntaxError("proxy set"); t[k] = x; return true; },
+        });
+        const receivers = [
+            new Box(1), new Box("s"), [7, 8, 9], "text", 5, null, undefined, { v: 3, k: 4 },
+            Object.create(new Box(6)), proxy, new Uint8Array([1, 2]), Object.freeze({ v: 0 }),
+        ];
+        const out = [];
+        for (let round = 0; round < 4; round++) {
+            for (const o of receivers) {
+                out.push(read(o, round % 2 ? "v" : 1), method(o), keep(o));
+                out.push(write(o, round % 2 ? "k" : 0, round), frozenWrite(o));
+            }
+            out.push(undefinedGlobal(), tdz(), deleted(), accessor(), captured(round), gCount);
+            if (round === 1) delete globalThis.goesAway;
+            if (round === 2) globalThis.goesAway = "back";
+        }
+        let laterLexical = 5;
+        out.push(tdz());
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("frame_mode_property_element_and_global_reads", script);
+}
+
+#[test]
+fn differential_calls_to_the_function_itself_and_to_its_namesakes() {
+    // A call gets the inline path to the compiled entry only where the callee is read by the
+    // function's own name; these are the ways that name can be, and can fail to be, the
+    // function.
+    let script = r#"
+        function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+        const fact = function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); };
+        function outer(k) { function inner(n) { return n === 0 ? k : 2 + inner(n - 1); } return inner(20); }
+        // The name is a local holding something else, an argument, or an alias.
+        function shadow(n) { var shadow = function (x) { return x * 3; }; return shadow(n); }
+        function param(f, n) { return n === 0 ? 0 : 1 + f(f, n - 1); }
+        function alias(n) { var again = alias; return n === 0 ? 0 : 1 + again(n - 1); }
+        // The same name as a global function, which is what the call reaches.
+        const namesake = { fib(n) { return n < 2 ? 100 : fib(n - 1) + 1; } };
+        function rebound(n) { return n === 0 ? "base" : rebound(n - 1); }
+        function nest(n) { return n <= 0 ? 0 : nest(nest(n - 2) - 1) + 1; }
+        function branchy(n) { return n === 0 ? 0 : branchy(n > 5 ? n - 2 : n - 1) + 1; }
+        function throwsDeep(n) { if (n === 0) throw new Error("bottom"); return 1 + throwsDeep(n - 1); }
+        function catchSelf(n) {
+            try { return n === 0 ? (() => { throw new RangeError("r"); })() : catchSelf(n - 1) + 1; }
+            catch (e) { return n; }
+            finally { cleanups++; }
+        }
+        function overflow(n) { return overflow(n + 1) + 1; }
+        function overflowInTry(n) { try { return overflowInTry(n + 1) + 1; } finally { cleanups++; } }
+        function tail(n, acc) { "use strict"; return n === 0 ? acc : tail(n - 1, acc + n); }
+        function even(n) { return n === 0 ? true : odd(n - 1); }
+        function odd(n) { return n === 0 ? false : even(n - 1); }
+        function sloppyThis(n) { return n === 0 ? typeof this : sloppyThis(n - 1); }
+        function strictThis(n) { "use strict"; return n === 0 ? typeof this : strictThis(n - 1); }
+        function more(n) { return n === 0 ? arguments.length : more(n - 1, 1, 2); }
+        function fewer(a, b, c) { return a === 0 ? String(b) + String(c) : fewer(a - 1); }
+        function capture(n) { const here = n; return n === 0 ? [() => here] : [() => here].concat(capture(n - 1)); }
+        function viaObjects(n) { return n === 0 ? [] : [{ n }].concat(viaObjects(n - 1)); }
+        let cleanups = 0;
+        function describe(run) {
+            try { return "ok:" + JSON.stringify(run()); }
+            catch (e) { return "threw:" + (e instanceof Error ? e.name + ":" + e.message.slice(0, 12) : String(e)); }
+        }
+        const out = [];
+        for (let round = 0; round < 4; round++) {
+            out.push(fib(15), fact(10), outer(round), shadow(round), param(param, 10), alias(12));
+            out.push(namesake.fib(8), namesake.fib(1), nest(9), branchy(20));
+            out.push(describe(() => throwsDeep(30)), catchSelf(10), cleanups);
+            let kind = "none";
+            try { overflow(0); } catch (e) { kind = e instanceof RangeError ? "RangeError" : String(e); }
+            out.push(kind);
+            kind = "none";
+            try { overflowInTry(0); } catch (e) { kind = e instanceof RangeError ? "RangeError" : String(e); }
+            out.push(kind, cleanups > 0);
+            cleanups = 0;
+            // Shallow on purpose: the interpreter run is the reference, and an unoptimized build
+            // of it recurses only about 100 deep before the stack limit.
+            out.push(tail(40, 0), even(41), sloppyThis(3), strictThis(3), more(3), fewer(2, "b", "c"));
+            out.push(capture(5).map((f) => f()).join(), viaObjects(4).length, rebound(5));
+            if (round === 1) {
+                // The running function is no longer what its name reads.
+                const original = rebound;
+                rebound = (n) => "replaced:" + n;
+                out.push(original(3), original(0), rebound(2));
+                rebound = original;
+            }
+            if (round === 2) {
+                const original = fib;
+                fib = (n) => -n;
+                out.push(original(10), namesake.fib(5));
+                fib = original;
+            }
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("calls_to_the_function_itself_and_to_its_namesakes", script);
+}
+
+#[test]
+fn differential_code_outside_loops_matches_code_inside_them() {
+    // Outside a loop an operator, a truth test, a property read and a global read are the small
+    // sequence that calls a helper; inside one they are the inline fast paths. The same
+    // operation is run both ways, in frame mode (`try`) and in SSA mode, over every kind of
+    // operand, and the answers are also compared with each other.
+    let script = r#"
+        function show(x) {
+            if (Object.is(x, -0)) return "-0";
+            if (typeof x === "object" && x !== null) return "object:" + JSON.stringify(x);
+            return typeof x + ":" + String(x);
+        }
+        const OPS = ["+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^", "<", "<=", ">", ">=",
+            "==", "!=", "===", "!==", "in", "instanceof", "&&", "||", "??"];
+        const caught = " } catch (e) { return 'threw:' + e.name; }";
+        const framed = OPS.map((op) => new Function("a", "b", "try { return a " + op + " b;" + caught));
+        const framedLoop = OPS.map((op) => new Function("a", "b",
+            "let r; try { for (let i = 0; i < 2; i++) r = a " + op + " b; return r;" + caught));
+        const plain = OPS.map((op) => new Function("a", "b", "return a " + op + " b;"));
+        const plainLoop = OPS.map((op) => new Function("a", "b",
+            "let r; for (let i = 0; i < 2; i++) r = a " + op + " b; return r;"));
+        const truthy = new Function("x", "try { if (x) return 'T'; return !x ? 'F' : '?';" + caught);
+        const truthyLoop = new Function("x",
+            "let r = ''; try { for (let i = 0; i < 2; i++) { if (x) r += 'T'; else r += 'F'; } return r[0];" + caught);
+        const calls = [];
+        const values = [
+            0, -0, 1, -1, 7, 2147483647, -2147483648, 0.5, -2.5, 1e21, NaN, Infinity, "", "7", "abc",
+            null, undefined, true, false, {}, [], [3], 10n, Symbol.iterator, Array,
+            { valueOf() { calls.push("v"); return 4; } },
+            { valueOf() { throw new URIError("no value"); } },
+        ];
+        function run(f, a, b) {
+            try { const r = f(a, b); return typeof r === "string" && r.startsWith("threw:") ? r : show(r); }
+            catch (e) { return "threw:" + e.name; }
+        }
+        const out = [];
+        let disagreements = 0;
+        for (let round = 0; round < 2; round++) {
+            for (const a of values) {
+                const t = [truthy(a), truthyLoop(a)];
+                if (t[0] !== t[1]) disagreements++;
+                out.push(t[0]);
+                for (const b of values) {
+                    for (let i = 0; i < OPS.length; i++) {
+                        const r = [run(framed[i], a, b), run(framedLoop[i], a, b), run(plain[i], a, b), run(plainLoop[i], a, b)];
+                        if (r[0] !== r[1] || r[0] !== r[2] || r[2] !== r[3]) disagreements++;
+                        out.push(r[0]);
+                    }
+                }
+            }
+        }
+
+        // Global and property reads in straight-line SSA code, and in a loop.
+        var gVar = 1;
+        let gLet = 2;
+        const gConst = 3;
+        let budget = 0, refills = 0;
+        const refill = () => { budget = 3; refills++; return false; };
+        function checkpointed(x) { if (--budget < 0 && refill()) throw new Error("abort"); return x + budget; }
+        function globals() { return [typeof neverDeclared, gVar, gLet, gConst, globalThis.gVar, Math.PI > 3].join(); }
+        function globalsLoop() { let s; for (let i = 0; i < 2; i++) s = [typeof neverDeclared, gVar, gLet, gConst, globalThis.gVar, Math.PI > 3].join(); return s; }
+        function missing() { return neverDeclared; }
+        function early() { return declaredLater; }
+        function fields(o) { return o.a + ":" + o.b + ":" + o.length; }
+        function fieldsLoop(o) { let s = ""; for (let i = 0; i < 2; i++) s = o.a + ":" + o.b + ":" + o.length; return s; }
+        const base = { a: "proto-a", get b() { if (this.fail) throw new RangeError("getter b"); return "proto-b"; } };
+        const objects = [
+            { a: 1, b: 2 }, { b: 2, a: 1, length: 9 }, Object.create(base), Object.assign(Object.create(base), { fail: true }),
+            [1, 2, 3], "str", 42, null, undefined, new Proxy({}, { get(t, k) { return "px-" + String(k); } }), function named(x, y) {},
+        ];
+        const changing = { a: 1, b: 2 };
+        for (let round = 0; round < 4; round++) {
+            out.push(globals(), globalsLoop(), run(missing), run(early), checkpointed(round), refills);
+            if (globals() !== globalsLoop()) disagreements++;
+            for (const o of objects) {
+                const r = [run(fields, o), run(fieldsLoop, o)];
+                if (r[0] !== r[1]) disagreements++;
+                out.push(r[0]);
+            }
+            out.push(run(fields, changing), run(fieldsLoop, changing));
+            if (round === 0) delete changing.a;
+            if (round === 1) changing.a = "again";
+            if (round === 2) Object.defineProperty(changing, "b", { get() { return "now a getter"; } });
+            gVar += 10; gLet += 10;
+            if (round === 1) Object.defineProperty(globalThis, "gVar", { value: "redefined", writable: true });
+        }
+        let declaredLater = "late";
+        out.push(run(early), calls.length, "disagreements:" + disagreements);
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("code_outside_loops_matches_code_inside_them", script);
+    let (out, _) = eval_with_jit(script, true);
+    assert!(
+        out.ends_with("\"disagreements:0\"]"),
+        "the two forms of an operation disagree: {}",
+        &out[out.len().saturating_sub(80)..]
+    );
+}
+
+#[test]
+fn differential_frame_mode_loops_on_ints_and_floats() {
+    // `try` keeps these loops in frame mode, where an operator works on its slots in place:
+    // ints inline (a product too, unless it is zero or leaves the int range), two numbers as
+    // floats, and the rest through the helper.
+    let script = r#"
+        function show(x) { return Object.is(x, -0) ? "-0" : typeof x + ":" + String(x); }
+        function products(a, b, n) {
+            const out = [];
+            try { for (let i = 0; i < n; i++) { out.push(show(a * b)); a = a * 3; b = b - 1; } }
+            catch (e) { return e.name; }
+            return out.join();
+        }
+        function mixed(n, step) {
+            let x = 0, s = 1;
+            try {
+                for (let i = 0; i < n; i++) {
+                    x = x + step; s = s * 1.5 - i;
+                    if (x > s) s = s + x;
+                    if (!(s >= x)) x = x - 0.25;
+                }
+            } catch (e) { return e.name; }
+            return show(x) + "|" + show(s);
+        }
+        function overflow(n) {
+            let a = 2147483600, b = -2147483600, m = 46340;
+            try { for (let i = 0; i < n; i++) { a = a + 7; b = b - 7; m = m * 2; } }
+            catch (e) { return e.name; }
+            return [a, b, m].map(show).join();
+        }
+        function unordered(n) {
+            let c = 0, v = 0.5;
+            try {
+                for (let i = 0; i < n; i++) {
+                    if (v < i) c += 1;
+                    if (v >= i) c += 10;
+                    if (v > i) c += 100;
+                    if (v <= i) c += 1000;
+                    if (i === 5) v = NaN;
+                    if (i === 8) v = Infinity;
+                    if (i === 11) v = -Infinity;
+                }
+            } catch (e) { return e.name; }
+            return c;
+        }
+        function strings(n) {
+            let s = "", k = 0;
+            try { for (let i = 0; i < n; i++) { s = s + i; k = k + (s < "5") + (s * 1 > 100); } }
+            catch (e) { return e.name; }
+            return s + ":" + k;
+        }
+        function throws(n) {
+            let x = 1;
+            const bad = { valueOf() { throw new RangeError("bad " + x); } };
+            try { for (let i = 0; i < n; i++) { x = x * 2; if (i === 6) x = x + bad; } }
+            catch (e) { return e.message; }
+            return x;
+        }
+        function truths(list) {
+            let t = 0;
+            try { for (let i = 0; i < list.length; i++) { if (list[i]) t += 1 << i; while (list[i] && t < 0) t = 0; } }
+            catch (e) { return e.name; }
+            return t;
+        }
+        const out = [];
+        for (let round = 0; round < 3; round++) {
+            out.push(products(-1, 0, 4), products(0, -3, 3), products(65536, 65536, 3), products(1.5, 2, 3));
+            out.push(products(-0, 5, 2), products("3", 4, 2), products(46341, 46341, 2), products(10n, 2n, 2));
+            out.push(mixed(40, 1), mixed(40, 0.1), mixed(5, 2147483647), overflow(10), unordered(14));
+            out.push(strings(12), throws(10));
+            out.push(truths([0, 1, -0, 0.5, NaN, "", "a", null, undefined, {}, [], true, false, 10n, 0n]));
+        }
+        JSON.stringify(out);
+    "#;
+    assert_jit_matches_interpreter("frame_mode_loops_on_ints_and_floats", script);
+}
