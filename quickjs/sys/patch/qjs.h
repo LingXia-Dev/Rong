@@ -41,6 +41,15 @@ int32_t QJS_ValueIdentTag(JSValue v);
 uint64_t QJS_ValueIdentPayload(JSValue v);
 
 /*
+ * Bytes the runtime has allocated, read in O(1).
+ *
+ * JS_ComputeMemoryUsage() reports the same figure as malloc_size but walks the whole heap. A host
+ * that collects between frames can read this after JS_RunGC() and set a GC threshold relative to
+ * the live heap, without that walk on every frame.
+ */
+size_t QJS_GetMallocSize(JSRuntime *rt);
+
+/*
 * create class
 *
 * @param name: Name of the JavaScript constructor function

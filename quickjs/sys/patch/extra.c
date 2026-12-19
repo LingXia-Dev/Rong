@@ -34,6 +34,11 @@ void QJS_Free(JSContext *ctx, void *ptr)
     }
 }
 
+size_t QJS_GetMallocSize(JSRuntime *rt)
+{
+    return rt->malloc_state.malloc_size;
+}
+
 int32_t QJS_ValueIdentTag(JSValue v)
 {
     return JS_VALUE_GET_NORM_TAG(v);
