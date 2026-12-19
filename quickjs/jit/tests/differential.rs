@@ -1862,7 +1862,9 @@ fn differential_calls_to_the_function_itself_and_to_its_namesakes() {
             try { overflowInTry(0); } catch (e) { kind = e instanceof RangeError ? "RangeError" : String(e); }
             out.push(kind, cleanups > 0);
             cleanups = 0;
-            out.push(tail(1000, 0), even(101), sloppyThis(3), strictThis(3), more(3), fewer(2, "b", "c"));
+            // Shallow on purpose: the interpreter run is the reference, and an unoptimized build
+            // of it recurses only about 100 deep before the stack limit.
+            out.push(tail(40, 0), even(41), sloppyThis(3), strictThis(3), more(3), fewer(2, "b", "c"));
             out.push(capture(5).map((f) => f()).join(), viaObjects(4).length, rebound(5));
             if (round === 1) {
                 // The running function is no longer what its name reads.
