@@ -1,10 +1,15 @@
 /* Rong: the hash of a Map or Set string key. build.rs puts this in front of
    map_hash_key() in quickjs.c.
 
-   It is the polynomial h * 263 + c of hash_string8() and hash_string16(),
-   computed eight characters a step. The value is the same, but the
-   characters no longer wait on each other's multiply, so a long key hashes
-   several times faster.
+   A string key hashes as it does in the atom table: hash_string(p,
+   JS_ATOM_TYPE_STRING) & JS_ATOM_HASH_MASK. Literals and property names are
+   atoms and carry that hash already. Another string keeps it in its header,
+   which atoms alone used, the first time it is a key, so it is not hashed
+   again; JS_ConcatString2() clears it when it appends in place.
+
+   The polynomial h * 263 + c of hash_string8() and hash_string16() is
+   computed eight characters a step: the same value, but the characters no
+   longer wait on each other's multiply.
 
    A rope gets the hash of the string it stands for: equal keys must land in
    the same bucket however they were built. hash_string_rope() mixes in the
@@ -62,15 +67,37 @@ static uint32_t rong_map_hash_chars(JSValueConst val, uint32_t h)
     }
 }
 
-/* Equal to hash_string(p, 0) for a flat string. */
+static uint32_t rong_map_hash_flat(JSString *p)
+{
+    uint32_t h;
+    if (p->is_wide_char)
+        h = rong_map_hash16(str16(p), p->len, JS_ATOM_TYPE_STRING);
+    else
+        h = rong_map_hash8(str8(p), p->len, JS_ATOM_TYPE_STRING);
+    return (h ^ hash32(p->len)) & JS_ATOM_HASH_MASK;
+}
+
+/* hash_string(p, JS_ATOM_TYPE_STRING) & JS_ATOM_HASH_MASK of the text of a
+   string or rope. A zero hash is not remembered and is computed each time. */
 static uint32_t rong_map_hash_string(JSValueConst val)
 {
-    uint32_t len;
-    if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING)
-        len = JS_VALUE_GET_STRING(val)->len;
-    else
-        len = JS_VALUE_GET_STRING_ROPE(val)->len;
-    return rong_map_hash_chars(val, 0) ^ hash32(len);
+    if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
+        JSString *p = JS_VALUE_GET_STRING(val);
+        uint32_t h;
+        if (p->atom_type == JS_ATOM_TYPE_STRING)
+            return p->hash;
+        if (p->atom_type == 0 && p->hash != 0)
+            return p->hash;
+        h = rong_map_hash_flat(p);
+        /* other atoms (symbol descriptions) have no room for it */
+        if (p->atom_type == 0)
+            p->hash = h;
+        return h;
+    } else {
+        JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
+        uint32_t h = rong_map_hash_chars(val, JS_ATOM_TYPE_STRING);
+        return (h ^ hash32(r->len)) & JS_ATOM_HASH_MASK;
+    }
 }
 
 /* The bucket is the low bits of the hash, but a number's hash only varied in

@@ -194,7 +194,10 @@ fn patch_once(src: &mut String, anchor: &str, replacement: &str, label: &str) {
 ///   method of one realm on a map of another) found none of its keys.
 /// - String keys were hashed one character per multiply, and again for every record whenever
 ///   the table grew. Records now keep their key's hash, string lookups skip records with
-///   another hash before comparing the text, and `set` hashes its key once.
+///   another hash before comparing the text, and `set` hashes its key once. A string key hashes
+///   as it does in the atom table: atoms carry that hash, and other strings keep it in their
+///   header once computed, so the same string is not hashed again.
+/// - A number's or an object's hash varied in too few low bits, the bits that pick the bucket.
 fn apply_map_hash_fixes(src: &mut String, map_hash_c: &str) {
     // A record keeps the hash of its key. ref_count and empty share a word, so the record does
     // not grow.
@@ -243,6 +246,16 @@ fn apply_map_hash_fixes(src: &mut String, map_hash_c: &str) {
         "static uint32_t hash_string_rope(JSValueConst val, uint32_t h)\n",
         "static __maybe_unused uint32_t hash_string_rope(JSValueConst val, uint32_t h)\n",
         "hash_string_rope unused",
+    );
+
+    // A string that is not an atom keeps its Map hash in its header (see
+    // patch/map_hash.c): appending in place changes its text, so forget it. An
+    // atom must not change at all: the atom table finds it by its characters.
+    patch_once(
+        src,
+        "    if (JS_REF_COUNT(p1) == 1 && p1->is_wide_char == p2->is_wide_char\n    &&  js_malloc_usable_size(ctx, p1) >= sizeof(*p1) + ((p1->len + p2->len) << p2->is_wide_char) + 1 - p1->is_wide_char) {\n        /* Concatenate in place in available space at the end of p1 */\n",
+        "    if (JS_REF_COUNT(p1) == 1 && p1->atom_type == 0 && p1->is_wide_char == p2->is_wide_char\n    &&  js_malloc_usable_size(ctx, p1) >= sizeof(*p1) + ((p1->len + p2->len) << p2->is_wide_char) + 1 - p1->is_wide_char) {\n        /* Concatenate in place in available space at the end of p1 */\n        p1->hash = 0;\n",
+        "JS_ConcatString2 in place",
     );
 
     // Lookups take the hash; records with another hash are skipped for keys that are compared
