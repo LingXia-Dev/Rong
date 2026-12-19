@@ -272,4 +272,37 @@ mod tests {
             .expect("QuickJS reports memory usage");
         assert_eq!(unbounded.limit_bytes, None);
     }
+
+    #[test]
+    fn malloc_size_matches_the_full_memory_report() {
+        let runtime = QuickJS::runtime();
+        let context = runtime.context();
+        let raw = unsafe { qjs::JS_GetRuntime(context.as_ref().ctx) };
+        let read = || unsafe { qjs::QJS_GetMallocSize(raw) as u64 };
+        let report = || {
+            runtime
+                .memory_usage()
+                .expect("QuickJS reports memory usage")
+                .allocated_bytes
+        };
+
+        let before = read();
+        assert_eq!(Some(before), report());
+
+        context
+            .eval::<()>(Source::from_bytes(
+                "globalThis.kept = Array.from({ length: 10000 }, (_, i) => ({ i }))",
+            ))
+            .unwrap();
+        let grown = read();
+        assert!(grown > before);
+        assert_eq!(Some(grown), report());
+
+        context
+            .eval::<()>(Source::from_bytes("globalThis.kept = null"))
+            .unwrap();
+        runtime.run_gc();
+        assert!(read() < grown);
+        assert_eq!(Some(read()), report());
+    }
 }
