@@ -6,6 +6,9 @@ package publish.
 
 Release flow summary: see [`docs/releasing.md`](../docs/releasing.md).
 
+Performance tools (A/B runs and profiles with JIT code named) are in
+[`perf/`](perf/README.md).
+
 ## Local verification
 
 ```bash

@@ -32,3 +32,10 @@ This crate is internal to `rong_quickjs`. Enable the `quickjs-jit` feature on
     closures.
   - Stack traces preserve JIT call frames and report the function's entry line
     number.
+
+## Measuring
+
+`tests/logic_bundles.rs` and `tests/view_bundles.rs` benchmark real application bundles and
+UI pages, read from paths in the environment. [`scripts/perf`](../../scripts/perf/README.md)
+compares builds on them (`ab.mjs`) and profiles them with compiled JavaScript functions
+named through the JIT's perf map (`profile.mjs`).
