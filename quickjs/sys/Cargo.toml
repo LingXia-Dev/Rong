@@ -1,6 +1,6 @@
 [package]
 name = "rong_quickjs_sys"
-version = "0.7.1"
+version = "0.7.2"
 edition.workspace = true
 
 description = "QuickJS FFI bindings for RongJS"

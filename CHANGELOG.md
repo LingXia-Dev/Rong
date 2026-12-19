@@ -6,6 +6,84 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-18
+
+Rong 0.9.1 fixes `Map` and `Set` in QuickJS, which could miss keys that
+were present, and makes their lookups much faster. It also replaces
+`rong_s3`'s `rust-s3` dependency with a native client, which changes some
+S3 behaviour (see below), and makes the opt-in QuickJS JIT faster and safer.
+No Rust API is removed; S3 users should read the `rong_s3` changes,
+especially `acl`.
+
+### Package versions
+
+| Package | Version | Notes |
+|---|---|---|
+| `rong_quickjs_sys` | 0.7.2 | `Map`/`Set` fixes, `QJS_GetMallocSize` |
+| `rong_quickjs` | 0.9.1 | `jit::compile_stats` |
+| `rong_quickjs_jit` | 0.9.1 | |
+| `rong_s3` | 0.9.1 | Native client; behaviour changes |
+| `rong_modules` | 0.9.1 | Forwards TLS and `network-observer` features to `rong_s3` |
+
+Every other package keeps its 0.9.0-release version. `rong_quickjs` 0.9.1
+requires `rong_quickjs_sys` 0.7.2, so `cargo update` brings in the `Map`
+fix.
+
+### Fixed
+
+- QuickJS `Map` and `Set` could fail to find a key that was present:
+  - A string key built by concatenation (a rope, made when one side of `+`
+    or a template literal is longer than 512 characters, or the left side
+    longer than 8192) hashed differently from the same text as a flat
+    string. `m.get(a + b)` returned `undefined` after `m.set(ab, v)`, and
+    `Set` could hold the same string twice.
+  - The hash seed was per context, so a map method taken from another
+    context (realm), e.g. `Map.prototype.has.call(m, k)` across contexts,
+    missed every key. The seed is now per runtime.
+  These are fixed in quickjs-ng upstream after its 0.18 release; Rong
+  carries the fix in its patch until the next quickjs-ng release.
+- QuickJS JIT: the borrowed-value rules are enforced in release builds, so
+  a lowering that would free a reference it does not own is refused and the
+  function stays in the interpreter.
+- QuickJS JIT: a compiled self-call checks `JSStackFrame`'s layout, so a
+  quickjs-ng upgrade that adds a field disables the JIT instead of leaving
+  the field uninitialised.
+- QuickJS JIT: builds on 32-bit (NaN-boxing) targets, and reads
+  `jit_enabled` as one byte.
+
+### Performance
+
+- QuickJS `Map`/`Set` lookups are faster: number and object keys hashed
+  only into high bits, so many fell into the same bucket (about 18x faster
+  for integer keys and 5x for object keys in a lookup benchmark). String
+  keys hash eight characters per step and keep their hash on the string,
+  and string literals reuse their atom hash (about 1.5x for long keys).
+  On real UI pages that key memo tables by strings, steady frames take
+  about 30% less time.
+- The opt-in QuickJS JIT (`rong_quickjs_jit`, feature `quickjs-jit`):
+  - SSA lowering for simple functions, two-stage shape-keyed inline caches,
+    borrowed receivers and TypedArray fast paths.
+  - Calls from C (array callbacks, sort comparators, accessors, proxy
+    traps, host calls) enter compiled code directly from `JS_Call`.
+  - Loops count toward `hot_threshold` once per 16 iterations, so a short
+    loop no longer compiles its function in a UI's first render, and
+    Cranelift compiles with `opt_level=none`, which compiles faster with no
+    steady-state loss.
+  - Frame-mode code reads properties and globals through the inline cache
+    and runs operators in place.
+
+### Added
+
+- `QJS_GetMallocSize(rt)` in `rong_quickjs_sys`: the bytes a QuickJS
+  runtime has allocated, in O(1). `JS_ComputeMemoryUsage` walks the whole
+  heap; this is cheap enough to call every frame, for example to set a GC
+  threshold relative to the live heap.
+- `rong::quickjs::jit::compile_stats`: how many functions and bytecode
+  bytes each JIT lowering took, how many were refused, how much machine
+  code was produced and how long compiling took. With `RONG_JIT_PERF_MAP`
+  set, the JIT writes `/tmp/perf-<pid>.map` so a sampling profiler can name
+  compiled JavaScript functions.
+
 ### Changed
 
 - `rong_s3` no longer depends on `rust-s3`: it signs requests (SigV4) and parses
@@ -23,6 +101,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   - `HTTPS_PROXY` and similar environment variables are no longer read; S3
     uses `rong_rt`'s proxy setting, as `fetch` does.
   - Errors carry S3's error code and message, e.g. `HTTP 404 (NoSuchKey: ...)`.
+- An empty S3 `PUT` always sends `Content-Length`, which S3 requires.
+- Listing fails when S3 repeats a continuation token or keeps returning
+  empty truncated pages, instead of looping forever.
 
 ## [0.9.0] - 2026-12-13
 
