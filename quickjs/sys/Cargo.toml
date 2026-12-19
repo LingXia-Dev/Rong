@@ -19,6 +19,7 @@ include = [
     "quickjs.wrapper.h",
     "patch/extra.c",
     "patch/inline.c",
+    "patch/map_hash.c",
     "patch/qjs.c",
     "patch/qjs.h",
     "quickjs-ng/LICENSE",
