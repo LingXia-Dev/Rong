@@ -6,6 +6,22 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Performance
+
+- On Windows (x86_64, MSVC ABI), `rong_quickjs_sys` compiles QuickJS with clang-cl and lets
+  it dispatch bytecode with computed goto, as GCC and clang do on other platforms. cl.exe has
+  no computed goto and gives a slower interpreter: on 15 real UI pages, steady frames take
+  14-15% less time and first frames 15-17% less. clang-cl uses the same headers, C runtime
+  and ABI as cl.exe.
+
+### Changed
+
+- Building `rong_quickjs_sys` for x86_64 Windows (MSVC ABI) needs clang-cl: LLVM
+  (`winget install LLVM.LLVM`) or Visual Studio's "C++ Clang tools for Windows" component.
+  The build script finds it on `PATH`, in `%ProgramFiles%\LLVM\bin` or through `vswhere`,
+  and fails with instructions when it is missing. `RONG_QUICKJS_CC=msvc` builds with cl.exe
+  instead, `RONG_QUICKJS_CC=auto` uses clang-cl only when it is found.
+
 ## [0.9.1] - 2026-12-18
 
 Rong 0.9.1 fixes `Map` and `Set` in QuickJS, which could miss keys that

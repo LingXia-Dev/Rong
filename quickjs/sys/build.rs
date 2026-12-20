@@ -235,7 +235,7 @@ fn patch_once(src: &mut String, anchor: &str, replacement: &str, label: &str) {
     let count = src.matches(anchor).count();
     assert!(
         count == 1,
-        "Map hash patch `{label}`: anchor found {count} times in quickjs-ng/quickjs.c, expected once"
+        "patch `{label}`: anchor found {count} times in quickjs-ng/quickjs.c, expected once"
     );
     *src = src.replacen(anchor, replacement, 1);
 }
@@ -374,6 +374,14 @@ fn merge_quickjs_source(out_dir: &Path, jit_enabled: bool) -> PathBuf {
         std::fs::read_to_string("patch/map_hash.c").expect("Failed to read patch/map_hash.c");
 
     apply_map_hash_fixes(&mut quickjs_c, &map_hash_c.replace("\r\n", "\n"));
+    // clang-cl defines _MSC_VER too, but takes GCC's computed goto: let it dispatch bytecode
+    // through a jump table, as GCC and clang do everywhere else. Only cl.exe needs the switch.
+    patch_once(
+        &mut quickjs_c,
+        "#if defined(EMSCRIPTEN) || defined(_MSC_VER)\n#define DIRECT_DISPATCH  0",
+        "#if defined(EMSCRIPTEN) || (defined(_MSC_VER) && !defined(__clang__))\n#define DIRECT_DISPATCH  0",
+        "computed goto under clang-cl",
+    );
     if jit_enabled {
         apply_jit_hooks(&mut quickjs_c);
     }
@@ -396,7 +404,8 @@ fn build_quickjs(out_dir: &Path, jit_enabled: bool) {
         "linux" if target_env == "ohos" => harmony_setup(&mut build),
         "android" => android_setup(&mut build),
         "ios" => ios_setup(&mut build),
-        _ => {} // macOS, Windows, etc. — cc crate auto-detects
+        "windows" if target_env == "msvc" => msvc_setup(&mut build),
+        _ => {} // macOS, Linux, etc. — cc crate auto-detects
     }
 
     // Include paths
@@ -443,6 +452,120 @@ fn build_quickjs(out_dir: &Path, jit_enabled: bool) {
 
     // Build static library named "quickjs"
     build.compile("quickjs");
+}
+
+/// Compile QuickJS with clang-cl on Windows (MSVC ABI).
+///
+/// cl.exe gives a markedly slower interpreter: it has no computed goto, so bytecode is
+/// dispatched through a `switch`, and its code for the interpreter loop is slower. On real UI
+/// pages, frames take about 15% less time with clang-cl. clang-cl uses the same headers, C
+/// runtime and ABI as cl.exe, so nothing else about the build changes.
+///
+/// clang-cl is required on x86_64 by default: Cargo does not show the build warnings of a
+/// crates.io dependency, so a fallback to cl.exe would cost every downstream user the speed
+/// without telling them. `RONG_QUICKJS_CC` overrides that: `msvc` keeps cl.exe, `auto` uses
+/// clang-cl when it is found and cl.exe otherwise, `clang-cl` requires it on any target. A
+/// compiler set through cc's own variables (`CC_<target>`, `TARGET_CC`, `CC`) wins over all.
+fn msvc_setup(build: &mut cc::Build) {
+    println!("cargo:rerun-if-env-changed=RONG_QUICKJS_CC");
+    let choice = env::var("RONG_QUICKJS_CC").unwrap_or_default();
+    let target = env::var("TARGET").unwrap();
+    let measured = target.starts_with("x86_64-");
+    let required = match choice.as_str() {
+        "msvc" => return,
+        "auto" => false,
+        "clang-cl" => true,
+        // Only x86_64 is measured and tested in CI; other targets opt in with `clang-cl`.
+        "" => measured,
+        other => panic!("RONG_QUICKJS_CC must be `clang-cl`, `auto` or `msvc`, not `{other}`"),
+    };
+    let explicit = [
+        format!("CC_{target}"),
+        format!("CC_{}", target.replace('-', "_")),
+        "TARGET_CC".to_owned(),
+        "CC".to_owned(),
+    ];
+    if explicit.iter().any(|name| env::var_os(name).is_some()) {
+        return;
+    }
+    if !measured && !required {
+        return;
+    }
+    match find_clang_cl() {
+        Some(path) => {
+            build.compiler(path);
+        }
+        None if required => panic!(
+            "QuickJS is compiled with clang-cl on Windows, which makes its interpreter about 15% \
+             faster than with cl.exe, but clang-cl was not found on PATH, in \
+             %ProgramFiles%\\LLVM\\bin or in Visual Studio's C++ Clang tools. Install LLVM \
+             (`winget install LLVM.LLVM`) or Visual Studio's \"C++ Clang tools for Windows\" \
+             component, or set RONG_QUICKJS_CC=msvc to build with cl.exe."
+        ),
+        None => println!(
+            "cargo:warning=QuickJS is compiled with cl.exe because clang-cl was not found; its \
+             interpreter is about 15% slower. Install LLVM (`winget install LLVM.LLVM`)."
+        ),
+    }
+}
+
+/// clang-cl on PATH, from an LLVM install, or from Visual Studio's C++ Clang tools.
+fn find_clang_cl() -> Option<PathBuf> {
+    println!("cargo:rerun-if-env-changed=PATH");
+    let on_path = env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|dir| dir.join("clang-cl.exe"));
+    let program_files = ["ProgramFiles", "ProgramW6432"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(|dir| {
+            Path::new(&dir)
+                .join("LLVM")
+                .join("bin")
+                .join("clang-cl.exe")
+        });
+    let host_dir = if env::var("HOST").unwrap_or_default().starts_with("aarch64") {
+        "ARM64"
+    } else {
+        "x64"
+    };
+    let visual_studio = env::var_os("ProgramFiles(x86)")
+        .map(|dir| {
+            Path::new(&dir)
+                .join("Microsoft Visual Studio")
+                .join("Installer")
+                .join("vswhere.exe")
+        })
+        .and_then(|vswhere| {
+            Command::new(vswhere)
+                .args([
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Llvm.Clang",
+                    "-property",
+                    "installationPath",
+                ])
+                .output()
+                .ok()
+        })
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|out| out.lines().next().map(str::trim).map(PathBuf::from))
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| {
+            dir.join("VC")
+                .join("Tools")
+                .join("Llvm")
+                .join(host_dir)
+                .join("bin")
+                .join("clang-cl.exe")
+        });
+    on_path
+        .chain(program_files)
+        .chain(visual_studio)
+        .find(|path| path.is_file())
 }
 
 fn generate_binding(out_dir: &str, jit_enabled: bool) {
