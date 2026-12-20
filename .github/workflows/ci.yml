@@ -285,6 +285,10 @@ jobs:
             os: macos-15
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
+    env:
+      # QuickJS is built with clang-cl on Windows (quickjs/sys/build.rs); fail rather than
+      # test a cl.exe build if the runner has no clang-cl.
+      RONG_QUICKJS_CC: ${{ startsWith(matrix.os, 'windows') && 'clang-cl' || 'auto' }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
