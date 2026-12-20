@@ -454,27 +454,31 @@ fn build_quickjs(out_dir: &Path, jit_enabled: bool) {
     build.compile("quickjs");
 }
 
-/// Compile QuickJS with clang-cl on Windows (MSVC ABI) when it is installed.
+/// Compile QuickJS with clang-cl on Windows (MSVC ABI).
 ///
 /// cl.exe gives a markedly slower interpreter: it has no computed goto, so bytecode is
 /// dispatched through a `switch`, and its code for the interpreter loop is slower. On real UI
 /// pages, frames take about 15% less time with clang-cl. clang-cl uses the same headers, C
 /// runtime and ABI as cl.exe, so nothing else about the build changes.
 ///
-/// `RONG_QUICKJS_CC` picks the compiler: `auto` (the default) uses clang-cl when it is found
-/// and cl.exe otherwise, `clang-cl` fails the build without it (for release builds that must
-/// not lose the speed silently), `msvc` keeps cl.exe. A compiler set through cc's own
-/// variables (`CC_<target>`, `TARGET_CC`, `CC`) wins over all three.
+/// clang-cl is required on x86_64 by default: Cargo does not show the build warnings of a
+/// crates.io dependency, so a fallback to cl.exe would cost every downstream user the speed
+/// without telling them. `RONG_QUICKJS_CC` overrides that: `msvc` keeps cl.exe, `auto` uses
+/// clang-cl when it is found and cl.exe otherwise, `clang-cl` requires it on any target. A
+/// compiler set through cc's own variables (`CC_<target>`, `TARGET_CC`, `CC`) wins over all.
 fn msvc_setup(build: &mut cc::Build) {
     println!("cargo:rerun-if-env-changed=RONG_QUICKJS_CC");
     let choice = env::var("RONG_QUICKJS_CC").unwrap_or_default();
+    let target = env::var("TARGET").unwrap();
+    let measured = target.starts_with("x86_64-");
     let required = match choice.as_str() {
         "msvc" => return,
-        "" | "auto" => false,
+        "auto" => false,
         "clang-cl" => true,
-        other => panic!("RONG_QUICKJS_CC must be `auto`, `clang-cl` or `msvc`, not `{other}`"),
+        // Only x86_64 is measured and tested in CI; other targets opt in with `clang-cl`.
+        "" => measured,
+        other => panic!("RONG_QUICKJS_CC must be `clang-cl`, `auto` or `msvc`, not `{other}`"),
     };
-    let target = env::var("TARGET").unwrap();
     let explicit = [
         format!("CC_{target}"),
         format!("CC_{}", target.replace('-', "_")),
@@ -484,8 +488,7 @@ fn msvc_setup(build: &mut cc::Build) {
     if explicit.iter().any(|name| env::var_os(name).is_some()) {
         return;
     }
-    if !target.starts_with("x86_64-") && !required {
-        // Only x86_64 is measured and tested in CI; other targets opt in with `clang-cl`.
+    if !measured && !required {
         return;
     }
     match find_clang_cl() {
@@ -493,14 +496,15 @@ fn msvc_setup(build: &mut cc::Build) {
             build.compiler(path);
         }
         None if required => panic!(
-            "RONG_QUICKJS_CC=clang-cl, but clang-cl was not found on PATH, in \
-             %ProgramFiles%\\LLVM\\bin or in Visual Studio's C++ Clang tools. Install LLVM or \
-             that Visual Studio component, or set RONG_QUICKJS_CC=msvc."
+            "QuickJS is compiled with clang-cl on Windows, which makes its interpreter about 15% \
+             faster than with cl.exe, but clang-cl was not found on PATH, in \
+             %ProgramFiles%\\LLVM\\bin or in Visual Studio's C++ Clang tools. Install LLVM \
+             (`winget install LLVM.LLVM`) or Visual Studio's \"C++ Clang tools for Windows\" \
+             component, or set RONG_QUICKJS_CC=msvc to build with cl.exe."
         ),
         None => println!(
             "cargo:warning=QuickJS is compiled with cl.exe because clang-cl was not found; its \
-             interpreter is about 15% slower. Install LLVM, or set RONG_QUICKJS_CC=msvc to keep \
-             cl.exe without this warning."
+             interpreter is about 15% slower. Install LLVM (`winget install LLVM.LLVM`)."
         ),
     }
 }
