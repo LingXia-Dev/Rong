@@ -104,6 +104,19 @@ unsafe extern "C" fn should_terminate(
     false
 }
 
+/// Creates a VM, the process's first one alone. JSC sets its heap allocator up as the first VM
+/// is made, and that is not thread-safe: two threads making the first VMs at once now and then
+/// crash inside `JSContextGroupCreate`. Later VMs are made in parallel.
+fn create_context_group() -> *const jsc::OpaqueJSContextGroup {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    let mut raw = std::ptr::null();
+    FIRST.call_once(|| raw = unsafe { jsc::JSContextGroupCreate() });
+    if raw.is_null() {
+        raw = unsafe { jsc::JSContextGroupCreate() };
+    }
+    raw
+}
+
 impl JSRuntimeImpl for JSCRuntime {
     type RawRuntime = *const jsc::OpaqueJSContextGroup;
     type Context = JSCContext;
@@ -117,7 +130,7 @@ impl JSRuntimeImpl for JSCRuntime {
         #[cfg(jsc_source)]
         jsc::ensure_initialized();
         Self {
-            raw: unsafe { jsc::JSContextGroupCreate() },
+            raw: create_context_group(),
             #[cfg(jsc_interrupt)]
             watchdog_state: Cell::new(std::ptr::null_mut()),
             #[cfg(jsc_source)]

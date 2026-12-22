@@ -6,6 +6,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Fixed
+
+- JavaScriptCore: threads that made the process's first runtimes at the same time could crash
+  inside JSC. The first VM is now made alone; later ones still in parallel.
+
 ### Performance
 
 - On Windows (x86_64, MSVC ABI), `rong_quickjs_sys` compiles QuickJS with clang-cl and lets
