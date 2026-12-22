@@ -6,10 +6,26 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-22
+
+Rong 0.9.3 lets a network observer show where a request spent its time:
+DNS, connect, TLS and sending, and which connection carried it. The new
+fields are additive.
+
+### Package versions
+
+| Package | Version | Notes |
+|---|---|---|
+| `rong_rt` | 0.7.1 | Connection timings for the network observer |
+
+Every other package keeps its 0.9.2-release version; `cargo update` brings
+it in.
+
 ### Added
 
 - `rong_rt` (`network-observer`): `NetworkResponseHead` reports `request_sent`, `dns`,
-  `connect`, `tls`, `connection_reused` and `remote_addr`.
+  `connect`, `tls`, `connection_reused` and `remote_addr`. A request served by a pooled
+  connection reports `connection_reused` and no `dns`, `connect` or `tls`.
 
 ## [0.9.2] - 2026-12-21
 
