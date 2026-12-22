@@ -6,6 +6,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Added
+
+- `rong_rt` (`network-observer`): `NetworkResponseHead` reports `request_sent`, `dns`,
+  `connect`, `tls`, `connection_reused` and `remote_addr`.
+
 ## [0.9.2] - 2026-12-21
 
 Rong 0.9.2 fixes a rare crash on iOS and macOS when several threads start

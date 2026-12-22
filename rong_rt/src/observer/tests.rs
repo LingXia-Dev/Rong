@@ -1,3 +1,4 @@
+use super::enabled::ConnectTimings;
 use super::*;
 use crate::http::{
     HttpBody, RequestOptions, collect_body, post_json_bytes, send, send_stream,
@@ -11,12 +12,14 @@ use axum::routing::{get, post, put};
 use bytes::Bytes;
 use http::{Method, StatusCode, Uri, Version, header};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper_util::client::legacy::connect::{Connection, HttpConnector, HttpInfo};
 use std::convert::Infallible;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
+use tower_service::Service;
 
 // The observer slot is process-wide; tests that install one take turns.
 static OBSERVER_LOCK: Mutex<()> = Mutex::new(());
@@ -340,6 +343,10 @@ fn small_body_reports_full_lifecycle_in_order() {
         assert_eq!(head.status, StatusCode::OK);
         assert_eq!(head.version, Version::HTTP_11);
         assert_eq!(head.headers[header::CONTENT_LENGTH], "5");
+        let sent = head
+            .request_sent
+            .expect("GET request_sent should be stamped when hyper checks body");
+        assert!(sent <= head.time_to_first_byte);
         assert_eq!(t.body, b"hello");
         let end = t.end.as_ref().unwrap();
         assert_eq!(end.outcome, NetworkOutcome::Completed);
@@ -440,7 +447,12 @@ fn request_body_is_reported() {
         assert_eq!(t.request_body, payload);
         assert_eq!(t.body, payload);
         assert!(!t.request_chunk_times.is_empty());
-        let head_at = start.started_at + t.head.as_ref().unwrap().time_to_first_byte;
+        let head = t.head.as_ref().unwrap();
+        let sent = head
+            .request_sent
+            .expect("POST request_sent should be stamped after body finishes");
+        assert!(sent <= head.time_to_first_byte);
+        let head_at = start.started_at + head.time_to_first_byte;
         assert!(t.request_chunk_times.iter().all(|at| *at <= head_at));
     });
 }
@@ -962,6 +974,141 @@ fn upload_body_size_falls_back_to_content_length() {
         let traces = installed.recording.ended(1, |r| r.for_owner("sized")).await;
         let start = traces[0].start.as_ref().unwrap();
         assert_eq!(start.body_size, Some(1234));
+        // hyper stops polling a sized stream at its declared length.
+        let head = traces[0].head.as_ref().unwrap();
+        let sent = head
+            .request_sent
+            .expect("a sized streamed upload must report request_sent");
+        assert!(sent <= head.time_to_first_byte);
         assert!(start.started_at_system <= std::time::SystemTime::now());
+    });
+}
+
+#[test]
+fn fresh_and_reused_connections_report_connect_timings_and_remote_addr() {
+    let installed = Installed::new();
+    run(async {
+        let addr = spawn_server().await;
+        let url = format!("http://{addr}/small");
+        let r1 = scope_network_owner(owner("conn-timing"), async {
+            send(get_request(&url), RequestOptions::new()).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(collect_body(r1.body).await.unwrap(), "hello");
+
+        let r2 = scope_network_owner(owner("conn-timing"), async {
+            send(get_request(&url), RequestOptions::new()).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(collect_body(r2.body).await.unwrap(), "hello");
+
+        let traces = installed
+            .recording
+            .ended(2, |r| r.for_owner("conn-timing"))
+            .await;
+        assert_eq!(traces.len(), 2);
+
+        let first = traces[0].head.as_ref().unwrap();
+        assert!(
+            !first.connection_reused,
+            "first request must open a new connection"
+        );
+        assert!(
+            first.connect.is_some(),
+            "fresh connection must report TCP connect timing"
+        );
+        assert!(first.tls.is_none(), "plain HTTP must not report TLS timing");
+        assert_eq!(first.remote_addr, Some(addr));
+
+        let second = traces[1].head.as_ref().unwrap();
+        assert!(
+            second.connection_reused,
+            "second request should reuse keep-alive connection"
+        );
+        assert!(
+            second.connect.is_none(),
+            "reused connection has no TCP connect phase"
+        );
+        assert!(second.dns.is_none(), "reused connection has no DNS phase");
+        assert!(second.tls.is_none(), "reused connection has no TLS phase");
+        assert_eq!(second.remote_addr, Some(addr));
+    });
+}
+
+#[test]
+fn a_resolved_host_reports_dns_timing() {
+    let installed = Installed::new();
+    run(async {
+        let addr = spawn_server().await;
+        let url = format!("http://localhost:{}/small", addr.port());
+        let response = scope_network_owner(owner("dns-timing"), async {
+            send(get_request(&url), RequestOptions::new()).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(collect_body(response.body).await.unwrap(), "hello");
+
+        let traces = installed
+            .recording
+            .ended(1, |r| r.for_owner("dns-timing"))
+            .await;
+        let head = traces[0].head.as_ref().unwrap();
+        assert!(head.dns.is_some(), "a named host must report DNS timing");
+        assert!(head.connect.is_some());
+        assert!(!head.connection_reused);
+        assert_eq!(head.remote_addr, Some(addr));
+    });
+}
+
+/// A live loopback connection's addresses, as hyper reports them.
+async fn loopback_info(addr: SocketAddr) -> (impl Send, HttpInfo) {
+    let mut connector = HttpConnector::new();
+    let url: Uri = format!("http://{addr}/").parse().unwrap();
+    std::future::poll_fn(|cx| connector.poll_ready(cx))
+        .await
+        .unwrap();
+    let conn = connector.call(url).await.unwrap();
+    let mut extensions = http::Extensions::new();
+    conn.connected().get_extras(&mut extensions);
+    let info = extensions.remove().unwrap();
+    (conn, info)
+}
+
+#[test]
+fn connect_phases_are_split_and_dropped_for_another_connection() {
+    run(async {
+        let addr = spawn_server().await;
+        // Both stay open, so their local addresses differ.
+        let (_opened_conn, opened) = loopback_info(addr).await;
+        let (_pooled_conn, pooled) = loopback_info(addr).await;
+        let ms = Duration::from_millis;
+
+        let timings = ConnectTimings::default();
+        timings.record_dns(ms(10), None);
+        timings.record_tcp(ms(30), Some(addr));
+        timings.record_connected(ms(70), true, Some(&opened));
+
+        let own = timings.snapshot(Some(&opened));
+        assert_eq!(own.dns, Some(ms(10)));
+        assert_eq!(own.connect, Some(ms(20)));
+        assert_eq!(own.tls, Some(ms(40)));
+        assert!(!own.connection_reused);
+
+        // The pool served the request from another connection.
+        let other = timings.snapshot(Some(&pooled));
+        assert!(other.connection_reused);
+        assert_eq!((other.dns, other.connect, other.tls), (None, None, None));
+        assert_eq!(other.remote_addr, Some(addr));
+
+        // A retry starts over.
+        timings.begin_attempt();
+        let cleared = timings.snapshot(None);
+        assert!(cleared.connection_reused);
+        assert_eq!(
+            (cleared.dns, cleared.connect, cleared.tls),
+            (None, None, None)
+        );
     });
 }

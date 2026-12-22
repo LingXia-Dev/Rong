@@ -9,7 +9,9 @@
 pub use enabled::*;
 
 #[cfg(feature = "network-observer")]
-pub(crate) use enabled::{HopId, OwnerCapture, Recorder, blocked, tag_request};
+pub(crate) use enabled::{
+    HopId, OwnerCapture, Recorder, blocked, current_connect_timings, tag_request,
+};
 
 #[cfg(not(feature = "network-observer"))]
 pub(crate) use disabled::{HopId, OwnerCapture, Recorder, blocked, tag_request};
@@ -33,16 +35,19 @@ mod enabled {
     use http::{HeaderMap, Method, StatusCode, Uri, Version};
     use http_body::{Body, Frame, SizeHint};
     use http_body_util::{BodyExt, combinators::BoxBody};
+    use hyper_util::client::legacy::connect::HttpInfo;
     use std::fmt;
     use std::future::Future;
+    use std::net::SocketAddr;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, RwLock};
+    use std::sync::{Arc, Mutex, RwLock};
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant, SystemTime};
 
     tokio::task_local! {
         static NETWORK_OWNER: NetworkOwner;
+        static CONNECT_TIMINGS: Arc<ConnectTimings>;
     }
 
     static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -268,6 +273,21 @@ mod enabled {
         pub version: Version,
         pub headers: HeaderMap,
         pub time_to_first_byte: Duration,
+        /// Elapsed time from request start until the transport finished pulling
+        /// the request body (including connection setup and request write), if
+        /// observed before the response head arrived.
+        pub request_sent: Option<Duration>,
+        /// DNS lookup duration for a newly established connection.
+        pub dns: Option<Duration>,
+        /// TCP (and proxy CONNECT, if configured) connection duration for a
+        /// newly established connection.
+        pub connect: Option<Duration>,
+        /// TLS handshake duration for a newly established HTTPS connection.
+        pub tls: Option<Duration>,
+        /// Whether this request reused a pooled keep-alive connection.
+        pub connection_reused: bool,
+        /// Remote peer socket address (e.g. `93.184.216.34:443`), when known.
+        pub remote_addr: Option<SocketAddr>,
     }
 
     impl NetworkResponseHead {
@@ -284,7 +304,43 @@ mod enabled {
                 version,
                 headers,
                 time_to_first_byte,
+                request_sent: None,
+                dns: None,
+                connect: None,
+                tls: None,
+                connection_reused: false,
+                remote_addr: None,
             }
+        }
+
+        pub fn with_request_sent(mut self, request_sent: Option<Duration>) -> Self {
+            self.request_sent = request_sent;
+            self
+        }
+
+        pub fn with_dns(mut self, dns: Option<Duration>) -> Self {
+            self.dns = dns;
+            self
+        }
+
+        pub fn with_connect(mut self, connect: Option<Duration>) -> Self {
+            self.connect = connect;
+            self
+        }
+
+        pub fn with_tls(mut self, tls: Option<Duration>) -> Self {
+            self.tls = tls;
+            self
+        }
+
+        pub fn with_connection_reused(mut self, connection_reused: bool) -> Self {
+            self.connection_reused = connection_reused;
+            self
+        }
+
+        pub fn with_remote_addr(mut self, remote_addr: Option<SocketAddr>) -> Self {
+            self.remote_addr = remote_addr;
+            self
         }
     }
 
@@ -466,10 +522,99 @@ mod enabled {
         }
     }
 
+    const UNSET_NS: u64 = u64::MAX;
+
+    #[derive(Default)]
+    struct ConnectTimingsInner {
+        dns: Option<Duration>,
+        tcp_total: Option<Duration>,
+        tls: Option<Duration>,
+        connected: bool,
+        /// Local address of the connection opened for this request.
+        local_addr: Option<SocketAddr>,
+        remote_addr: Option<SocketAddr>,
+    }
+
+    /// Per-request connection setup timing collector, scoped around `client.request(req)`.
+    #[derive(Default)]
+    pub(crate) struct ConnectTimings {
+        inner: Mutex<ConnectTimingsInner>,
+    }
+
+    pub(super) struct ConnectSnapshot {
+        pub(super) dns: Option<Duration>,
+        pub(super) connect: Option<Duration>,
+        pub(super) tls: Option<Duration>,
+        pub(super) connection_reused: bool,
+        pub(super) remote_addr: Option<SocketAddr>,
+    }
+
+    impl ConnectTimings {
+        pub(crate) fn begin_attempt(&self) {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            *inner = ConnectTimingsInner::default();
+        }
+
+        pub(crate) fn record_dns(&self, duration: Duration, addr: Option<SocketAddr>) {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.dns = Some(duration);
+            inner.remote_addr = inner.remote_addr.or(addr);
+        }
+
+        pub(crate) fn record_tcp(&self, tcp_and_dns: Duration, remote_addr: Option<SocketAddr>) {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.tcp_total = Some(tcp_and_dns);
+            inner.remote_addr = remote_addr.or(inner.remote_addr);
+        }
+
+        pub(crate) fn record_connected(
+            &self,
+            total: Duration,
+            is_https: bool,
+            info: Option<&HttpInfo>,
+        ) {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.connected = true;
+            if is_https {
+                let base = inner.tcp_total.unwrap_or(Duration::ZERO);
+                inner.tls = Some(total.saturating_sub(base));
+            }
+            if let Some(info) = info {
+                inner.local_addr = Some(info.local_addr());
+                inner.remote_addr = Some(info.remote_addr());
+            }
+        }
+
+        /// `used` is the connection that carried the response. The pool can hand
+        /// a request an idle connection while the one opened for it is still in
+        /// flight, so the recorded phases count only if the two are the same.
+        pub(super) fn snapshot(&self, used: Option<&HttpInfo>) -> ConnectSnapshot {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let connect = inner
+                .tcp_total
+                .map(|t| t.saturating_sub(inner.dns.unwrap_or(Duration::ZERO)));
+            let reused = !inner.connected
+                || used.is_some_and(|info| inner.local_addr != Some(info.local_addr()));
+            ConnectSnapshot {
+                dns: inner.dns.filter(|_| !reused),
+                connect: connect.filter(|_| !reused),
+                tls: inner.tls.filter(|_| !reused),
+                connection_reused: reused,
+                remote_addr: used.map(|info| info.remote_addr()).or(inner.remote_addr),
+            }
+        }
+    }
+
+    pub(crate) fn current_connect_timings() -> Option<Arc<ConnectTimings>> {
+        CONNECT_TIMINGS.try_with(Arc::clone).ok()
+    }
+
     struct Active {
         observer: Arc<dyn NetworkObserver>,
         id: NetworkRequestId,
         started: Instant,
+        request_sent_ns: Arc<AtomicU64>,
+        connect_timings: Arc<ConnectTimings>,
         response_bytes: u64,
     }
 
@@ -486,7 +631,9 @@ mod enabled {
             let started = Instant::now();
             let start = start_event(request, request.body().size_hint().exact(), started);
             let id = start.id;
+            let declared_len = start.body_size;
             observer.on_event(NetworkEvent::RequestStart(start));
+            let request_sent_ns = Arc::new(AtomicU64::new(UNSET_NS));
             let body = std::mem::replace(
                 request.body_mut(),
                 http_body_util::Empty::new().map_err(|e| match e {}).boxed(),
@@ -495,18 +642,44 @@ mod enabled {
                 inner: body,
                 observer: observer.clone(),
                 id,
+                started,
+                declared_len,
+                pulled: 0,
+                request_sent_ns: request_sent_ns.clone(),
             }
             .boxed();
             Self(Some(Active {
                 observer,
                 id,
                 started,
+                request_sent_ns,
+                connect_timings: Arc::new(ConnectTimings::default()),
                 response_bytes: 0,
             }))
         }
 
+        pub(crate) async fn scope_connect<F: Future>(&self, future: F) -> F::Output {
+            if let Some(active) = &self.0 {
+                CONNECT_TIMINGS
+                    .scope(active.connect_timings.clone(), future)
+                    .await
+            } else {
+                future.await
+            }
+        }
+
         pub(crate) fn response_head(&self, parts: &http::response::Parts) {
             if let Some(active) = &self.0 {
+                let ttfb = active.started.elapsed();
+                let snap = active
+                    .connect_timings
+                    .snapshot(parts.extensions.get::<HttpInfo>());
+                let connect_sum = snap.dns.unwrap_or(Duration::ZERO)
+                    + snap.connect.unwrap_or(Duration::ZERO)
+                    + snap.tls.unwrap_or(Duration::ZERO);
+                let raw_ns = active.request_sent_ns.load(Ordering::Acquire);
+                let request_sent = (raw_ns != UNSET_NS)
+                    .then(|| Duration::from_nanos(raw_ns).max(connect_sum).min(ttfb));
                 active
                     .observer
                     .on_event(NetworkEvent::ResponseHead(NetworkResponseHead {
@@ -514,7 +687,13 @@ mod enabled {
                         status: parts.status,
                         version: parts.version,
                         headers: parts.headers.clone(),
-                        time_to_first_byte: active.started.elapsed(),
+                        time_to_first_byte: ttfb,
+                        request_sent,
+                        dns: snap.dns,
+                        connect: snap.connect,
+                        tls: snap.tls,
+                        connection_reused: snap.connection_reused,
+                        remote_addr: snap.remote_addr,
                     }));
             }
         }
@@ -568,6 +747,28 @@ mod enabled {
         inner: BoxBody<Bytes, std::io::Error>,
         observer: Arc<dyn NetworkObserver>,
         id: NetworkRequestId,
+        started: Instant,
+        /// Body length known up front. hyper stops polling once it is written,
+        /// so a streamed body never gets to report its own end.
+        declared_len: Option<u64>,
+        pulled: u64,
+        request_sent_ns: Arc<AtomicU64>,
+    }
+
+    impl ObservedBody {
+        fn stamp_sent(&self) {
+            let elapsed = self
+                .started
+                .elapsed()
+                .as_nanos()
+                .min((u64::MAX - 1) as u128) as u64;
+            let _ = self.request_sent_ns.compare_exchange(
+                UNSET_NS,
+                elapsed,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
     }
 
     impl Body for ObservedBody {
@@ -579,22 +780,36 @@ mod enabled {
             cx: &mut Context<'_>,
         ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
             let poll = Pin::new(&mut self.inner).poll_frame(cx);
-            if let Poll::Ready(Some(Ok(frame))) = &poll
-                && let Some(data) = frame.data_ref()
-                && !data.is_empty()
-            {
-                self.observer
-                    .on_event(NetworkEvent::RequestBodyChunk(NetworkBodyChunk::new(
-                        self.id,
-                        data.clone(),
-                        Instant::now(),
-                    )));
+            match &poll {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref()
+                        && !data.is_empty()
+                    {
+                        self.pulled += data.len() as u64;
+                        self.observer.on_event(NetworkEvent::RequestBodyChunk(
+                            NetworkBodyChunk::new(self.id, data.clone(), Instant::now()),
+                        ));
+                    }
+                    if self.inner.is_end_stream()
+                        || self.declared_len.is_some_and(|len| self.pulled >= len)
+                    {
+                        self.stamp_sent();
+                    }
+                }
+                Poll::Ready(None) => {
+                    self.stamp_sent();
+                }
+                _ => {}
             }
             poll
         }
 
         fn is_end_stream(&self) -> bool {
-            self.inner.is_end_stream()
+            let ended = self.inner.is_end_stream();
+            if ended {
+                self.stamp_sent();
+            }
+            ended
         }
 
         fn size_hint(&self) -> SizeHint {
@@ -649,6 +864,10 @@ mod disabled {
         #[inline(always)]
         pub(crate) fn start(_request: &mut http::Request<BoxBody<Bytes, std::io::Error>>) -> Self {
             Self
+        }
+        #[inline(always)]
+        pub(crate) async fn scope_connect<F: Future>(&self, future: F) -> F::Output {
+            future.await
         }
         #[inline(always)]
         pub(crate) fn response_head(&self, _parts: &http::response::Parts) {}

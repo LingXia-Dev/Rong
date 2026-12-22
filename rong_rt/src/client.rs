@@ -49,6 +49,19 @@ fn body_frame_timeout(
     ))
 }
 
+#[cfg(feature = "network-observer")]
+type HttpClient = Client<
+    RetryConnect<
+        TimedTlsConnector<
+            hyper_rustls::HttpsConnector<
+                TimedTcpConnector<ProxyConnector<HttpConnector<GuardedResolver>>>,
+            >,
+        >,
+    >,
+    BoxBody<Bytes, Error>,
+>;
+
+#[cfg(not(feature = "network-observer"))]
 type HttpClient = Client<
     RetryConnect<hyper_rustls::HttpsConnector<ProxyConnector<HttpConnector<GuardedResolver>>>>,
     BoxBody<Bytes, Error>,
@@ -125,6 +138,103 @@ fn is_connection_reset(error: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+#[cfg(feature = "network-observer")]
+fn connection_info<T: hyper_util::client::legacy::connect::Connection>(
+    conn: &T,
+) -> Option<hyper_util::client::legacy::connect::HttpInfo> {
+    let mut exts = http::Extensions::new();
+    conn.connected().get_extras(&mut exts);
+    exts.remove()
+}
+
+/// Records TCP (+ optional HTTP proxy CONNECT) setup duration and remote peer address.
+#[cfg(feature = "network-observer")]
+#[derive(Clone, Debug)]
+struct TimedTcpConnector<C> {
+    inner: C,
+}
+
+#[cfg(feature = "network-observer")]
+impl<C> Service<Uri> for TimedTcpConnector<C>
+where
+    C: Service<Uri> + Clone + Send + 'static,
+    C::Response: hyper_util::client::legacy::connect::Connection + Send + 'static,
+    C::Error: Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
+    C::Future: Send + 'static,
+{
+    type Response = C::Response;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let timings = crate::observer::current_connect_timings();
+        let started = Instant::now();
+        let fut = self.inner.call(uri);
+        async move {
+            let conn = fut.await.map_err(Into::into)?;
+            if let Some(timings) = timings {
+                let remote_addr = connection_info(&conn).map(|info| info.remote_addr());
+                timings.record_tcp(started.elapsed(), remote_addr);
+            }
+            Ok(conn)
+        }
+        .boxed()
+    }
+}
+
+/// Records TLS handshake duration (for `https://`) and marks that a fresh connection was opened.
+#[cfg(feature = "network-observer")]
+#[derive(Clone, Debug)]
+struct TimedTlsConnector<C> {
+    inner: C,
+}
+
+#[cfg(feature = "network-observer")]
+impl<C> Service<Uri> for TimedTlsConnector<C>
+where
+    C: Service<Uri> + Clone + Send + 'static,
+    C::Response: hyper_util::client::legacy::connect::Connection + Send + 'static,
+    C::Error: Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
+    C::Future: Send + 'static,
+{
+    type Response = C::Response;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let timings = crate::observer::current_connect_timings();
+        if let Some(timings) = &timings {
+            timings.begin_attempt();
+        }
+        let is_https = uri.scheme_str() == Some("https");
+        let started = Instant::now();
+        let fut = self.inner.call(uri);
+        async move {
+            let conn = fut.await.map_err(Into::into)?;
+            if let Some(timings) = timings {
+                let info = connection_info(&conn);
+                timings.record_connected(started.elapsed(), is_https, info.as_ref());
+            }
+            Ok(conn)
+        }
+        .boxed()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct GuardedResolver {
     inner: GaiResolver,
@@ -153,9 +263,17 @@ impl Service<Name> for GuardedResolver {
     fn call(&mut self, name: Name) -> Self::Future {
         let host = name.as_str().to_string();
         let guard = crate::http::current_network_access_guard();
+        #[cfg(feature = "network-observer")]
+        let timings = crate::observer::current_connect_timings();
+        #[cfg(feature = "network-observer")]
+        let started = Instant::now();
         let resolve = self.inner.call(name);
         async move {
             let addresses: Vec<_> = resolve.await?.collect();
+            #[cfg(feature = "network-observer")]
+            if let Some(timings) = timings {
+                timings.record_dns(started.elapsed(), addresses.first().copied());
+            }
             if let Some(guard) = guard {
                 for address in &addresses {
                     guard
@@ -366,6 +484,19 @@ fn build_client(proxy: Option<ProxyConfig>, connect_timeout: Option<Duration>) -
         proxy_connector.add_proxy(proxy);
     }
 
+    #[cfg(feature = "network-observer")]
+    let https = TimedTlsConnector {
+        inner: HttpsConnectorBuilder::new()
+            .with_provider_and_webpki_roots(provider)
+            .expect("failed to configure TLS root store")
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(TimedTcpConnector {
+                inner: proxy_connector,
+            }),
+    };
+
+    #[cfg(not(feature = "network-observer"))]
     let https = HttpsConnectorBuilder::new()
         .with_provider_and_webpki_roots(provider)
         .expect("failed to configure TLS root store")
@@ -514,13 +645,14 @@ async fn process_request(
     const READ_FRAME_TIMEOUT: Duration = Duration::from_secs(120);
     let request_deadline = Instant::now().checked_add(request_timeout);
 
+    let req_fut = recorder.scope_connect(client.request(req));
     let sent = if let Some(signal) = abort_signal.as_ref() {
         tokio::select! {
-            res = timeout(request_timeout, client.request(req)) => Some(res),
+            res = timeout(request_timeout, req_fut) => Some(res),
             _ = signal.cancelled() => None,
         }
     } else {
-        Some(timeout(request_timeout, client.request(req)).await)
+        Some(timeout(request_timeout, req_fut).await)
     };
     let resp = match sent {
         Some(Ok(Ok(r))) => r,
