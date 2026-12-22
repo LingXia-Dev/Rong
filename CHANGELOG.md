@@ -6,6 +6,22 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-21
+
+Rong 0.9.2 fixes a rare crash on iOS and macOS when several threads start
+JavaScriptCore at once, and makes QuickJS faster on Windows. Building
+QuickJS for x86_64 Windows now needs clang-cl (see Changed). No API changes.
+
+### Package versions
+
+| Package | Version | Notes |
+|---|---|---|
+| `rong_jscore` | 0.9.1 | First-VM crash fix |
+| `rong_quickjs_sys` | 0.7.3 | Built with clang-cl on x86_64 Windows |
+
+Every other package keeps its 0.9.1-release version; `cargo update` brings
+both in.
+
 ### Fixed
 
 - JavaScriptCore: threads that made the process's first runtimes at the same time could crash
