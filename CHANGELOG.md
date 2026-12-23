@@ -6,6 +6,23 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-22
+
+Rong 0.9.4 makes interrupting QuickJS reliable: a script that keeps queuing
+promise jobs can no longer hold its thread after an interruption or a task
+timeout. No API changes for applications.
+
+### Package versions
+
+| Package | Version | Notes |
+|---|---|---|
+| `rong_core` | 0.9.1 | Interruption also drops queued promise jobs |
+| `rong_quickjs` | 0.9.2 | Endless promise-job chain fix |
+| `rong_quickjs_sys` | 0.7.4 | Lets the engine drop its queued jobs |
+
+Every other package keeps its 0.9.3-release version; `cargo update` brings
+all three in.
+
 ### Fixed
 
 - `rong_quickjs`: an interruption or task timeout ends an endless chain of promise jobs. The abort
