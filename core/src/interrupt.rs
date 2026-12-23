@@ -14,6 +14,14 @@ const SUPPORT_UNKNOWN: u8 = 0;
 const SUPPORT_COOPERATIVE: u8 = 1;
 const SUPPORT_PREEMPTIVE: u8 = 2;
 
+pub(crate) fn interrupted_error() -> crate::RongJSError {
+    crate::HostError::new(
+        crate::error::E_INTERRUPTED,
+        "JavaScript execution was interrupted",
+    )
+    .into()
+}
+
 /// The interruption behavior provided by a runtime's JavaScript engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InterruptMode {
@@ -208,6 +216,12 @@ pub struct InterruptSignal {
 }
 
 impl InterruptSignal {
+    /// Whether a request is active, for an engine to read between jobs: no
+    /// JavaScript is aborted, so nothing is counted.
+    pub fn is_requested(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
     /// Whether the engine must abort the running JavaScript now.
     pub fn should_abort(&self) -> bool {
         let abort = self.flag.load(Ordering::Relaxed);

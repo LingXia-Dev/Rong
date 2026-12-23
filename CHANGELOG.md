@@ -6,6 +6,14 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Fixed
+
+- `rong_quickjs`: an interruption or task timeout ends an endless chain of promise jobs. The abort
+  could land after a job had queued the next one, and running the queue never read the request, so
+  the thread could spin forever, during the request or once it was cleared. An interruption now
+  also drops the jobs still queued. Rust futures waiting for a promise then end with
+  `E_INTERRUPTED`, and rejections those jobs might have handled are not reported.
+
 ## [0.9.3] - 2026-12-22
 
 Rong 0.9.3 lets a network observer show where a request spent its time:

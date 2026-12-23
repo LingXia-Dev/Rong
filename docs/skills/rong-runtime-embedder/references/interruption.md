@@ -76,6 +76,11 @@ interrupt.clear();
 JavaScript is preempted where supported and every new evaluation fails with
 `E_INTERRUPTED`. `clear()` never resumes an aborted script.
 
+QuickJS also drops the promise jobs still queued in the runtime, in every
+context: code after an `await`, `finally` blocks included, does not run. When
+jobs are dropped, every Rust future waiting for a promise of the runtime
+(`Promise::into_future`, `JSFunc::call_async`) ends with `E_INTERRUPTED`.
+
 For independently owned requests, use a scoped guard:
 
 ```rust

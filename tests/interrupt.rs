@@ -528,6 +528,109 @@ fn interrupted_runtime_drop_preempts_pending_jobs() {
     join.join().expect("runtime teardown thread must not panic");
 }
 
+/// A chain of jobs with no end, after `calls` calls that shift where in it
+/// QuickJS's poll lands: once every 10000 calls, so a chain whose calls per job
+/// divide that meets every poll at the same place. An abort that lands after a
+/// job queued its successor does not end the chain.
+#[cfg(any(
+    feature = "primary-quickjs",
+    all(feature = "quickjs", not(feature = "jscore"), not(feature = "jsvm"))
+))]
+fn endless_chain(calls: usize) -> String {
+    format!(
+        "for (let i = 0; i < {calls}; i++) (() => {{}})();
+         const next = () => Promise.resolve().then(next);
+         next();"
+    )
+}
+
+#[cfg(any(
+    feature = "primary-quickjs",
+    all(feature = "quickjs", not(feature = "jscore"), not(feature = "jsvm"))
+))]
+#[test]
+fn an_endless_chain_of_jobs_is_interrupted_wherever_the_poll_lands() {
+    for calls in 0..12 {
+        let running = on_runtime_thread(move |ctx| {
+            let chain: JSFunc = ctx
+                .eval(Source::from_bytes(format!(
+                    "(() => {{ {} __rongInterruptTestStarted(); }})",
+                    endless_chain(calls)
+                )))
+                .expect("the fixture must compile");
+            // The jobs run once the call returns.
+            let _ = chain.call::<_, ()>(None, ());
+
+            // Nothing of the chain is left to go on without the request.
+            let runtime = ctx.runtime();
+            runtime.interrupt_handle().clear();
+            runtime.run_pending_jobs();
+            ctx.eval::<i32>(Source::from_bytes("40 + 2"))
+                .expect("the runtime must be usable again")
+        });
+        running.wait_until_js_started();
+        running.interrupt.interrupt();
+        let value = running
+            .result_rx
+            .recv_timeout(PREEMPT_DEADLINE)
+            .unwrap_or_else(|_| panic!("the chain outlived the request after {calls} calls"));
+        assert_eq!(value, 42);
+        running.join.join().expect("runtime thread must not panic");
+    }
+}
+
+#[cfg(any(
+    feature = "primary-quickjs",
+    all(feature = "quickjs", not(feature = "jscore"), not(feature = "jsvm"))
+))]
+#[test]
+fn a_worker_outlives_a_timed_out_endless_chain_of_jobs() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for calls in 0..9 {
+        let rong = Rong::<RongJS>::builder()
+            .shared()
+            .workers(1)
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let worker = rong.worker(0).unwrap();
+            let error = worker
+                .call_with_timeout(
+                    Duration::from_millis(200),
+                    async move |runtime: JSRuntime, _receiver| -> JSResult<()> {
+                        let source = format!("{} undefined", endless_chain(calls));
+                        runtime.context().eval::<()>(Source::from_bytes(source))?;
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    },
+                )
+                .await
+                .expect_err("the task never ends");
+            assert!(error.is_timeout(), "unexpected error: {error:?}");
+
+            // Long enough for the worker's own 50 ms drain to run again.
+            let next = worker.call_with_timeout(
+                PREEMPT_DEADLINE,
+                async move |runtime: JSRuntime, _receiver| -> JSResult<i32> {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    runtime.context().eval::<i32>(Source::from_bytes("40 + 2"))
+                },
+            );
+            match next.await {
+                Ok(value) => assert_eq!(value, 42),
+                Err(error) => {
+                    // The worker's thread is spinning; dropping the pool would join it.
+                    std::mem::forget(rong);
+                    panic!("the chain held the worker after {calls} calls: {error:?}");
+                }
+            }
+        });
+    }
+}
+
 /// Installs `__arm()`, which requests an interruption from inside the script.
 fn install_arm(ctx: &JSContext, interrupt: InterruptHandle) -> JSResult<()> {
     ctx.global().set(
@@ -562,6 +665,37 @@ fn an_error_thrown_as_a_request_arrives_keeps_its_own_message() {
         .eval::<JSValue>(Source::from_bytes("1"))
         .expect_err("eval while interrupted must fail");
     assert!(next.is_interrupted(), "unexpected error: {next:?}");
+}
+
+#[cfg(any(
+    feature = "primary-quickjs",
+    all(feature = "quickjs", not(feature = "jscore"), not(feature = "jsvm"))
+))]
+#[test]
+fn dropping_queued_jobs_is_not_an_abort_of_the_running_script() {
+    let runtime = RongJS::runtime();
+    let ctx = runtime.context();
+    install_arm(&ctx, runtime.interrupt_handle()).unwrap();
+    let drained = runtime.clone();
+    ctx.global()
+        .set(
+            "__drain",
+            JSFunc::new(&ctx, move || {
+                drained.run_pending_jobs();
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+    let error = ctx
+        .eval::<JSValue>(Source::from_bytes(
+            "Promise.resolve().then(() => {}); __arm(); __drain(); throw new Error('boom')",
+        ))
+        .expect_err("the script throws");
+    assert!(
+        format!("{error:?}").contains("boom"),
+        "the script's own error was replaced: {error:?}"
+    );
 }
 
 #[test]
@@ -675,6 +809,128 @@ fn an_aborted_continuation_ends_the_evaluation_awaiting_it() {
             .expect_err("the continuation was aborted");
         assert!(error.is_interrupted(), "unexpected error: {error:?}");
         interrupt.clear();
+        Ok(())
+    });
+}
+
+/// Awaits `wait`, which must end: a wait nothing ends hangs the test.
+#[cfg(any(
+    feature = "primary-quickjs",
+    all(feature = "quickjs", not(feature = "jscore"), not(feature = "jsvm"))
+))]
+async fn ends<T>(wait: impl Future<Output = JSResult<T>>) -> JSResult<T> {
+    tokio::time::timeout(PREEMPT_DEADLINE, wait)
+        .await
+        .expect("the wait must end")
+}
+
+#[cfg(any(
+    feature = "primary-quickjs",
+    all(feature = "quickjs", not(feature = "jscore"), not(feature = "jsvm"))
+))]
+#[test]
+fn a_wait_ends_when_the_jobs_it_needs_are_dropped() {
+    async_run!(|ctx: JSContext| async move {
+        let runtime = ctx.runtime().clone();
+        let interrupt = runtime.interrupt_handle();
+        install_arm(&ctx, interrupt.clone())?;
+        let source = "globalThis.steps = 0;
+             (async () => { await null; __arm(); await null; steps++; return 1; })()";
+
+        // Dropped while the wait begins.
+        let promise: Promise = ctx.eval(Source::from_bytes(source))?;
+        let error = ends(promise.into_future::<i32>()).await.unwrap_err();
+        assert!(error.is_interrupted(), "unexpected error: {error:?}");
+        interrupt.clear();
+
+        // Dropped before it begins, by a request that is still active.
+        let promise: Promise = ctx.eval(Source::from_bytes(source))?;
+        runtime.run_pending_jobs();
+        runtime.run_pending_jobs();
+        let error = ends(promise.into_future::<i32>()).await.unwrap_err();
+        assert!(error.is_interrupted(), "unexpected error: {error:?}");
+        interrupt.clear();
+
+        // Dropped by the call that returned the promise.
+        let func: JSFunc = ctx.eval(Source::from_bytes(
+            "(async () => { await null; __arm(); await null; steps++; return 1; })",
+        ))?;
+        let error = ends(func.call_async::<_, i32>(None, ())).await.unwrap_err();
+        assert!(error.is_interrupted(), "unexpected error: {error:?}");
+        interrupt.clear();
+
+        // Nothing of the scripts runs later, and new waits are not affected.
+        runtime.run_pending_jobs();
+        assert_eq!(ctx.eval::<i32>(Source::from_bytes("steps"))?, 0);
+        let promise: Promise = ctx.eval(Source::from_bytes(
+            "(async () => { await null; return 2; })()",
+        ))?;
+        assert_eq!(ends(promise.into_future::<i32>()).await?, 2);
+        Ok(())
+    });
+}
+
+#[cfg(any(
+    feature = "primary-quickjs",
+    all(feature = "quickjs", not(feature = "jscore"), not(feature = "jsvm"))
+))]
+#[test]
+fn every_wait_in_progress_ends_when_jobs_are_dropped() {
+    async_run!(|ctx: JSContext| async move {
+        let runtime = ctx.runtime().clone();
+        let interrupt = runtime.interrupt_handle();
+        let waits: Vec<_> = (0..3)
+            .map(|_| {
+                let promise: Promise = ctx
+                    .eval(Source::from_bytes(
+                        "new Promise(resolve => { globalThis.go = resolve; }).then(() => 1)",
+                    ))
+                    .unwrap();
+                spawn_local(promise.into_future::<i32>())
+            })
+            .collect();
+        tokio::task::yield_now().await;
+
+        ctx.eval::<()>(Source::from_bytes("go(); undefined"))?;
+        interrupt.interrupt();
+        runtime.run_pending_jobs();
+        interrupt.clear();
+        for wait in waits {
+            let error = ends(async { wait.await.unwrap() }).await.unwrap_err();
+            assert!(error.is_interrupted(), "unexpected error: {error:?}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn a_request_that_drops_no_jobs_leaves_waits_alone() {
+    async_run!(|ctx: JSContext| async move {
+        let runtime = ctx.runtime().clone();
+        let interrupt = runtime.interrupt_handle();
+        let promise: Promise = ctx.eval(Source::from_bytes(
+            "new Promise(resolve => { globalThis.go = resolve; })",
+        ))?;
+        let wait = spawn_local(promise.into_future::<i32>());
+        tokio::task::yield_now().await;
+
+        interrupt.interrupt();
+        runtime.run_pending_jobs();
+        // One that begins during the request.
+        let (late, resolve, _) = ctx.promise()?;
+        ctx.global().set("goLate", resolve)?;
+        let late = spawn_local(late.into_future::<i32>());
+        tokio::task::yield_now().await;
+        interrupt.clear();
+
+        ctx.eval::<()>(Source::from_bytes("go(7); goLate(8); undefined"))?;
+        for (wait, value) in [(wait, 7), (late, 8)] {
+            let got = tokio::time::timeout(PREEMPT_DEADLINE, wait)
+                .await
+                .expect("the wait must end")
+                .unwrap();
+            assert_eq!(got?, value);
+        }
         Ok(())
     });
 }

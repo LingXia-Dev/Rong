@@ -677,3 +677,43 @@ fn a_queued_call_whose_promise_settles_later_still_gets_its_outcome() {
         Ok(())
     });
 }
+
+/// The handler was still queued when the request dropped the jobs, so nobody
+/// can tell that the rejection would have stayed unhandled.
+#[cfg(any(
+    feature = "primary-quickjs",
+    all(feature = "quickjs", not(feature = "jscore"), not(feature = "jsvm"))
+))]
+#[test]
+fn a_rejection_whose_handler_an_interruption_dropped_is_not_reported() {
+    let runtime = RongJS::runtime();
+    let ctx = runtime.context();
+    let log = track(&ctx, RejectionEvents::ALL)
+        .unwrap()
+        .expect("QuickJS reports both events");
+    let interrupt = runtime.interrupt_handle();
+    let request = interrupt.clone();
+    ctx.global()
+        .set(
+            "__arm",
+            JSFunc::new(&ctx, move || request.interrupt()).unwrap(),
+        )
+        .unwrap();
+    ctx.eval::<()>(Source::from_bytes(
+        "Promise.resolve().then(() => __arm());
+         const late = Promise.reject('late');
+         Promise.resolve().then(() => late.catch(() => {}));
+         undefined",
+    ))
+    .unwrap();
+    runtime.run_pending_jobs();
+    interrupt.clear();
+    runtime.run_pending_jobs();
+    assert!(log.borrow().is_empty(), "reported: {:?}", log.borrow());
+
+    // Later rejections are still reported.
+    ctx.eval::<()>(Source::from_bytes("Promise.reject('next'); undefined"))
+        .unwrap();
+    runtime.run_pending_jobs();
+    assert_eq!(*log.borrow(), ["unhandled: next"]);
+}

@@ -3,12 +3,12 @@ use crate::{
     JSObjectOps, JSResult, JSTypeOf, JSValue, JSValueImpl, PromiseHandlerRegistration, RongJSError,
     function::JSParameterType,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::pin::Pin;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 
 /// Type alias for the return value of `promise()` function
@@ -354,6 +354,64 @@ enum PromiseState<T> {
 
 impl<V: JSValueImpl, T> Unpin for PromiseFuture<V, T> {}
 
+trait Waiter {
+    fn interrupt(&self);
+}
+
+impl<T> Waiter for RefCell<PromiseState<T>> {
+    /// Ends the wait with E_INTERRUPTED unless the promise settled.
+    fn interrupt(&self) {
+        // Borrowed only while a settle callback is storing the outcome.
+        let Ok(mut state) = self.try_borrow_mut() else {
+            return;
+        };
+        if !matches!(&*state, PromiseState::Pending(_)) {
+            return;
+        }
+        let error = PromiseState::Resolved(Err(crate::interrupt::interrupted_error()));
+        let pending = std::mem::replace(&mut *state, error);
+        drop(state);
+        if let PromiseState::Pending(waker) = pending {
+            waker.wake();
+        }
+    }
+}
+
+/// The Rust futures waiting for promises of one runtime. When an interruption
+/// drops the queued jobs, nothing may be left to settle those promises, and
+/// which ones cannot be told: all the waits end.
+#[derive(Default)]
+pub(crate) struct PromiseWaiters {
+    waiting: RefCell<Vec<Weak<dyn Waiter>>>,
+    /// Length at which finished waits are swept out of `waiting`.
+    sweep_at: Cell<usize>,
+    /// Jobs were dropped and no run has completed without a request since.
+    dropped: Cell<bool>,
+}
+
+impl PromiseWaiters {
+    fn add(&self, waiter: Weak<dyn Waiter>) {
+        let mut waiting = self.waiting.borrow_mut();
+        if waiting.len() >= self.sweep_at.get() {
+            waiting.retain(|waiter| waiter.strong_count() > 0);
+            self.sweep_at.set((waiting.len() * 2).max(16));
+        }
+        waiting.push(waiter);
+    }
+
+    pub(crate) fn interrupt_all(&self) {
+        self.dropped.set(true);
+        let waiting = std::mem::take(&mut *self.waiting.borrow_mut());
+        for waiter in waiting.iter().filter_map(Weak::upgrade) {
+            waiter.interrupt();
+        }
+    }
+
+    pub(crate) fn forget_dropped(&self) {
+        self.dropped.set(false);
+    }
+}
+
 fn promise_state_is_pending<T>(state: &Rc<RefCell<PromiseState<T>>>) -> bool {
     matches!(&*state.borrow(), PromiseState::Pending(_))
 }
@@ -463,8 +521,9 @@ where
 
         let ctx = &self.promise.obj.context();
 
-        // Clone state for callbacks
-        let state = self.state.clone().unwrap();
+        let waiter: Rc<dyn Waiter> = state.clone();
+        let runtime = ctx.runtime();
+        runtime.waiters.add(Rc::downgrade(&waiter));
 
         // resolved callback used to wake up future and save resolved value
         let resolve_state = state.clone();
@@ -505,7 +564,13 @@ where
         )
         .unwrap();
 
-        register_future_handlers(ctx, &self.promise, &resolve, &reject, &state)
+        register_future_handlers(ctx, &self.promise, &resolve, &reject, &state)?;
+        // The jobs that would settle it may have been dropped before this wait
+        // began, by a request that is still active.
+        if runtime.waiters.dropped.get() && runtime.interrupt.is_interrupted() {
+            state.interrupt();
+        }
+        Ok(())
     }
 }
 
@@ -554,5 +619,38 @@ where
         }
 
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait(waiters: &PromiseWaiters) -> Rc<RefCell<PromiseState<i32>>> {
+        let state = Rc::new(RefCell::new(PromiseState::Pending(Waker::noop().clone())));
+        let waiter: Rc<dyn Waiter> = state.clone();
+        waiters.add(Rc::downgrade(&waiter));
+        state
+    }
+
+    #[test]
+    fn finished_waits_do_not_pile_up() {
+        let waiters = PromiseWaiters::default();
+        let open = wait(&waiters);
+        for _ in 0..10_000 {
+            wait(&waiters);
+        }
+        assert!(waiters.waiting.borrow().len() <= 32);
+        waiters.interrupt_all();
+        assert!(matches!(&*open.borrow(), PromiseState::Resolved(Err(e)) if e.is_interrupted()));
+    }
+
+    #[test]
+    fn an_interruption_keeps_the_outcome_of_a_settled_wait() {
+        let waiters = PromiseWaiters::default();
+        let settled = wait(&waiters);
+        *settled.borrow_mut() = PromiseState::Resolved(Ok(42));
+        waiters.interrupt_all();
+        assert!(matches!(&*settled.borrow(), PromiseState::Resolved(Ok(42))));
     }
 }

@@ -39,6 +39,18 @@ size_t QJS_GetMallocSize(JSRuntime *rt)
     return rt->malloc_state.malloc_size;
 }
 
+/* Drops every queued job unrun. Freeing a job's values can queue another. */
+void QJS_DiscardPendingJobs(JSRuntime *rt)
+{
+    while (!list_empty(&rt->job_list)) {
+        JSJobEntry *e = list_entry(rt->job_list.next, JSJobEntry, link);
+        list_del(&e->link);
+        for (int i = 0; i < e->argc; i++)
+            JS_FreeValueRT(rt, e->argv[i]);
+        js_free_rt(rt, e);
+    }
+}
+
 int32_t QJS_ValueIdentTag(JSValue v)
 {
     return JS_VALUE_GET_NORM_TAG(v);
