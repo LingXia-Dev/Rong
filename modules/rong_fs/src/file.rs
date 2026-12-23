@@ -6,8 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
-use tokio::sync::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc, watch};
 
 /// Seek origin constants exposed as `Rong.SeekMode`.
 #[js_numeric_enum]
@@ -42,6 +41,10 @@ pub(crate) struct FileOpenOptions {
 #[js_class]
 pub(crate) struct FileHandle {
     file: Arc<Mutex<Option<File>>>,
+    /// Set by `close`, for the streams that hold `file`.
+    closing: Arc<watch::Sender<bool>>,
+    /// Writable streams that may still have something to write.
+    writers: Arc<watch::Sender<usize>>,
 }
 
 /// Low-level random-access file handle returned by `RongFile.open`.
@@ -149,6 +152,10 @@ impl FileHandle {
     /// Close this handle. Further operations fail.
     #[js_method]
     async fn close(&self) -> JSResult<()> {
+        // A stream of this handle that is still open holds the file.
+        self.closing.send_replace(true);
+        // One that has not got to the file yet still has its chunks to write.
+        let _ = self.writers.subscribe().wait_for(|open| *open == 0).await;
         let mut file = self.file.lock().await;
         file.take();
         Ok(())
@@ -158,6 +165,7 @@ impl FileHandle {
     #[js_method(getter, ts_return = "ReadableStream<Uint8Array>")]
     fn readable(&self, ctx: JSContext) -> Option<JSObject> {
         let file = self.file.clone();
+        let mut closing = self.closing.subscribe();
         let (tx, rx) = mpsc::channel::<Result<Bytes, String>>(16);
         let chunk_size = 64 * 1024;
         tokio::task::spawn(async move {
@@ -172,7 +180,16 @@ impl FileHandle {
                 match tokio::io::AsyncReadExt::read_buf(f, &mut buf).await {
                     Ok(0) => break,
                     Ok(_) => {
-                        if tx.send(Ok(buf.split().freeze())).await.is_err() {
+                        let sent = tokio::select! {
+                            biased;
+                            sent = tx.send(Ok(buf.split().freeze())) => sent,
+                            _ = closed(&mut closing) => {
+                                drop(guard);
+                                let _ = tx.send(Err("FileHandle is closed".to_string())).await;
+                                return;
+                            }
+                        };
+                        if sent.is_err() {
                             break;
                         }
                     }
@@ -192,16 +209,26 @@ impl FileHandle {
     #[js_method(getter, ts_return = "WritableStream<Uint8Array>")]
     fn writable(&self) -> JSResult<WritableStream> {
         let file = self.file.clone();
+        let mut closing = self.closing.subscribe();
+        let writer = OpenWriter::new(&self.writers);
         let (tx, mut rx) = mpsc::channel::<Bytes>(128);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         tokio::task::spawn(async move {
+            let _writer = writer;
             let mut guard = file.lock().await;
             let Some(f) = guard.as_mut() else {
                 let _ = done_tx.send(Err("FileHandle is closed".to_string()));
                 return;
             };
             let mut error: Option<String> = None;
-            while let Some(chunk) = rx.recv().await {
+            loop {
+                // What was written before the handle was closed still goes out.
+                let chunk = tokio::select! {
+                    biased;
+                    chunk = rx.recv() => chunk,
+                    _ = closed(&mut closing) => None,
+                };
+                let Some(chunk) = chunk else { break };
                 if let Err(e) = f.write_all(&chunk).await {
                     error = Some(e.to_string());
                     break;
@@ -220,6 +247,30 @@ impl FileHandle {
         Ok(rong_stream::writable_stream_to_sender_with_done(
             tx, done_rx,
         ))
+    }
+}
+
+/// Counts a writable stream until its task is done.
+struct OpenWriter(Arc<watch::Sender<usize>>);
+
+impl OpenWriter {
+    fn new(writers: &Arc<watch::Sender<usize>>) -> Self {
+        writers.send_modify(|open| *open += 1);
+        Self(writers.clone())
+    }
+}
+
+impl Drop for OpenWriter {
+    fn drop(&mut self) {
+        self.0.send_modify(|open| *open -= 1);
+    }
+}
+
+/// Waits until the handle is closed; one that is only collected keeps its
+/// streams.
+async fn closed(closing: &mut watch::Receiver<bool>) {
+    if closing.wait_for(|closed| *closed).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -304,6 +355,8 @@ pub(crate) async fn open_file_internal(
 
     Ok(FileHandle {
         file: Arc::new(Mutex::new(Some(file_handle))),
+        closing: Arc::new(watch::Sender::new(false)),
+        writers: Arc::new(watch::Sender::new(0)),
     })
 }
 

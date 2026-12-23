@@ -673,6 +673,45 @@ describe("Filesystem", () => {
     await cleanupTempDir();
   });
 
+  test("FileHandle.close ends streams that are still open", async () => {
+    await ensureTempDir();
+    const path = getTempPath("handle_close_open_streams.bin");
+    const out = await Rong.file(path).open({ write: true, create: true, truncate: true });
+    const sink = out.writable;
+    const size = 2 * 1024 * 1024;
+    const source = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(size));
+        controller.close();
+      },
+    });
+    await source.pipeTo(sink, { preventClose: true });
+    await out.close();
+    assert.equal((await Rong.file(path).stat()).size, size, "What was piped is written");
+
+    // More than the stream buffers, and nobody reads it.
+    const input = await Rong.file(path).open({ read: true });
+    const reader = input.readable.getReader();
+    await reader.read();
+    await input.close();
+
+    // The pipe tells why the file takes nothing.
+    const idle = new ReadableStream({
+      start(controller) {
+        this.controller = controller;
+      },
+    });
+    let message = "";
+    try {
+      await idle.pipeTo(out.writable);
+    } catch (error) {
+      message = error.message;
+    }
+    assert(message.includes("FileHandle is closed"), message);
+
+    await cleanupTempDir();
+  });
+
   test("FileHandle.writable returns WritableStream", async () => {
     await ensureTempDir();
     const testFile = getTempPath("handle_writable.txt");
