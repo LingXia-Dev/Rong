@@ -315,7 +315,7 @@ This is the pattern used by `ReadableStream` — see `modules/rong_stream/src/re
 | Data source | `mpsc::Receiver<Result<Bytes, String>>` |
 | `next()` | Async method on prototype, borrows `ReadableStream` from `this` |
 | `[Symbol.asyncIterator]` | Installed via `install_async_iterator_symbol()` |
-| `return()` | Not explicitly added (stream drops when receiver is consumed) |
+| `return()` | Cancels the stream; the source is told before it returns a promise |
 | Per-instance setup | Called in `JSReadableStream::new()` after `Class::instance()` |
 
 See: `modules/rong_stream/src/readable.rs` lines 576–633.

@@ -147,6 +147,19 @@ impl DecoderState {
     }
 }
 
+/// The next chunk to transform; `None` too once the output is no longer read,
+/// so whatever feeds the input learns that it is not needed.
+async fn next_input(
+    input: &mut mpsc::Receiver<Bytes>,
+    output: &mpsc::Sender<StreamChunk>,
+) -> Option<Bytes> {
+    tokio::select! {
+        biased;
+        _ = output.closed() => None,
+        chunk = input.recv() => chunk,
+    }
+}
+
 fn spawn_compression_task(
     mut input_rx: mpsc::Receiver<Bytes>,
     output_tx: mpsc::Sender<StreamChunk>,
@@ -155,7 +168,7 @@ fn spawn_compression_task(
     rong::spawn_local(async move {
         let mut encoder = EncoderState::new(format);
 
-        while let Some(chunk) = input_rx.recv().await {
+        while let Some(chunk) = next_input(&mut input_rx, &output_tx).await {
             let result = encoder.write_all(&chunk).map_err(|error| error.to_string());
 
             match result {
@@ -194,7 +207,7 @@ fn spawn_decompression_task(
     rong::spawn_local(async move {
         let mut decoder = DecoderState::new(format);
 
-        while let Some(chunk) = input_rx.recv().await {
+        while let Some(chunk) = next_input(&mut input_rx, &output_tx).await {
             let result = decoder
                 .write_chunk(&chunk)
                 .and_then(|_| decoder.flush())
