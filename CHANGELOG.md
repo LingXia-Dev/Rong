@@ -24,6 +24,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   full; stops both ends when the signal is already aborted; and leaves both as
   they were when it cannot start. `preventCancel`, `preventClose` and
   `preventAbort` keep the stream and a native destination usable.
+- `FileHandle.close()` ends the handle's streams that are still open, after
+  what was written to them. It waited for them for ever.
 - `ReadableStream.locked`, which the documentation listed, exists.
 
 ### Changed
