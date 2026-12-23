@@ -195,9 +195,18 @@ impl Response {
         self.type_.clone()
     }
 
+    /// The stream `body` returns, if there is one yet.
     fn body_stream_object(&self, ctx: &JSContext) -> Option<JSObject> {
-        let held = self.body_stream.borrow().clone()?;
-        held.get(ctx).ok().flatten()
+        if let Some(held) = self.body_stream.borrow().clone() {
+            return held.get(ctx).ok().flatten();
+        }
+        // A stream given as the body is the body, not something to read into one.
+        match &self.body {
+            Some(BodyKind::JS(body)) => body
+                .object(ctx)
+                .filter(|object| object.borrow::<ReadableStream>().is_ok()),
+            _ => None,
+        }
     }
 
     fn has_streaming_body(&self, ctx: &JSContext) -> bool {

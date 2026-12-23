@@ -8,6 +8,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Fixed
 
+- `Response.body` of a response made from a `ReadableStream` is that stream.
+  It was a new stream that delivered everything as one chunk once the source
+  had closed, so a reader saw nothing of a stream that stays open.
+  `Response.bodyUsed` is true while that stream is locked.
 - A `ReadableStream` calls its source's `cancel(reason)`, once, when nobody
   reads it any more: after `cancel` on the stream or its reader, an early exit
   from `for await`, a pipe that is aborted or whose destination fails, and

@@ -373,3 +373,176 @@ describe("Abort to fetch", () => {
     }
   });
 });
+
+describe("a stream as a body", () => {
+  const bytes = (text) => new TextEncoder().encode(text);
+  const text = (chunk) => new TextDecoder().decode(chunk);
+
+  function open() {
+    const reasons = [];
+    let controller;
+    const stream = new ReadableStream({
+      start(c) {
+        controller = c;
+      },
+      cancel(reason) {
+        reasons.push(reason);
+      },
+    });
+    return { reasons, controller, stream };
+  }
+
+  test("Response.body is the stream it was given", () => {
+    const { stream } = open();
+    const response = new Response(stream);
+    expect(response.body === stream).toBe(true);
+    expect(response.body === stream).toBe(true);
+    expect(response.bodyUsed).toBe(false);
+    expect(new Response(stream).body === stream).toBe(true);
+  });
+
+  test("chunks arrive while the source is still open", async () => {
+    const { controller, stream } = open();
+    const response = new Response(stream);
+    const reader = response.body.getReader();
+    controller.enqueue(bytes("first"));
+    expect(text((await reader.read()).value)).toBe("first");
+    controller.enqueue(bytes("second"));
+    expect(text((await reader.read()).value)).toBe("second");
+    controller.close();
+    expect((await reader.read()).done).toBe(true);
+  });
+
+  test("bodyUsed follows the stream", async () => {
+    const { controller, stream } = open();
+    controller.enqueue(bytes("x"));
+    controller.close();
+    const response = new Response(stream);
+    const reader = response.body.getReader();
+    expect(response.bodyUsed).toBe(true);
+    let caught;
+    try {
+      await response.text();
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught instanceof TypeError).toBe(true);
+    reader.releaseLock();
+    expect(response.bodyUsed).toBe(false);
+    expect(await response.text()).toBe("x");
+    expect(response.bodyUsed).toBe(true);
+  });
+
+  test("a body that was piped away is used", async () => {
+    const { controller, stream } = open();
+    controller.enqueue(bytes("x"));
+    controller.close();
+    const response = new Response(stream);
+    const transform = new CompressionStream("gzip");
+    await response.body.pipeTo(transform.writable);
+    expect(response.bodyUsed).toBe(true);
+    let caught;
+    try {
+      await response.text();
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught instanceof TypeError).toBe(true);
+    expect(transform.readable.locked).toBe(false);
+  });
+
+  test("text() still reads a body that was looked at", async () => {
+    const { controller, stream } = open();
+    const response = new Response(stream);
+    expect(response.body === stream).toBe(true);
+    controller.enqueue(bytes("hel"));
+    controller.enqueue(bytes("lo"));
+    controller.close();
+    expect(await response.text()).toBe("hello");
+  });
+
+  test("canceling the body reaches the source", async () => {
+    const whole = open();
+    await new Response(whole.stream).body.cancel("whole");
+    expect(whole.reasons).toEqual(["whole"]);
+
+    const read = open();
+    await new Response(read.stream).body.getReader().cancel("read");
+    expect(read.reasons).toEqual(["read"]);
+  });
+
+  test("an aborted upload cancels its source", async () => {
+    const { reasons, controller, stream } = open();
+    const abort = new AbortController();
+    const sent = fetch(new URL("/upload", TEST_SERVER_URL), {
+      method: "PUT",
+      body: stream,
+      signal: abort.signal,
+    });
+    controller.enqueue(bytes("part"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(reasons.length).toBe(0);
+    abort.abort();
+    let failed = false;
+    try {
+      await sent;
+    } catch {
+      failed = true;
+    }
+    expect(failed).toBe(true);
+    for (let i = 0; i < 500 && reasons.length === 0; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(reasons.length).toBe(1);
+  });
+
+  test("an aborted upload cancels a stream the script does not keep", async () => {
+    const make = (reasons) =>
+      new ReadableStream({
+        start(controller) {
+          this.controller = controller;
+          controller.enqueue(bytes("part"));
+        },
+        cancel(reason) {
+          reasons.push(reason);
+        },
+      });
+    for (const body of [
+      make,
+      (reasons) => make(reasons).pipeThrough(new CompressionStream("gzip")),
+    ]) {
+      const reasons = [];
+      const abort = new AbortController();
+      const sent = fetch(new URL("/upload", TEST_SERVER_URL), {
+        method: "PUT",
+        body: body(reasons),
+        signal: abort.signal,
+      }).then(
+        () => false,
+        () => true,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      test.gc();
+      expect(reasons.length).toBe(0);
+      abort.abort();
+      expect(await sent).toBe(true);
+      for (let i = 0; i < 500 && reasons.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(reasons.length).toBe(1);
+    }
+  });
+
+  test("a finished upload does not cancel its source", async () => {
+    const { reasons, controller, stream } = open();
+    controller.enqueue(bytes("all"));
+    controller.close();
+    const response = await fetch(new URL("/upload", TEST_SERVER_URL), {
+      method: "PUT",
+      body: stream,
+    });
+    expect((await response.json()).received).toBe(3);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(reasons.length).toBe(0);
+  });
+});
