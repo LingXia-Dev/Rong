@@ -183,6 +183,7 @@ interface ReadableStreamDefaultReader<R = any> {
   cancel(reason?: any): Promise<void>;
 }
 interface ReadableStream<R = any> {
+  readonly locked: boolean;
   getReader(): ReadableStreamDefaultReader<R>;
   cancel(reason?: any): Promise<void>;
   pipeTo(destination: WritableStream<R>, options?: { preventClose?: boolean; preventAbort?: boolean; preventCancel?: boolean; signal?: AbortSignal }): Promise<void>;

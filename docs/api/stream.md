@@ -13,6 +13,10 @@ const stream = new ReadableStream({
     controller.enqueue(new Uint8Array([1, 2, 3]));
     controller.close();
   },
+  // Called once if reading stops early. `reason` is what `cancel` or the abort
+  // was given, the error of a pipe's destination, or an array with the reasons
+  // of both branches of tee(). An aborted upload gives none.
+  cancel(reason) {},
 });
 
 // From fetch response
@@ -36,6 +40,8 @@ for await (const chunk of stream) {
   console.log(chunk);
 }
 ```
+
+Leaving the loop early (`break`, `return`, a thrown error) cancels the stream.
 
 ### Pipe
 
@@ -65,7 +71,7 @@ const [branch1, branch2] = stream.tee();
 |-------------------|-------------|
 | `locked` | Whether locked by a reader |
 | `getReader()` | Acquire reader (locks the stream) |
-| `cancel(reason?)` | Cancel the stream |
+| `cancel(reason?)` | Stop the stream and call the source's `cancel(reason)`; rejects while the stream is locked |
 | `pipeTo(dest, options?)` | Pipe to WritableStream |
 | `pipeThrough(transform, options?)` | Pipe through an object exposing `readable` and `writable` |
 | `tee()` | Split into two streams |

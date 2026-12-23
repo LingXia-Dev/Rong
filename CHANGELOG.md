@@ -6,6 +6,40 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Fixed
+
+- A `ReadableStream` calls its source's `cancel(reason)`, once, when nobody
+  reads it any more: after `cancel` on the stream or its reader, an early exit
+  from `for await`, a pipe that is aborted or whose destination fails, and
+  `cancel` on both branches of `tee()` or on what `pipeThrough` returned. A
+  consumer in the host that stops early, such as an aborted upload, calls it
+  without a reason, or through a transform with an error. A source that has
+  closed is not told then. The source was never told.
+- `reader.cancel()` and `reader.releaseLock()` end a read in flight, which
+  waited for the next chunk; the latter rejects it with a `TypeError`. Reads
+  started together get the chunks in turn, where all but the first said the
+  stream had ended.
+- `pipeTo` rejects when the destination stops taking chunks or fails to close,
+  instead of reporting success; hears an abort while a native destination is
+  full; stops both ends when the signal is already aborted; and leaves both as
+  they were when it cannot start. `preventCancel`, `preventClose` and
+  `preventAbort` keep the stream and a native destination usable.
+- `ReadableStream.locked`, which the documentation listed, exists.
+
+### Changed
+
+- `cancel` on a stream returns a promise. It rejects with a `TypeError` while
+  the stream is locked, and so does `cancel` on a released reader; both did
+  nothing before.
+- Leaving a `for await` loop over a stream early cancels the stream, as the
+  standard says. To keep reading later, use `getReader()`.
+- `controller.enqueue` throws as soon as the stream is canceled.
+- `getReader()` on a stream that was canceled or read to its end returns a
+  reader that says so, or repeats its error, instead of throwing. `read()` on a released reader
+  rejects, instead of saying the stream has ended.
+- Rust: `ReadableStreamDefaultReader` and `ReadableStreamDefaultController` are
+  no longer `Send` or `Sync`.
+
 ## [0.9.4] - 2026-12-22
 
 Rong 0.9.4 makes interrupting QuickJS reliable: a script that keeps queuing

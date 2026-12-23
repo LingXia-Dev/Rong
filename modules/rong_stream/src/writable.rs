@@ -320,8 +320,12 @@ impl WritableStreamDefaultWriter {
             let _r: JSValue = abort_fn.call_async(None, ()).await?;
         }
 
+        // Ends the consumer's channel. A closed one takes its place, so that the
+        // stream can be locked again and says that it takes no more.
         let mut slot = self.tx.lock().await;
-        *slot = None;
+        if slot.is_some() {
+            *slot = Some(mpsc::channel(1).0);
+        }
         Ok(())
     }
 
@@ -377,8 +381,31 @@ impl WritableStreamDefaultWriter {
 
 // Internal helpers for native fast paths
 impl WritableStreamDefaultWriter {
+    /// Why the writer's channel is closed. `done` still tells it afterwards.
+    pub(crate) fn failure(&self, done: &mut Option<DoneReceiver>) -> RongJSError {
+        let reason = self.err_slot.lock().ok().and_then(|slot| slot.clone());
+        match reason {
+            Some(reason) => HostError::new(
+                rong::error::E_STREAM,
+                format!("WritableStream error: {reason}"),
+            )
+            .into(),
+            None => {
+                if let Some(result) = done.as_mut().and_then(|done| done.try_recv().ok()) {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = tx.send(result.clone());
+                    *done = Some(rx);
+                    if let Err(error) = result {
+                        return HostError::new(rong::error::E_STREAM, error).into();
+                    }
+                }
+                HostError::new(rong::error::E_INVALID_STATE, "WritableStream closed").into()
+            }
+        }
+    }
+
     // Expose the underlying channel sender and done signal for intra-crate optimizations
-    pub(crate) fn take_channel(&mut self) -> Option<WriterChannel> {
+    pub(crate) fn take_channel(&self) -> Option<WriterChannel> {
         // Only available when the writer is channel-backed (not JS sink)
         if self.sink_obj.borrow().is_some() {
             return None;
@@ -391,6 +418,16 @@ impl WritableStreamDefaultWriter {
             Some((tx, done_opt))
         } else {
             None
+        }
+    }
+
+    /// Gives back what `take_channel` took.
+    pub(crate) fn restore_channel(&self, tx: ByteSender, done: Option<DoneReceiver>) {
+        if let Ok(mut slot) = self.tx.try_lock() {
+            *slot = Some(tx);
+        }
+        if let Ok(mut slot) = self.done_rx.lock() {
+            *slot = done;
         }
     }
 }

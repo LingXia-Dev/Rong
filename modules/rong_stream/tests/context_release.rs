@@ -73,3 +73,76 @@ fn piped_stream_held_at_module_scope() {
         "#,
     );
 }
+
+/// The source's functions reach the module's scope, and so the global.
+const SOURCE: &str = r#"
+    let controller;
+    const make = () => new ReadableStream({
+        start(c) { controller = c; },
+        cancel() { controller = undefined; },
+    });
+"#;
+
+#[test]
+fn readable_stream_with_source_held_at_module_scope() {
+    assert_released(
+        "ReadableStream with source",
+        setup,
+        &format!("{SOURCE} globalThis.keep = make();"),
+    );
+}
+
+#[test]
+fn source_that_refers_to_its_stream() {
+    assert_released(
+        "ReadableStream in a cycle with its source",
+        setup,
+        r#"
+        const source = { cancel() { return source.stream; } };
+        source.stream = new ReadableStream(source);
+        globalThis.keep = source;
+        "#,
+    );
+}
+
+#[test]
+fn reader_with_a_read_in_flight_held_at_module_scope() {
+    assert_released(
+        "ReadableStream reader",
+        setup,
+        &format!("{SOURCE} globalThis.keep = make().getReader(); globalThis.read = keep.read();"),
+    );
+}
+
+#[test]
+fn tee_branches_held_at_module_scope() {
+    assert_released(
+        "tee",
+        setup,
+        &format!("{SOURCE} globalThis.keep = make().tee();"),
+    );
+}
+
+#[test]
+fn pipe_with_an_open_source_held_at_module_scope() {
+    assert_released(
+        "pipe in flight",
+        setup,
+        &format!(
+            "{SOURCE} globalThis.keep = make();
+             globalThis.piped = keep.pipeTo(new WritableStream({{ write() {{}} }}));"
+        ),
+    );
+}
+
+#[test]
+fn stream_whose_cancel_never_settles() {
+    assert_released(
+        "pending cancel",
+        setup,
+        r#"
+        globalThis.keep = new ReadableStream({ cancel: () => new Promise(() => {}) });
+        globalThis.canceled = keep.cancel();
+        "#,
+    );
+}
