@@ -2,6 +2,7 @@
 
 use crate::function::RustFunc;
 use crate::interrupt::InterruptHandle;
+use crate::promise::PromiseWaiters;
 use crate::rejection::RejectionQueue;
 use crate::value::JSBytesData;
 use crate::{
@@ -145,8 +146,10 @@ where
     C::Value: JSObjectOps,
 {
     if NATIVE_CALL_DEPTH.with(Cell::get) == 0 {
-        ctx.runtime().inner.run_pending_jobs();
-        crate::rejection::deliver::<C>(ctx.runtime());
+        let status = ctx.runtime().inner.run_pending_jobs();
+        if !ctx.runtime().jobs_dropped(status) {
+            crate::rejection::deliver::<C>(ctx.runtime());
+        }
     }
 }
 
@@ -158,9 +161,14 @@ where
     C::Value: JSObjectOps,
 {
     if NATIVE_CALL_DEPTH.with(Cell::get) == 0 {
-        ctx.runtime().inner.run_pending_jobs();
+        let status = ctx.runtime().inner.run_pending_jobs();
+        ctx.runtime().jobs_dropped(status);
     }
 }
+
+/// [`JSRuntimeImpl::run_pending_jobs`] stopped for an interruption request and
+/// dropped the jobs left in the queue.
+pub const JOBS_DISCARDED: i32 = 1;
 
 pub trait JSRuntimeImpl {
     /// The raw runtime handle type associated with this runtime.
@@ -197,6 +205,7 @@ pub trait JSRuntimeImpl {
     ///
     /// # Key Notes
     /// - return -1 means this JSRuntime does not need to call this API
+    /// - [`JOBS_DISCARDED`] means an interruption request ended the run
     fn run_pending_jobs(&self) -> i32 {
         -1
     }
@@ -253,6 +262,7 @@ pub trait JSRuntimeImpl {
 pub struct JSRuntime<R: JSRuntimeImpl> {
     pub(crate) inner: Rc<R>,
     pub(crate) rejections: Rc<RejectionQueue<<R::Context as JSContextImpl>::Value>>,
+    pub(crate) waiters: Rc<PromiseWaiters>,
     services: ServiceContainer,
     /// Contexts the runtime's own services keep (the `Held` store's). Each
     /// holds a handle to the runtime that is not an embedder's: the runtime
@@ -268,12 +278,29 @@ impl<R: JSRuntimeImpl> Clone for JSRuntime<R> {
         Self {
             inner: self.inner.clone(),
             rejections: self.rejections.clone(),
+            waiters: self.waiters.clone(),
             services: self.services.clone(),
             internal_contexts: self.internal_contexts.clone(),
             engine: self.engine,
             interrupt: self.interrupt.clone(),
             origin: self.origin,
         }
+    }
+}
+
+impl<R: JSRuntimeImpl> JSRuntime<R> {
+    /// Takes the status of a job run; whether an interruption dropped jobs.
+    /// Those may have been what settles a promise Rust waits for, or what
+    /// handles a rejection: the waits end, and the rejections go unreported.
+    fn jobs_dropped(&self, status: i32) -> bool {
+        let dropped = status == JOBS_DISCARDED;
+        if dropped {
+            self.rejections.withdraw_unhandled();
+            self.waiters.interrupt_all();
+        } else if !self.interrupt.is_interrupted() {
+            self.waiters.forget_dropped();
+        }
+        dropped
     }
 }
 
@@ -326,7 +353,7 @@ impl<R: JSRuntimeImpl + 'static> JSRuntime<R> {
         <R::Context as JSContextImpl>::Value: JSObjectOps,
     {
         let status = self.inner.run_pending_jobs();
-        if NATIVE_CALL_DEPTH.with(Cell::get) == 0 {
+        if !self.jobs_dropped(status) && NATIVE_CALL_DEPTH.with(Cell::get) == 0 {
             crate::rejection::deliver::<R::Context>(self);
         }
         status
@@ -485,6 +512,7 @@ pub trait JSEngine: Sized {
         JSRuntime {
             inner: runtime,
             rejections: Rc::default(),
+            waiters: Rc::default(),
             services: ServiceContainer::new(),
             internal_contexts: Rc::default(),
             engine: Self::name(),

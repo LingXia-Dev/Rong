@@ -1,5 +1,5 @@
 use crate::{QJSContext, QJSValue, qjs};
-use rong_core::{InterruptSignal, JSEngine, JSRuntimeImpl, MemoryUsage};
+use rong_core::{InterruptSignal, JOBS_DISCARDED, JSEngine, JSRuntimeImpl, MemoryUsage};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -69,6 +69,16 @@ pub struct QJSRuntime {
     pub(crate) inner: Rc<QJSRuntimeInner>,
 }
 
+impl QJSRuntime {
+    fn interrupt_requested(&self) -> bool {
+        self.inner
+            .interrupt_signal
+            .borrow()
+            .as_ref()
+            .is_some_and(|signal| signal.is_requested())
+    }
+}
+
 impl JSRuntimeImpl for QJSRuntime {
     type RawRuntime = *mut qjs::JSRuntime;
     type Context = QJSContext;
@@ -124,6 +134,14 @@ impl JSRuntimeImpl for QJSRuntime {
         unsafe {
             let mut ctx = std::ptr::null_mut();
             while qjs::JS_IsJobPending(self.inner.rt) {
+                // An aborted job may already have queued its successor, so a
+                // chain of jobs outlives the abort: read the request between
+                // jobs too. The rest is dropped, or the chain would go on once
+                // the request is cleared.
+                if self.interrupt_requested() {
+                    qjs::QJS_DiscardPendingJobs(self.inner.rt);
+                    return JOBS_DISCARDED;
+                }
                 qjs::JS_ExecutePendingJob(self.inner.rt, &mut ctx);
             }
         }

@@ -48,6 +48,7 @@ uint64_t QJS_ValueIdentPayload(JSValue v);
  * the live heap, without that walk on every frame.
  */
 size_t QJS_GetMallocSize(JSRuntime *rt);
+void QJS_DiscardPendingJobs(JSRuntime *rt);
 
 /*
 * create class

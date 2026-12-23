@@ -113,6 +113,19 @@ impl<V> RejectionQueue<V> {
         drop(dropped);
     }
 
+    /// Drops the rejections not reported yet; late handlers stay queued.
+    pub(crate) fn withdraw_unhandled(&self) {
+        let dropped: Vec<_> = {
+            let mut pending = self.pending.borrow_mut();
+            let (gone, kept) = std::mem::take(&mut *pending)
+                .into_iter()
+                .partition(|p| p.kind == Kind::Unhandled);
+            *pending = kept;
+            gone
+        };
+        drop(dropped);
+    }
+
     pub(crate) fn clear(&self) {
         let dropped = std::mem::take(&mut *self.pending.borrow_mut());
         drop(dropped);

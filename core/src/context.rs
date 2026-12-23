@@ -964,11 +964,7 @@ impl<C: JSContextImpl> JSContext<C> {
     }
 
     fn interrupted() -> RongJSError {
-        crate::HostError::new(
-            crate::error::E_INTERRUPTED,
-            "JavaScript execution was interrupted",
-        )
-        .into()
+        crate::interrupt::interrupted_error()
     }
 
     /// E_INTERRUPTED when the engine aborted JavaScript during the evaluation.

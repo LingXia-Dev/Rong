@@ -51,7 +51,7 @@ pub use iterator::{
 pub use pinned::*;
 pub use promise::{Promise, PromiseResolver};
 pub use rejection::{RejectionEvent, RejectionEvents};
-pub use runtime::{JSEngine, JSRuntime, MemoryUsage};
+pub use runtime::{JOBS_DISCARDED, JSEngine, JSRuntime, MemoryUsage};
 pub use source::{Source, SourceKind};
 pub use task::{DefaultTaskHost, TaskHost, TaskKind, TaskOrigin, TaskScope};
 pub use time::{MonotonicTime, TimeOrigin};
