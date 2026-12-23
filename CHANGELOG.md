@@ -6,6 +6,25 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-23
+
+Rong 0.9.5 makes streams stop when nobody reads them: a `ReadableStream` tells
+its source, and the body of a `Response` made from a stream is that stream, so
+its chunks arrive as they are produced. Code that cancels a locked stream, or
+reads on after leaving a `for await` loop early, should read "Changed" below.
+
+### Package versions
+
+| Package | Version | Notes |
+|---|---|---|
+| `rong_stream` | 0.9.1 | Sources learn of a cancel; pipes, readers and `locked` |
+| `rong_http` | 0.9.1 | `Response.body` is the stream it was given |
+| `rong_fs` | 0.9.1 | `FileHandle.close()` ends the streams still open |
+| `rong_typegen` | 0.8.1 | `ReadableStream.locked` in the web profile |
+
+Every other package keeps its 0.9.4-release version; `cargo update` brings
+all four in.
+
 ### Fixed
 
 - `Response.body` of a response made from a `ReadableStream` is that stream.
@@ -41,8 +60,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
   standard says. To keep reading later, use `getReader()`.
 - `controller.enqueue` throws as soon as the stream is canceled.
 - `getReader()` on a stream that was canceled or read to its end returns a
-  reader that says so, or repeats its error, instead of throwing. `read()` on a released reader
-  rejects, instead of saying the stream has ended.
+  reader that says so, or repeats its error, instead of throwing. `read()` on a
+  released reader rejects, instead of saying the stream has ended.
 - Rust: `ReadableStreamDefaultReader` and `ReadableStreamDefaultController` are
   no longer `Send` or `Sync`.
 
