@@ -6,6 +6,23 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-25
+
+Rong 0.9.6 pulls a script's `ReadableStream` source as its stream is read, with
+a queuing strategy and `controller.desiredSize`, and adds `Response.json(data,
+init?)`. The new APIs are additive.
+
+### Package versions
+
+| Package | Version | Notes |
+|---|---|---|
+| `rong_stream` | 0.9.2 | `pull`, queuing strategy, `desiredSize`, async `start` errors |
+| `rong_http` | 0.9.2 | `Response.json(data, init?)` |
+| `rong_typegen` | 0.8.2 | Stream strategy, controller and `Response.json` in the web profile |
+
+Every other package keeps its 0.9.5-release version; `cargo update` brings
+all three in.
+
 ### Added
 
 - `ReadableStream` takes a queuing strategy, `{ highWaterMark, size }`, and its
