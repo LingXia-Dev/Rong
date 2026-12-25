@@ -4,12 +4,13 @@ use rong::function::{JSClassRef, This};
 use rong::*;
 use rong_abort::{AbortReceiver, AbortSignal};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::future::{Future, pending, poll_fn};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncRead;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 
 type StreamChunk = Result<Bytes, String>;
 type StreamReceiver = mpsc::Receiver<StreamChunk>;
@@ -47,6 +48,40 @@ impl JSRuntimeService for AsyncReaderTaskRegistry {
     }
 }
 
+/// A JS value kept by the stream's object, or from Rust while a consumer in
+/// Rust reads: the script may drop the stream then, and its source goes on.
+#[derive(Default)]
+struct Kept {
+    held: RefCell<Option<Held<JSObject>>>,
+    pinned: RefCell<Option<JSObject>>,
+}
+
+impl Kept {
+    fn keep(&self, stream: &JSObject, value: JSObject) -> JSResult<()> {
+        *self.held.borrow_mut() = Some(Held::new(stream, value)?);
+        Ok(())
+    }
+
+    /// `None` if there is no value, or its stream has been collected.
+    fn get(&self, ctx: &JSContext) -> JSResult<Option<JSObject>> {
+        let pinned = self.pinned.borrow().clone();
+        if pinned.is_some() {
+            return Ok(pinned);
+        }
+        let held = self.held.borrow().clone();
+        match held {
+            Some(held) => held.get(ctx),
+            None => Ok(None),
+        }
+    }
+
+    fn pin(&self, ctx: &JSContext) {
+        if let Ok(value) = self.get(ctx) {
+            *self.pinned.borrow_mut() = value;
+        }
+    }
+}
+
 /// The underlying source of a stream made by a script, and how far it has got.
 /// Shared by the stream, its reader, its controller and the task that tells it
 /// that its chunks have nowhere to go, so its `cancel` is called at most once,
@@ -54,11 +89,9 @@ impl JSRuntimeService for AsyncReaderTaskRegistry {
 /// the receiver stops it.
 #[derive(Default)]
 struct Source {
-    /// Held by the stream's object.
-    object: RefCell<Option<Held<JSObject>>>,
-    /// The same object, held from Rust while a consumer in Rust reads: the
-    /// script may drop the stream then, and the source must still be told.
-    pinned: RefCell<Option<JSObject>>,
+    object: Kept,
+    /// The controller, kept for `pull`; a source without one has none here.
+    controller: Kept,
     /// The context to read `object` in, until the source's chunks have all been
     /// forwarded or the context shuts down: see [`Attached`].
     ctx: RefCell<Option<JSContext>>,
@@ -72,8 +105,28 @@ struct Source {
     failure: RefCell<Option<String>>,
     /// The controller was closed; chunks before that may still be unread.
     closing: Cell<bool>,
+    /// The controller reported an error, or `start` or `pull` failed.
+    errored: Cell<bool>,
     /// Chunks enqueued that have not reached the stream's channel.
     backlog: Rc<Cell<usize>>,
+    /// The stream's channel, to count the chunks in it.
+    channel: RefCell<Option<mpsc::WeakSender<StreamChunk>>>,
+    /// How much the stream wants to have ready before it is read.
+    high_water: Cell<f64>,
+    /// What the strategy's `size` made of each chunk not read yet, and maybe of
+    /// some before; `None` without a `size`, when every chunk counts as one.
+    sizes: RefCell<Option<VecDeque<f64>>>,
+    /// Reads that wait for a chunk. A consumer in Rust counts as one for good.
+    reads: Cell<usize>,
+    /// The source has a `pull`.
+    pulls: Cell<bool>,
+    /// `start` has finished; `pull` waits for that.
+    started: Cell<bool>,
+    /// A call of `pull` has not settled, and whether to call it again then.
+    pulling: Cell<bool>,
+    pull_again: Cell<bool>,
+    /// Something happened after which the stream may want another chunk.
+    changed: Rc<Notify>,
     /// Pipes and tees that feed this stream: told why it was canceled, so they
     /// can pass the reason on.
     followers: RefCell<Vec<oneshot::Sender<JSValue>>>,
@@ -95,18 +148,7 @@ impl Source {
         for follower in self.followers.take() {
             let _ = follower.send(reason.clone());
         }
-        let pinned = self.pinned.borrow().clone();
-        let object = match pinned {
-            Some(object) => Some(object),
-            None => {
-                let held = self.object.borrow().clone();
-                match held {
-                    Some(held) => held.get(&ctx)?,
-                    None => None,
-                }
-            }
-        };
-        let Some(object) = object else {
+        let Some(object) = self.object.get(&ctx)? else {
             return Ok(());
         };
         if let Ok(cancel) = object.get::<_, JSFunc>("cancel") {
@@ -117,16 +159,100 @@ impl Source {
         Ok(())
     }
 
-    /// Keeps the source's object until its chunks have all been forwarded.
+    /// Keeps what the source needs until its chunks have all been forwarded.
     fn pin(&self) {
         let ctx = self.ctx.borrow().clone();
-        let held = self.object.borrow().clone();
-        if let Some(ctx) = ctx
-            && let Some(held) = held
-            && let Ok(object) = held.get(&ctx)
-        {
-            *self.pinned.borrow_mut() = object;
+        if let Some(ctx) = ctx {
+            self.object.pin(&ctx);
+            self.controller.pin(&ctx);
         }
+    }
+
+    /// Chunks enqueued that nobody has read.
+    fn unread(&self) -> usize {
+        let channel = self.channel.borrow();
+        let channel = channel.as_ref().and_then(mpsc::WeakSender::upgrade);
+        self.backlog.get() + channel.map_or(0, |tx| tx.max_capacity() - tx.capacity())
+    }
+
+    /// The room left in the queue. Below zero the source is ahead of its
+    /// reader; `None` once the stream has failed.
+    fn desired_size(&self) -> Option<f64> {
+        if self.errored.get() {
+            return None;
+        }
+        let unread = self.unread();
+        if self.over.get() || (self.closing.get() && unread == 0) {
+            return Some(0.0);
+        }
+        let queued = match self.sizes.borrow_mut().as_mut() {
+            Some(sizes) => {
+                let read = sizes.len().saturating_sub(unread);
+                sizes.drain(..read);
+                sizes.iter().sum()
+            }
+            None => unread as f64,
+        };
+        Some(self.high_water.get() - queued)
+    }
+
+    fn wants_chunk(&self) -> bool {
+        !self.over.get()
+            && !self.closing.get()
+            && ((self.reads.get() > 0 && self.unread() == 0)
+                || self.desired_size().is_some_and(|size| size > 0.0))
+    }
+
+    /// Has the stream's task see whether to call `pull`.
+    fn wake(&self) {
+        if self.pulls.get() {
+            self.changed.notify_one();
+        }
+    }
+
+    /// From now on somebody waits for every chunk.
+    fn expect_reads(&self) {
+        self.reads.set(self.reads.get() + 1);
+        self.wake();
+    }
+
+    /// Calls `pull` if the stream wants a chunk: after `start`, and never while
+    /// the last call has not settled.
+    fn pull_if_wanted(self: &Rc<Self>, ctx: &JSContext) -> JSResult<()> {
+        if !self.started.get() || !self.wants_chunk() {
+            return Ok(());
+        }
+        if self.pulling.replace(true) {
+            self.pull_again.set(true);
+            return Ok(());
+        }
+        let source = self.clone();
+        // Inside a call of its own, so that a promise `pull` returns already
+        // rejected has its handler before the engine looks for one.
+        JSFunc::new_once(ctx, move |ctx: JSContext| source.pull(&ctx))?.call(None, ())
+    }
+
+    fn pull(self: Rc<Self>, ctx: &JSContext) -> JSResult<()> {
+        let (Some(object), Some(controller)) = (self.object.get(ctx)?, self.controller.get(ctx)?)
+        else {
+            return Ok(());
+        };
+        let feed = controller
+            .borrow::<ReadableStreamDefaultController>()?
+            .feed
+            .clone();
+        let result = object
+            .get::<_, JSFunc>("pull")
+            .and_then(|pull| pull.call::<_, JSValue>(Some(object), (controller,)));
+        when_settled(ctx, result, move |result| match result {
+            Ok(()) => {
+                self.pulling.set(false);
+                if self.pull_again.take() {
+                    self.wake();
+                }
+            }
+            Err(reason) => feed.fail(Some(reason)),
+        })
     }
 
     /// Receives the reason this stream is canceled with.
@@ -154,9 +280,161 @@ struct Attached(Rc<Source>);
 
 impl Drop for Attached {
     fn drop(&mut self) {
-        let _ = self.0.pinned.take();
+        let _ = self.0.object.pinned.take();
+        let _ = self.0.controller.pinned.take();
         let _ = self.0.ctx.take();
     }
+}
+
+/// A read that waits for a chunk, for as long as it does. `pull` is called for
+/// it even if the stream wants nothing ready.
+struct Reading(Rc<Source>);
+
+impl Reading {
+    fn new(source: &Rc<Source>) -> Self {
+        source.reads.set(source.reads.get() + 1);
+        if source.unread() == 0 {
+            source.wake();
+        }
+        Self(source.clone())
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.reads.set(self.0.reads.get() - 1);
+    }
+}
+
+/// The writing end of a script's stream.
+#[derive(Clone)]
+struct Feed {
+    tx: SharedSender,
+    source: Rc<Source>,
+}
+
+impl Feed {
+    fn is_open(&self) -> bool {
+        !self.source.over.get() && self.tx.lock().is_ok_and(|tx| tx.is_some())
+    }
+
+    /// `size` is what the strategy makes of the chunk.
+    fn send(&self, bytes: Bytes, size: f64) -> JSResult<()> {
+        let sent = !self.source.over.get()
+            && self
+                .tx
+                .lock()
+                .map_err(|_| HostError::new(rong::error::E_INTERNAL, "Stream is poisoned"))?
+                .as_ref()
+                .is_some_and(|tx| tx.send(Ok(bytes)).is_ok());
+        if !sent {
+            return Err(closed_error());
+        }
+        self.source.backlog.set(self.source.backlog.get() + 1);
+        if let Some(sizes) = self.source.sizes.borrow_mut().as_mut() {
+            sizes.push_back(size);
+        }
+        self.source.wake();
+        Ok(())
+    }
+
+    /// Ends the stream with an error, after the chunks before it.
+    fn fail(&self, reason: Option<JSValue>) {
+        let message = reason
+            .and_then(|reason| reason.to_string_coerced().ok())
+            .unwrap_or_else(|| "ReadableStream error".to_string());
+        let tx = self.tx.lock().ok().and_then(|mut tx| tx.take());
+        if let Some(tx) = tx {
+            self.source.over.set(true);
+            self.source.errored.set(true);
+            if tx.send(Err(message)).is_ok() {
+                self.source.backlog.set(self.source.backlog.get() + 1);
+            }
+        }
+    }
+}
+
+/// Tells `then` once how `result`, which may be a promise, ended. The promise
+/// keeps `then`, not Rust, so one that nothing can settle any more is collected.
+fn when_settled(
+    ctx: &JSContext,
+    result: JSResult<JSValue>,
+    then: impl Fn(Result<(), JSValue>) + 'static,
+) -> JSResult<()> {
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            then(Err(error.into_catch_value(ctx)));
+            return Ok(());
+        }
+    };
+    let Some(promise) = result.into_object() else {
+        then(Ok(()));
+        return Ok(());
+    };
+    let Ok(attach) = promise.get::<_, JSFunc>("then") else {
+        then(Ok(()));
+        return Ok(());
+    };
+    // A script's own thenable may call both, or throw after it called one.
+    let settled = Cell::new(false);
+    let settle = Rc::new(move |result| {
+        if !settled.replace(true) {
+            then(result);
+        }
+    });
+    let fulfilled = {
+        let settle = settle.clone();
+        JSFunc::new(ctx, move || settle(Ok(())))?
+    };
+    let rejected = {
+        let settle = settle.clone();
+        JSFunc::new(
+            ctx,
+            move |ctx: JSContext, reason: function::Optional<JSValue>| {
+                settle(Err(reason.0.unwrap_or_else(|| JSValue::undefined(&ctx))));
+            },
+        )?
+    };
+    if let Err(error) = attach.call::<_, JSValue>(Some(promise), (fulfilled, rejected)) {
+        settle(Err(error.into_catch_value(ctx)));
+    }
+    Ok(())
+}
+
+/// The second argument of the constructor: how much to have ready, and the
+/// function that measures a chunk.
+fn queuing_strategy(strategy: Option<JSValue>) -> JSResult<(f64, Option<JSFunc>)> {
+    let Some(strategy) = strategy.and_then(JSValue::into_object) else {
+        return Ok((1.0, None));
+    };
+    let given = |name: &str| {
+        let value = strategy.get::<_, JSValue>(name);
+        value.is_ok_and(|value| !value.is_undefined())
+    };
+    let high_water: f64 = if given("highWaterMark") {
+        strategy.get("highWaterMark")?
+    } else {
+        1.0
+    };
+    if high_water.is_nan() || high_water < 0.0 {
+        return Err(HostError::new(
+            rong::error::E_OUT_OF_RANGE,
+            "highWaterMark must be a number that is not negative",
+        )
+        .with_name("RangeError")
+        .into());
+    }
+    let size = if given("size") {
+        Some(strategy.get("size")?)
+    } else {
+        None
+    };
+    Ok((high_water, size))
+}
+
+fn closed_error() -> RongJSError {
+    HostError::new(rong::error::E_INVALID_STATE, "ReadableStream is closed").into()
 }
 
 /// A promise for `future`, which runs up to its first wait before this
@@ -224,8 +502,9 @@ pub struct ReadableStreamDefaultReader {
 
 #[js_class]
 pub struct ReadableStreamDefaultController {
-    tx: SharedSender,
-    source: Rc<Source>,
+    feed: Feed,
+    /// The strategy's `size`, held by the controller's object.
+    size: RefCell<Option<Held<JSFunc>>>,
 }
 
 impl ReadableStream {
@@ -358,21 +637,41 @@ enum PipeEnd {
 #[js_class]
 impl ReadableStream {
     #[js_method(constructor)]
-    fn constructor(ctx: JSContext, underlying: function::Optional<JSValue>) -> JSResult<JSObject> {
-        // Create a basic channel-backed stream
-        let (tx, rx) = mpsc::channel::<StreamChunk>(16);
+    fn constructor(
+        ctx: JSContext,
+        underlying: function::Optional<JSValue>,
+        strategy: function::Optional<JSValue>,
+    ) -> JSResult<JSObject> {
+        let (high_water, size) = queuing_strategy(strategy.0)?;
+        let underlying = underlying.0.and_then(JSValue::into_object);
+        let pulls = underlying
+            .as_ref()
+            .is_some_and(|source| source.get::<_, JSFunc>("pull").is_ok());
+
+        // Create a basic channel-backed stream. With room for one chunk, the
+        // forwarder below notices each one that is read, and so when to pull.
+        let (tx, rx) = mpsc::channel::<StreamChunk>(if pulls { 1 } else { 16 });
         let (control_tx, mut control_rx): (ControlSender, ControlReceiver) =
             mpsc::unbounded_channel();
         let stream = Self::from_receiver(rx);
         let source = stream.source.clone();
         let obj = JSReadableStream::new(&ctx, stream)?.into_object();
+        *source.channel.borrow_mut() = Some(tx.downgrade());
+        source.high_water.set(high_water);
+        source.pulls.set(pulls);
+        *source.sizes.borrow_mut() = size.as_ref().map(|_| VecDeque::new());
 
         // Forward controller writes to the bounded stream channel in-order. The
         // forwarder touches no JavaScript, so a consumer in Rust still gets
         // every chunk when the context goes first.
         let backlog = source.backlog.clone();
-        let (mut abandon, abandoned) = oneshot::channel::<()>();
+        let changed = source.changed.clone();
+        let (mut abandon, mut abandoned) = oneshot::channel::<()>();
         rong::spawn_local(async move {
+            // A chunk was passed on, and `pull` not told yet that it was read.
+            // Kept here rather than asked of the channel: a consumer on another
+            // thread may have read the chunk by then.
+            let mut unread = false;
             loop {
                 let item = tokio::select! {
                     biased;
@@ -383,22 +682,42 @@ impl ReadableStream {
                     },
                     // The context is gone, and with it whoever could enqueue.
                     _ = abandon.closed() => return,
+                    // The last chunk was read.
+                    _ = tx.reserve(), if unread => {
+                        unread = false;
+                        changed.notify_one();
+                        continue;
+                    }
                 };
                 if tx.send(item).await.is_err() {
                     break;
                 }
                 backlog.set(backlog.get() - 1);
+                // There was room for this one, so the one before it was read.
+                if pulls && std::mem::replace(&mut unread, true) {
+                    changed.notify_one();
+                }
             }
             let _ = abandon.send(());
         });
 
-        // The receiver is gone. Who canceled the stream has told the source; a
-        // consumer in Rust, such as an upload that failed, has not.
+        // Calls `pull` until the source is done or the receiver is gone. Who
+        // canceled the stream has told the source; a consumer in Rust, such as
+        // an upload that failed, has not.
         *source.ctx.borrow_mut() = Some(ctx.clone());
         let attached = Attached(source.clone());
         let task_ctx = ctx.clone();
         ctx.spawn_task(async move {
-            if abandoned.await.is_ok() {
+            let abandoned = loop {
+                tokio::select! {
+                    biased;
+                    abandoned = &mut abandoned => break abandoned.is_ok(),
+                    () = attached.0.changed.notified() => {
+                        let _ = attached.0.pull_if_wanted(&task_ctx);
+                    }
+                }
+            };
+            if abandoned {
                 let reason = JSValue::undefined(&task_ctx);
                 let _ = attached.0.clone().cancel(task_ctx, reason, true).await;
             }
@@ -406,17 +725,38 @@ impl ReadableStream {
         });
 
         // If an underlying source is provided, call start(controller) if present
-        if let Some(v) = underlying.0
-            && let Some(src) = v.into_object()
-        {
-            *source.object.borrow_mut() = Some(Held::new(&obj, src.clone())?);
-            let controller = ReadableStreamDefaultController {
+        if let Some(src) = underlying {
+            source.object.keep(&obj, src.clone())?;
+            let feed = Feed {
                 tx: Arc::new(StdMutex::new(Some(control_tx))),
-                source,
+                source: source.clone(),
             };
-            if let Ok(start) = src.get::<_, JSFunc>("start") {
-                start.call::<_, JSValue>(Some(src.clone()), (controller,))?;
+            let controller = rong::Class::lookup::<ReadableStreamDefaultController>(&ctx)?
+                .instance(ReadableStreamDefaultController {
+                    feed: feed.clone(),
+                    size: RefCell::new(None),
+                });
+            if let Some(size) = size {
+                let size = Held::new(&controller, size)?;
+                *controller
+                    .borrow::<ReadableStreamDefaultController>()?
+                    .size
+                    .borrow_mut() = Some(size);
             }
+            if pulls {
+                source.controller.keep(&obj, controller.clone())?;
+            }
+            let result = match src.get::<_, JSFunc>("start") {
+                Ok(start) => start.call(Some(src), (controller,))?,
+                Err(_) => JSValue::undefined(&ctx),
+            };
+            when_settled(&ctx, Ok(result), move |result| match result {
+                Ok(()) => {
+                    source.started.set(true);
+                    source.wake();
+                }
+                Err(reason) => feed.fail(Some(reason)),
+            })?;
         }
         Ok(obj)
     }
@@ -663,6 +1003,7 @@ impl ReadableStream {
         let rx = self.lock()?;
 
         // Create two branches and a task to fan out chunks
+        self.source.expect_reads();
         let (tx1, rx1) = mpsc::channel::<StreamChunk>(16);
         let (tx2, rx2) = mpsc::channel::<StreamChunk>(16);
         let (abandon, abandoned) = oneshot::channel::<StreamReceiver>();
@@ -842,6 +1183,7 @@ impl ReadableStreamDefaultReader {
     /// this waits, so `cancel` and `releaseLock` find it there, and a read that
     /// is dropped half way loses nothing.
     async fn next_chunk(&self) -> Option<StreamChunk> {
+        let _reading = Reading::new(&self.source);
         let _turn = self.turn.lock().await;
         let next = poll_fn(|cx| {
             let Ok(mut rx) = self.rx.lock() else {
@@ -878,82 +1220,86 @@ impl ReadableStreamDefaultController {
         rong::illegal_constructor("Illegal constructor")
     }
 
-    #[js_method]
-    fn enqueue(&mut self, chunk: JSValue) -> JSResult<()> {
-        // Support Uint8Array or ArrayBuffer
-        let bytes: Bytes = if let Some(obj) = chunk.clone().into_object() {
-            if let Some(ta) = AnyJSTypedArray::from_object(obj.clone()) {
-                if let Some(b) = ta.as_bytes() {
-                    Bytes::copy_from_slice(b)
-                } else {
-                    return Err(
-                        HostError::new(rong::error::E_INVALID_ARG, "Invalid TypedArray")
-                            .with_name("TypeError")
-                            .into(),
-                    );
-                }
-            } else if let Some(ab) = JSArrayBuffer::from_object(obj) {
-                Bytes::copy_from_slice(ab.as_bytes())
-            } else {
-                return Err(HostError::new(
-                    rong::error::E_INVALID_ARG,
-                    "enqueue expects Uint8Array or ArrayBuffer",
-                )
-                .with_name("TypeError")
-                .into());
-            }
-        } else {
-            return Err(HostError::new(
-                rong::error::E_INVALID_ARG,
-                "enqueue expects a TypedArray or ArrayBuffer",
-            )
-            .with_name("TypeError")
-            .into());
-        };
+    /// How many more chunks the stream wants ready, in the units of its
+    /// strategy. A source should wait when there is no room.
+    #[js_method(getter, rename = "desiredSize")]
+    fn desired_size(&self) -> Option<f64> {
+        self.feed.source.desired_size()
+    }
 
-        let slot = self
-            .tx
-            .lock()
-            .map_err(|_| HostError::new(rong::error::E_INTERNAL, "Stream is poisoned"))?;
-        match slot.as_ref() {
-            Some(tx) if !self.source.over.get() && tx.send(Ok(bytes)).is_ok() => {
-                self.source.backlog.set(self.source.backlog.get() + 1);
-                Ok(())
-            }
-            _ => {
-                Err(HostError::new(rong::error::E_INVALID_STATE, "ReadableStream is closed").into())
+    #[js_method]
+    fn enqueue(&self, ctx: JSContext, chunk: JSValue) -> JSResult<()> {
+        let bytes = chunk_bytes(&chunk)?;
+        if !self.feed.is_open() {
+            return Err(closed_error());
+        }
+        match self.measure(&ctx, chunk) {
+            Ok(size) => self.feed.send(bytes, size),
+            Err(error) => {
+                let reason = error.into_catch_value(&ctx);
+                self.feed.fail(Some(reason.clone()));
+                Err(RongJSError::from_thrown_value(reason))
             }
         }
     }
 
     #[js_method]
-    fn close(&mut self) -> JSResult<()> {
+    fn close(&self) -> JSResult<()> {
         let mut slot = self
+            .feed
             .tx
             .lock()
             .map_err(|_| HostError::new(rong::error::E_INTERNAL, "Stream is poisoned"))?;
         *slot = None;
-        self.source.closing.set(true);
+        self.feed.source.closing.set(true);
         Ok(())
     }
 
     #[js_method]
-    fn error(&mut self, reason: function::Optional<JSValue>) -> JSResult<()> {
-        let msg = reason
-            .0
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "ReadableStream error".to_string());
-        let mut slot = self
-            .tx
-            .lock()
-            .map_err(|_| HostError::new(rong::error::E_INTERNAL, "Stream is poisoned"))?;
-        if let Some(tx) = slot.take() {
-            self.source.over.set(true);
-            if tx.send(Err(msg)).is_ok() {
-                self.source.backlog.set(self.source.backlog.get() + 1);
-            }
+    fn error(&self, reason: function::Optional<JSValue>) {
+        self.feed.fail(reason.0);
+    }
+}
+
+impl ReadableStreamDefaultController {
+    /// What the strategy makes of `chunk`.
+    fn measure(&self, ctx: &JSContext, chunk: JSValue) -> JSResult<f64> {
+        let size = self.size.borrow().clone();
+        let Some(size) = size.map(|size| size.get(ctx)).transpose()?.flatten() else {
+            return Ok(1.0);
+        };
+        let size = size.call::<_, f64>(None, (chunk,))?;
+        if size.is_finite() && size >= 0.0 {
+            return Ok(size);
         }
-        Ok(())
+        Err(HostError::new(
+            rong::error::E_OUT_OF_RANGE,
+            "The size of a chunk must be a finite number that is not negative",
+        )
+        .with_name("RangeError")
+        .into())
+    }
+}
+
+/// The bytes of a TypedArray or ArrayBuffer.
+fn chunk_bytes(chunk: &JSValue) -> JSResult<Bytes> {
+    let invalid = |message: &str| -> RongJSError {
+        HostError::new(rong::error::E_INVALID_ARG, message)
+            .with_name("TypeError")
+            .into()
+    };
+    let Some(object) = chunk.clone().into_object() else {
+        return Err(invalid("enqueue expects a TypedArray or ArrayBuffer"));
+    };
+    if let Some(array) = AnyJSTypedArray::from_object(object.clone()) {
+        return match array.as_bytes() {
+            Some(bytes) => Ok(Bytes::copy_from_slice(bytes)),
+            None => Err(invalid("Invalid TypedArray")),
+        };
+    }
+    match JSArrayBuffer::from_object(object) {
+        Some(buffer) => Ok(Bytes::copy_from_slice(buffer.as_bytes())),
+        None => Err(invalid("enqueue expects Uint8Array or ArrayBuffer")),
     }
 }
 
@@ -963,6 +1309,7 @@ impl ReadableStreamDefaultController {
 pub fn readable_stream_take_receiver(rs: &ReadableStream) -> Option<StreamReceiver> {
     let rx = rs.take_receiver()?;
     rs.source.pin();
+    rs.source.expect_reads();
     Some(rx)
 }
 
@@ -1010,7 +1357,9 @@ fn install_instance_async_iter(ctx: &JSContext, obj: &JSObject) -> JSResult<()> 
             };
 
             locked.set(true);
+            let reading = Reading::new(&source);
             let item = rx.recv().await;
+            drop(reading);
             locked.set(false);
             if !matches!(item, Some(Ok(_))) {
                 source.end(&item);

@@ -6,6 +6,20 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Added
+
+- `ReadableStream` takes a queuing strategy, `{ highWaterMark, size }`, and its
+  controller has `desiredSize`.
+- `Response.json(data, init?)`.
+
+### Fixed
+
+- `ReadableStream` calls its source's `pull`, as the stream is read. It was
+  never called, so a stream made with only `pull` never gave a chunk.
+- An async `start` that rejects fails the stream.
+- The error of a failed stream carries the text of the reason that `pull`,
+  `start` or `controller.error` was given.
+
 ## [0.9.5] - 2026-12-23
 
 Rong 0.9.5 makes streams stop when nobody reads them: a `ReadableStream` tells

@@ -1072,3 +1072,369 @@ describe("ReadableStream cancel", () => {
     expect(whole).toBe("one two");
   });
 });
+
+describe("ReadableStream pull", () => {
+  const bytes = (text) => new TextEncoder().encode(text);
+  const text = (chunk) => new TextDecoder().decode(chunk);
+  const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // What must settle fails the test when it does not, rather than hang the suite.
+  function within(promise, ms = 5000) {
+    let timer;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("still pending")), ms);
+    });
+    return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+  }
+
+  // Gives "0", "1", ... one for each pull, `count` of them.
+  function counting(count = Infinity, strategy) {
+    const source = {
+      pulls: 0,
+      pull(controller) {
+        controller.enqueue(bytes(String(this.pulls++)));
+        if (this.pulls === count) controller.close();
+      },
+    };
+    return { source, stream: new ReadableStream(source, strategy) };
+  }
+
+  async function rejection(promise) {
+    let error;
+    try {
+      await within(promise);
+    } catch (caught) {
+      error = caught;
+    }
+    if (error === undefined) throw new Error("expected a rejection");
+    if (error.message === "still pending") throw error;
+    return error;
+  }
+
+  test("a source with only pull is read to its end", async () => {
+    const seen = [];
+    for await (const chunk of counting(40).stream) seen.push(text(chunk));
+    expect(seen).toEqual(Array.from({ length: 40 }, (_, i) => String(i)));
+  });
+
+  test("pull keeps one chunk ready and waits for it to be read", async () => {
+    const { source, stream } = counting();
+    await tick();
+    expect(source.pulls).toBe(1);
+    const reader = stream.getReader();
+    expect(text((await reader.read()).value)).toBe("0");
+    await tick();
+    expect(source.pulls).toBe(2);
+    expect(text((await reader.read()).value)).toBe("1");
+    expect(text((await reader.read()).value)).toBe("2");
+    await tick();
+    expect(source.pulls).toBe(4);
+    await reader.cancel();
+    await tick();
+    expect(source.pulls).toBe(4);
+  });
+
+  test("pull is called on its source, with the controller start got", async () => {
+    let started;
+    let self;
+    let same;
+    const source = {
+      start(controller) {
+        started = controller;
+      },
+      pull(controller) {
+        self = this;
+        same = controller === started;
+        controller.close();
+      },
+    };
+    expect((await within(new ReadableStream(source).getReader().read())).done).toBe(true);
+    expect(self === source).toBe(true);
+    expect(same).toBe(true);
+  });
+
+  test("pull waits for start, and for the last pull", async () => {
+    const log = [];
+    let running = 0;
+    const stream = new ReadableStream(
+      {
+        async start() {
+          await tick();
+          log.push("started");
+        },
+        async pull(controller) {
+          log.push(++running);
+          await tick(5);
+          controller.enqueue(bytes("x"));
+          running--;
+        },
+      },
+      { highWaterMark: 3 },
+    );
+    const reader = stream.getReader();
+    for (let i = 0; i < 3; i++) await within(reader.read());
+    await reader.cancel();
+    expect(log[0]).toBe("started");
+    expect(log.slice(1).every((entry) => entry === 1)).toBe(true);
+  });
+
+  test("a pull that brings nothing is not repeated until something happens", async () => {
+    let pulls = 0;
+    let controller;
+    const stream = new ReadableStream({
+      start(c) {
+        controller = c;
+      },
+      pull() {
+        pulls++;
+      },
+    });
+    await tick();
+    expect(pulls).toBe(1);
+    const reader = stream.getReader();
+    const read = reader.read();
+    await tick();
+    expect(pulls).toBe(2);
+    controller.enqueue(bytes("late"));
+    expect(text((await within(read)).value)).toBe("late");
+    await tick();
+    expect(pulls).toBe(3);
+    await reader.cancel();
+  });
+
+  test("a chunk that comes before its pull has settled leads to the next pull", async () => {
+    let pulls = 0;
+    const stream = new ReadableStream(
+      {
+        async pull(controller) {
+          pulls++;
+          controller.enqueue(bytes("x"));
+          await tick(5);
+        },
+      },
+      { highWaterMark: 3 },
+    );
+    // Nobody reads, so nothing else asks for more.
+    for (let i = 0; i < 250 && pulls < 3; i++) await tick();
+    await tick();
+    expect(pulls).toBe(3);
+    await stream.cancel();
+  });
+
+  test("a stream that is closed or canceled is not pulled", async () => {
+    const { source, stream } = counting(2, { highWaterMark: 5 });
+    await tick();
+    expect(source.pulls).toBe(2);
+    let all = "";
+    for await (const chunk of stream) all += text(chunk);
+    await tick();
+    expect(all).toBe("01");
+    expect(source.pulls).toBe(2);
+
+    let pulls = 0;
+    let started;
+    const branches = new ReadableStream({
+      start: () => new Promise((resolve) => (started = resolve)),
+      pull() {
+        pulls++;
+      },
+      cancel: () => new Promise(() => {}),
+    }).tee();
+    for (const branch of branches) branch.cancel();
+    await tick();
+    started();
+    await tick();
+    expect(pulls).toBe(0);
+  });
+
+  test("a pull that fails is the stream's error", async () => {
+    const throwing = new ReadableStream({
+      pull() {
+        throw new Error("no more");
+      },
+    });
+    expect((await rejection(throwing.getReader().read())).message.includes("no more")).toBe(true);
+
+    let pulls = 0;
+    const rejecting = new ReadableStream({
+      async pull(controller) {
+        if (pulls++) throw new Error("no more");
+        controller.enqueue(bytes("a"));
+      },
+    });
+    const reader = rejecting.getReader();
+    expect(text((await within(reader.read())).value)).toBe("a");
+    expect((await rejection(reader.read())).message.includes("no more")).toBe(true);
+    await tick();
+    expect(pulls).toBe(2);
+  });
+
+  test("a thenable that cannot be waited for is the stream's error", async () => {
+    const broken = {
+      then() {
+        throw new Error("no then");
+      },
+    };
+    for (const source of [{ pull: () => broken }, { start: () => broken, pull() {} }]) {
+      const reader = new ReadableStream(source).getReader();
+      expect((await rejection(reader.read())).message.includes("no then")).toBe(true);
+    }
+    // One that settles first and throws then has settled.
+    let pulls = 0;
+    const settled = {
+      then(resolve) {
+        resolve();
+        throw new Error("too late");
+      },
+    };
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (pulls++ < 3) controller.enqueue(bytes("x"));
+        else controller.close();
+        return settled;
+      },
+    });
+    let all = "";
+    const reader = stream.getReader();
+    for (let next; !(next = await within(reader.read())).done; ) all += text(next.value);
+    expect(all).toBe("xxx");
+  });
+
+  test("an async start that fails is the stream's error", async () => {
+    let pulled = false;
+    const stream = new ReadableStream({
+      async start(controller) {
+        controller.enqueue(bytes("a"));
+        await tick();
+        throw new Error("cannot start");
+      },
+      pull() {
+        pulled = true;
+      },
+    });
+    const reader = stream.getReader();
+    expect(text((await within(reader.read())).value)).toBe("a");
+    expect((await rejection(reader.read())).message.includes("cannot start")).toBe(true);
+    expect(pulled).toBe(false);
+  });
+
+  test("highWaterMark says how much to keep ready", async () => {
+    const three = counting(Infinity, { highWaterMark: 3 });
+    const none = counting(Infinity, { highWaterMark: 0 });
+    const measured = counting(Infinity, {
+      highWaterMark: 5,
+      size: (chunk) => chunk.byteLength * 2,
+    });
+    await tick();
+    expect(three.source.pulls).toBe(3);
+    expect(none.source.pulls).toBe(0);
+    expect(measured.source.pulls).toBe(3);
+    const reader = none.stream.getReader();
+    expect(text((await within(reader.read())).value)).toBe("0");
+    await tick();
+    expect(none.source.pulls).toBe(1);
+    const other = measured.stream.getReader();
+    await other.read();
+    await tick();
+    expect(measured.source.pulls).toBe(4);
+    await other.cancel();
+  });
+
+  test("a stream that keeps nothing ready is pulled by whoever reads it", async () => {
+    const collect = async (stream) => {
+      let all = "";
+      for await (const chunk of stream) all += text(chunk);
+      return all;
+    };
+    const lazy = () => counting(3, { highWaterMark: 0 }).stream;
+    expect(await within(collect(lazy()))).toBe("012");
+    expect(await within(Promise.all(lazy().tee().map(collect)))).toEqual(["012", "012"]);
+  });
+
+  test("desiredSize is the room left", async () => {
+    let controller;
+    const start = (c) => (controller = c);
+    const stream = new ReadableStream({ start }, { highWaterMark: 2 });
+    expect(controller.desiredSize).toBe(2);
+    for (const left of [1, 0, -1]) {
+      controller.enqueue(bytes("x"));
+      expect(controller.desiredSize).toBe(left);
+    }
+    const reader = stream.getReader();
+    await reader.read();
+    await tick();
+    expect(controller.desiredSize).toBe(0);
+    controller.close();
+    await reader.read();
+    await reader.read();
+    await tick();
+    expect(controller.desiredSize).toBe(0);
+
+    new ReadableStream({ start }, { highWaterMark: 10, size: (chunk) => chunk.byteLength });
+    controller.enqueue(bytes("four"));
+    expect(controller.desiredSize).toBe(6);
+    controller.error(new Error("x"));
+    expect(controller.desiredSize).toBe(null);
+  });
+
+  test("a strategy that makes no sense is refused", async () => {
+    for (const highWaterMark of [-1, NaN]) {
+      let error;
+      try {
+        new ReadableStream({}, { highWaterMark });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error instanceof RangeError).toBe(true);
+    }
+    let controller;
+    const stream = new ReadableStream({ start: (c) => (controller = c) }, { size: () => -1 });
+    let error;
+    try {
+      controller.enqueue(bytes("x"));
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error instanceof RangeError).toBe(true);
+    await rejection(stream.getReader().read());
+  });
+
+  test("pipes and tees pull", async () => {
+    const chunks = [];
+    const sink = new WritableStream({
+      write(chunk) {
+        chunks.push(text(chunk));
+      },
+    });
+    await within(counting(5).stream.pipeTo(sink));
+    expect(chunks.join("")).toBe("01234");
+
+    const collect = async (stream) => {
+      let all = "";
+      for await (const chunk of stream) all += text(chunk);
+      return all;
+    };
+    const branches = counting(5).stream.tee();
+    expect(await within(Promise.all(branches.map(collect)))).toEqual(["01234", "01234"]);
+  });
+
+  test("a source stops being pulled when the stream is canceled", async () => {
+    let canceled = 0;
+    let pulls = 0;
+    const stream = new ReadableStream({
+      async pull(controller) {
+        pulls++;
+        await tick(5);
+        controller.enqueue(bytes("x"));
+      },
+      cancel() {
+        canceled++;
+      },
+    });
+    for await (const _ of stream) if (pulls > 2) break;
+    const before = pulls;
+    await tick(50);
+    expect(pulls).toBe(before);
+    expect(canceled).toBe(1);
+  });
+});

@@ -19,10 +19,36 @@ const stream = new ReadableStream({
   cancel(reason) {},
 });
 
+// Produced only as it is read
+let page = 0;
+const pages = new ReadableStream({
+  async pull(controller) {
+    const text = await loadPage(page++);
+    if (text === null) controller.close();
+    else controller.enqueue(new TextEncoder().encode(text));
+  },
+});
+
 // From fetch response
 const response = await fetch(url);
 const reader = response.body.getReader();
 ```
+
+`pull(controller)` is called whenever the stream has room, after `start` is
+done and never while the last `pull` still runs. An error it throws or rejects
+with is the stream's error; so is one of an async `start`.
+
+A second argument says how much is kept ready before it is read:
+`new ReadableStream(source, { highWaterMark: 4 })`. The default is one chunk; `0`
+pulls only for a read that waits. With `size(chunk)` the mark is in that unit,
+for example bytes: `{ highWaterMark: 65536, size: (chunk) => chunk.byteLength }`.
+
+| Controller | Description |
+|------------|-------------|
+| `enqueue(chunk)` | Add a chunk |
+| `close()` | End the stream after the chunks it has |
+| `error(reason)` | Fail the stream |
+| `desiredSize` | Room left: 0 or less when full, `null` once it failed |
 
 ### Read
 

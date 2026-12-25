@@ -540,6 +540,36 @@ impl Response {
         }
     }
 
+    /// `Response.json(data, init)`: `data` as JSON text, with its content type
+    /// unless `init` names another.
+    #[js_method(rename = "json")]
+    fn json_response(
+        ctx: JSContext,
+        data: Optional<JSValue>,
+        init: Optional<InitOption>,
+    ) -> JSResult<Self> {
+        let json = ctx.global().get::<_, JSObject>("JSON")?;
+        let stringify = json.get::<_, JSFunc>("stringify")?;
+        let data = data.0.unwrap_or_else(|| JSValue::undefined(&ctx));
+        let text = stringify.call::<_, JSValue>(None, (data,))?;
+        // What JSON has no form for, such as `undefined` or a function.
+        if text.is_undefined() {
+            return Err(HostError::new(
+                rong::error::E_INVALID_ARG,
+                "Response.json: the data cannot be written as JSON",
+            )
+            .with_name("TypeError")
+            .into());
+        }
+        let mut response = Self::new(ctx, Optional(Some(text)), init)?;
+        let content_type = || Coerced("Content-Type".to_string());
+        if !response.headers.has(content_type())? {
+            let json = Coerced("application/json".to_string());
+            response.headers.set(content_type(), json)?;
+        }
+        Ok(response)
+    }
+
     #[js_method]
     fn redirect(url: Coerced<String>, status: Optional<u16>) -> JSResult<Self> {
         let url = url.0;

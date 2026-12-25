@@ -146,3 +146,18 @@ fn stream_whose_cancel_never_settles() {
         "#,
     );
 }
+
+#[test]
+fn stream_whose_pull_never_settles() {
+    assert_released(
+        "pending pull",
+        setup,
+        r#"
+        globalThis.keep = new ReadableStream(
+            { pull: () => new Promise(() => {}) },
+            { highWaterMark: 4, size: (chunk) => (keep, chunk.byteLength) },
+        );
+        globalThis.read = keep.getReader().read();
+        "#,
+    );
+}

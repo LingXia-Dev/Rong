@@ -78,6 +78,9 @@ const res = new Response("Hello", {
   headers: { "Content-Type": "text/plain" },
 });
 
+// JSON, with its content type
+const created = Response.json({ id: 7 }, { status: 201 });
+
 // From fetch
 const res = await fetch(url);
 if (res.ok) {

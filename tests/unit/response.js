@@ -254,6 +254,54 @@ describe("Response", () => {
       expect(response.ok).toBe(false);
     });
 
+    test("should create JSON responses", async () => {
+      const response = Response.json({ a: [1, "é", null] });
+      expect(response.status).toBe(200);
+      expect(response.type).toBe("default");
+      expect(response.headers.get("Content-Type")).toBe("application/json");
+      expect(await response.text()).toBe('{"a":[1,"é",null]}');
+
+      const created = Response.json("text", {
+        status: 201,
+        statusText: "Made",
+        headers: { "Content-Type": "application/problem+json", "X-Id": "7" },
+      });
+      expect(created.status).toBe(201);
+      expect(created.statusText).toBe("Made");
+      expect(created.headers.get("Content-Type")).toBe("application/problem+json");
+      expect(created.headers.get("X-Id")).toBe("7");
+      expect(await created.json()).toBe("text");
+      expect(await Response.json(null).json()).toBe(null);
+      expect(await Response.json("").text()).toBe('""');
+    });
+
+    test("should not change the headers a JSON response is given", () => {
+      const headers = new Headers({ "X-Id": "7" });
+      Response.json({}, { headers });
+      expect(headers.get("Content-Type")).toBe(null);
+    });
+
+    test("should refuse what is not JSON", () => {
+      const cyclic = {};
+      cyclic.self = cyclic;
+      const refused = [
+        () => Response.json(),
+        () => Response.json(undefined),
+        () => Response.json(() => {}),
+        () => Response.json(Symbol("x")),
+        () => Response.json(cyclic),
+        () => Response.json({}, { status: 204 }),
+      ];
+      for (const call of refused) expect(call).toThrow(TypeError);
+      expect(() => Response.json({}, { status: 99 })).toThrow(RangeError);
+      const failing = {
+        toJSON() {
+          throw new Error("no JSON of this");
+        },
+      };
+      expect(() => Response.json(failing)).toThrow("no JSON of this");
+    });
+
     test("should create redirect responses", () => {
       const url = "https://example.com/new-location";
       const response = Response.redirect(url, 301);

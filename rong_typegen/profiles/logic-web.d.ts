@@ -189,7 +189,25 @@ interface ReadableStream<R = any> {
   pipeTo(destination: WritableStream<R>, options?: { preventClose?: boolean; preventAbort?: boolean; preventCancel?: boolean; signal?: AbortSignal }): Promise<void>;
   pipeThrough<T>(transform: { writable: WritableStream<R>; readable: ReadableStream<T> }): ReadableStream<T>;
 }
-declare var ReadableStream: { new <R = any>(underlyingSource?: any): ReadableStream<R>; prototype: ReadableStream };
+interface ReadableStreamDefaultController<R = any> {
+  readonly desiredSize: number | null;
+  enqueue(chunk: R): void;
+  close(): void;
+  error(reason?: any): void;
+}
+interface UnderlyingSource<R = any> {
+  start?(controller: ReadableStreamDefaultController<R>): any;
+  pull?(controller: ReadableStreamDefaultController<R>): void | PromiseLike<void>;
+  cancel?(reason?: any): void | PromiseLike<void>;
+}
+interface QueuingStrategy<R = any> {
+  highWaterMark?: number;
+  size?(chunk: R): number;
+}
+declare var ReadableStream: {
+  new <R = any>(underlyingSource?: UnderlyingSource<R>, strategy?: QueuingStrategy<R>): ReadableStream<R>;
+  prototype: ReadableStream;
+};
 
 interface WritableStreamDefaultWriter<W = any> {
   write(chunk?: W): Promise<void>;
@@ -282,6 +300,7 @@ declare var Response: {
   new (body?: BodyInit | null, init?: ResponseInit): Response;
   prototype: Response;
   error(): Response;
+  json(data: any, init?: ResponseInit): Response;
   redirect(url: string, status?: number): Response;
 };
 
