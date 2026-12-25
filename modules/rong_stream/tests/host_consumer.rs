@@ -202,6 +202,31 @@ fn a_source_is_pulled_for_as_long_as_the_host_reads() {
 }
 
 #[test]
+fn a_source_that_keeps_nothing_ready_is_pulled_for_the_host() {
+    async_run!(|ctx: JSContext| async move {
+        setup(&ctx)?;
+        let stream: JSObject = ctx.eval(Source::from_bytes(
+            r#"
+            new ReadableStream({
+                pull(controller) { controller.enqueue(new Uint8Array([7])); },
+            }, { highWaterMark: 0 })
+            "#,
+        ))?;
+        let receiver = readable_stream_take_receiver(&*stream.borrow::<ReadableStream>()?);
+        let mut receiver = receiver.expect("an unread stream has a receiver");
+        for _ in 0..3 {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .expect("the source is pulled")
+                .expect("the stream is open")
+                .expect("the stream does not fail");
+            assert_eq!(chunk.as_ref(), [7]);
+        }
+        Ok(())
+    });
+}
+
+#[test]
 fn streams_whose_pull_never_settles_are_collected() {
     async_run!(|ctx: JSContext| async move {
         setup(&ctx)?;

@@ -1100,12 +1100,15 @@ describe("ReadableStream pull", () => {
   }
 
   async function rejection(promise) {
+    let error;
     try {
       await within(promise);
-    } catch (error) {
-      return error;
+    } catch (caught) {
+      error = caught;
     }
-    throw new Error("expected a rejection");
+    if (error === undefined) throw new Error("expected a rejection");
+    if (error.message === "still pending") throw error;
+    return error;
   }
 
   test("a source with only pull is read to its end", async () => {
@@ -1199,6 +1202,51 @@ describe("ReadableStream pull", () => {
     await reader.cancel();
   });
 
+  test("a chunk that comes before its pull has settled leads to the next pull", async () => {
+    let pulls = 0;
+    const stream = new ReadableStream(
+      {
+        async pull(controller) {
+          pulls++;
+          controller.enqueue(bytes("x"));
+          await tick(5);
+        },
+      },
+      { highWaterMark: 3 },
+    );
+    // Nobody reads, so nothing else asks for more.
+    for (let i = 0; i < 250 && pulls < 3; i++) await tick();
+    await tick();
+    expect(pulls).toBe(3);
+    await stream.cancel();
+  });
+
+  test("a stream that is closed or canceled is not pulled", async () => {
+    const { source, stream } = counting(2, { highWaterMark: 5 });
+    await tick();
+    expect(source.pulls).toBe(2);
+    let all = "";
+    for await (const chunk of stream) all += text(chunk);
+    await tick();
+    expect(all).toBe("01");
+    expect(source.pulls).toBe(2);
+
+    let pulls = 0;
+    let started;
+    const branches = new ReadableStream({
+      start: () => new Promise((resolve) => (started = resolve)),
+      pull() {
+        pulls++;
+      },
+      cancel: () => new Promise(() => {}),
+    }).tee();
+    for (const branch of branches) branch.cancel();
+    await tick();
+    started();
+    await tick();
+    expect(pulls).toBe(0);
+  });
+
   test("a pull that fails is the stream's error", async () => {
     const throwing = new ReadableStream({
       pull() {
@@ -1290,6 +1338,17 @@ describe("ReadableStream pull", () => {
     await tick();
     expect(measured.source.pulls).toBe(4);
     await other.cancel();
+  });
+
+  test("a stream that keeps nothing ready is pulled by whoever reads it", async () => {
+    const collect = async (stream) => {
+      let all = "";
+      for await (const chunk of stream) all += text(chunk);
+      return all;
+    };
+    const lazy = () => counting(3, { highWaterMark: 0 }).stream;
+    expect(await within(collect(lazy()))).toBe("012");
+    expect(await within(Promise.all(lazy().tee().map(collect)))).toEqual(["012", "012"]);
   });
 
   test("desiredSize is the room left", async () => {
