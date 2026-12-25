@@ -163,3 +163,76 @@ fn a_pipe_reports_a_native_sink_that_fails_on_its_last_write() {
         Ok(())
     });
 }
+
+#[test]
+fn a_source_is_pulled_for_as_long_as_the_host_reads() {
+    async_run!(|ctx: JSContext| async move {
+        setup(&ctx)?;
+        let stream: JSObject = ctx.eval(Source::from_bytes(
+            r#"
+            globalThis.pulls = 0;
+            globalThis.canceled = 0;
+            new ReadableStream({
+                async pull(controller) {
+                    await null;
+                    controller.enqueue(new Uint8Array([pulls++]));
+                },
+                cancel() { canceled++; },
+            })
+            "#,
+        ))?;
+        let receiver = readable_stream_take_receiver(&*stream.borrow::<ReadableStream>()?);
+        let mut receiver = receiver.expect("an unread stream has a receiver");
+        drop(stream);
+        ctx.runtime().run_gc();
+        for expected in 0..40u8 {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .expect("the source is pulled")
+                .expect("the stream is open")
+                .expect("the stream does not fail");
+            assert_eq!(chunk.as_ref(), [expected]);
+        }
+        // Nobody reads now: one chunk is kept ready, and no more.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(ctx.eval::<i32>(Source::from_bytes("pulls"))?, 41);
+        drop(receiver);
+        until(&ctx, "canceled === 1").await
+    });
+}
+
+#[test]
+fn streams_whose_pull_never_settles_are_collected() {
+    async_run!(|ctx: JSContext| async move {
+        setup(&ctx)?;
+        ctx.eval::<()>(Source::from_bytes(
+            r#"
+            globalThis.pulls = 0;
+            globalThis.kept = Array.from({ length: 64 }, () => {
+                const source = {
+                    pull() { pulls++; return new Promise(() => {}); },
+                };
+                source.stream = new ReadableStream(source);
+                return source.stream;
+            });
+            globalThis.refs = kept.map((stream) => new WeakRef(stream));
+            undefined;
+            "#,
+        ))?;
+        until(&ctx, "pulls === 64").await?;
+        ctx.eval::<()>(Source::from_bytes("kept = null; undefined;"))?;
+        // JavaScriptCore scans the stack conservatively, so a few may stay.
+        let most = "refs.filter((ref) => ref.deref() === undefined).length >= 32";
+        for _ in 0..500 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            rong_test::context_release::collect(&ctx.runtime());
+            if ctx.eval::<bool>(Source::from_bytes(most))? {
+                return Ok(());
+            }
+        }
+        let left = ctx.eval::<i32>(Source::from_bytes(
+            "refs.filter((ref) => ref.deref() !== undefined).length",
+        ))?;
+        panic!("{left} of 64 streams are still there");
+    });
+}

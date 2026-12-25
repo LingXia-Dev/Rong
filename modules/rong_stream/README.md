@@ -5,6 +5,7 @@ Web Streams API implementation providing globally available streaming primitives
 ## JS APIs
 
 - `ReadableStream` — readable stream of data
+  - `new ReadableStream({ start, pull, cancel }, { highWaterMark, size })` — `pull` is called as the stream is read
   - `getReader()` — acquire a reader for pull-based consumption
   - `pipeTo(writable)` — pipe to a writable stream
   - `pipeThrough(transform)` — pipe through an object exposing `readable` and `writable`

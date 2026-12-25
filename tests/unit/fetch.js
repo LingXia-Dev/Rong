@@ -108,6 +108,24 @@ describe("fetch", () => {
     expect(data.received).toBe(total);
   });
 
+  test("a body made only with pull is read to its end", async () => {
+    const pulled = (count, size) => {
+      let left = count;
+      return new ReadableStream({
+        async pull(controller) {
+          await null;
+          if (left-- > 0) controller.enqueue(new Uint8Array(size).fill(0x61));
+          else controller.close();
+        },
+      });
+    };
+    expect(await new Response(pulled(20, 3)).text()).toBe("a".repeat(60));
+
+    const url = new URL("/upload", TEST_SERVER_URL);
+    const response = await fetch(url, { method: "PUT", body: pulled(30, 4096) });
+    expect((await response.json()).received).toBe(30 * 4096);
+  });
+
   test("should reject when request body conversion throws", async () => {
     const url = new URL("/upload", TEST_SERVER_URL);
     const reason = new Error("body conversion failed");
