@@ -225,7 +225,7 @@ fn streams_whose_pull_never_settles_are_collected() {
         let most = "refs.filter((ref) => ref.deref() === undefined).length >= 32";
         for _ in 0..500 {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            rong_test::context_release::collect(&ctx.runtime());
+            rong_test::context_release::collect(ctx.runtime());
             if ctx.eval::<bool>(Source::from_bytes(most))? {
                 return Ok(());
             }
