@@ -10,6 +10,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 - `ReadableStream` takes a queuing strategy, `{ highWaterMark, size }`, and its
   controller has `desiredSize`.
+- `Response.json(data, init?)`.
 
 ### Fixed
 

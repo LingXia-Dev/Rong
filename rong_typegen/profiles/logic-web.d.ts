@@ -300,6 +300,7 @@ declare var Response: {
   new (body?: BodyInit | null, init?: ResponseInit): Response;
   prototype: Response;
   error(): Response;
+  json(data: any, init?: ResponseInit): Response;
   redirect(url: string, status?: number): Response;
 };
 
