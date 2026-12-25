@@ -5,7 +5,7 @@ use rong_stream::{
     writable_stream_to_sender_with_done,
 };
 use rong_test::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, mpsc::error::TryRecvError, oneshot};
 
 fn setup(ctx: &JSContext) -> JSResult<()> {
@@ -223,8 +223,11 @@ fn streams_whose_pull_never_settles_are_collected() {
         ctx.eval::<()>(Source::from_bytes("kept = null; undefined;"))?;
         // JavaScriptCore scans the stack conservatively, so a few may stay.
         let most = "refs.filter((ref) => ref.deref() === undefined).length >= 32";
-        for _ in 0..500 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // Apple's own JavaScriptCore cannot be told to collect: it does so from
+        // its timers, seconds later, so it gets as long as in `tests/gc.rs`.
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(90) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
             rong_test::context_release::collect(ctx.runtime());
             if ctx.eval::<bool>(Source::from_bytes(most))? {
                 return Ok(());
