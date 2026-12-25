@@ -354,8 +354,8 @@ impl Feed {
     }
 }
 
-/// Tells `then` how `result`, which may be a promise, ended. The promise keeps
-/// `then`, not Rust, so one that nothing can settle any more is collected.
+/// Tells `then` once how `result`, which may be a promise, ended. The promise
+/// keeps `then`, not Rust, so one that nothing can settle any more is collected.
 fn when_settled(
     ctx: &JSContext,
     result: JSResult<JSValue>,
@@ -376,15 +376,30 @@ fn when_settled(
         then(Ok(()));
         return Ok(());
     };
-    let then = Rc::new(then);
+    // A script's own thenable may call both, or throw after it called one.
+    let settled = Cell::new(false);
+    let settle = Rc::new(move |result| {
+        if !settled.replace(true) {
+            then(result);
+        }
+    });
     let fulfilled = {
-        let then = then.clone();
-        JSFunc::new(ctx, move || then(Ok(())))?
+        let settle = settle.clone();
+        JSFunc::new(ctx, move || settle(Ok(())))?
     };
-    let rejected = JSFunc::new(ctx, move |reason: JSValue| then(Err(reason)))?;
-    attach
-        .call::<_, JSValue>(Some(promise), (fulfilled, rejected))
-        .map(|_| ())
+    let rejected = {
+        let settle = settle.clone();
+        JSFunc::new(
+            ctx,
+            move |ctx: JSContext, reason: function::Optional<JSValue>| {
+                settle(Err(reason.0.unwrap_or_else(|| JSValue::undefined(&ctx))));
+            },
+        )?
+    };
+    if let Err(error) = attach.call::<_, JSValue>(Some(promise), (fulfilled, rejected)) {
+        settle(Err(error.into_catch_value(ctx)));
+    }
+    Ok(())
 }
 
 /// The second argument of the constructor: how much to have ready, and the
@@ -653,6 +668,10 @@ impl ReadableStream {
         let changed = source.changed.clone();
         let (mut abandon, mut abandoned) = oneshot::channel::<()>();
         rong::spawn_local(async move {
+            // A chunk was passed on, and `pull` not told yet that it was read.
+            // Kept here rather than asked of the channel: a consumer on another
+            // thread may have read the chunk by then.
+            let mut unread = false;
             loop {
                 let item = tokio::select! {
                     biased;
@@ -664,17 +683,18 @@ impl ReadableStream {
                     // The context is gone, and with it whoever could enqueue.
                     _ = abandon.closed() => return,
                     // The last chunk was read.
-                    _ = tx.reserve(), if pulls && tx.capacity() == 0 => {
+                    _ = tx.reserve(), if unread => {
+                        unread = false;
                         changed.notify_one();
                         continue;
                     }
                 };
-                let full = tx.capacity() == 0;
                 if tx.send(item).await.is_err() {
                     break;
                 }
                 backlog.set(backlog.get() - 1);
-                if pulls && full {
+                // There was room for this one, so the one before it was read.
+                if pulls && std::mem::replace(&mut unread, true) {
                     changed.notify_one();
                 }
             }

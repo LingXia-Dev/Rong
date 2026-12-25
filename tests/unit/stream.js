@@ -1221,6 +1221,37 @@ describe("ReadableStream pull", () => {
     expect(pulls).toBe(2);
   });
 
+  test("a thenable that cannot be waited for is the stream's error", async () => {
+    const broken = {
+      then() {
+        throw new Error("no then");
+      },
+    };
+    for (const source of [{ pull: () => broken }, { start: () => broken, pull() {} }]) {
+      const reader = new ReadableStream(source).getReader();
+      expect((await rejection(reader.read())).message.includes("no then")).toBe(true);
+    }
+    // One that settles first and throws then has settled.
+    let pulls = 0;
+    const settled = {
+      then(resolve) {
+        resolve();
+        throw new Error("too late");
+      },
+    };
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (pulls++ < 3) controller.enqueue(bytes("x"));
+        else controller.close();
+        return settled;
+      },
+    });
+    let all = "";
+    const reader = stream.getReader();
+    for (let next; !(next = await within(reader.read())).done; ) all += text(next.value);
+    expect(all).toBe("xxx");
+  });
+
   test("an async start that fails is the stream's error", async () => {
     let pulled = false;
     const stream = new ReadableStream({

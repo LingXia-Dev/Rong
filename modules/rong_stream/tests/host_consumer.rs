@@ -6,7 +6,7 @@ use rong_stream::{
 };
 use rong_test::*;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, mpsc::error::TryRecvError, oneshot};
 
 fn setup(ctx: &JSContext) -> JSResult<()> {
     rong_event::init(ctx)?;
@@ -234,5 +234,47 @@ fn streams_whose_pull_never_settles_are_collected() {
             "refs.filter((ref) => ref.deref() !== undefined).length",
         ))?;
         panic!("{left} of 64 streams are still there");
+    });
+}
+
+/// A consumer on another thread, as an upload is, can take a chunk before the
+/// stream has looked whether it was read.
+#[test]
+fn a_source_is_pulled_for_a_reader_on_another_thread() {
+    async_run!(|ctx: JSContext| async move {
+        setup(&ctx)?;
+        let stream: JSObject = ctx.eval(Source::from_bytes(
+            r#"
+            globalThis.left = 20_000;
+            new ReadableStream({
+                pull(controller) {
+                    if (left-- > 0) controller.enqueue(new Uint8Array(1));
+                    else controller.close();
+                },
+            })
+            "#,
+        ))?;
+        let receiver = readable_stream_take_receiver(&*stream.borrow::<ReadableStream>()?);
+        let mut receiver = receiver.expect("an unread stream has a receiver");
+        let (done, count) = oneshot::channel();
+        std::thread::spawn(move || {
+            let mut read = 0;
+            let mut last = std::time::Instant::now();
+            loop {
+                match receiver.try_recv() {
+                    Ok(_) => {
+                        read += 1;
+                        last = std::time::Instant::now();
+                    }
+                    Err(TryRecvError::Empty) if last.elapsed() < Duration::from_secs(5) => {
+                        std::hint::spin_loop();
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = done.send(read);
+        });
+        assert_eq!(count.await.expect("the reader ends"), 20_000);
+        Ok(())
     });
 }
