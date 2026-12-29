@@ -3,17 +3,16 @@
 //!
 //! # Handle scopes
 //!
-//! Each backend operation runs in a JSVM handle scope, so the handles it makes
-//! are freed when it returns; values kept in Rust hold persistent references
-//! and survive. Only the outermost operation on a context opens a scope: inside
-//! a native function called from JS that Rust started, every operation joins
-//! the running one, and its handles stay until that native call returns. A
-//! native function doing a large batch of work should run each step in
-//! `JSContext::handle_scope`, which always opens its own scope.
+//! An outermost operation enters its VM and context and opens a handle
+//! scope. On return it leaves the context, and the VM once another is used or
+//! this one ends, so runtimes and contexts can end in any order. Rust values
+//! survive the handle scope.
 //!
-//! The outermost operation also enters its context and leaves it on return:
-//! no context stays entered, so contexts can be dropped in any order. Raw
-//! JSVM-API calls outside an operation belong in `JSContext::handle_scope`.
+//! Nested operations on the current context share its handles. A native
+//! callback can bound each step of a long batch with `JSContext::handle_scope`.
+//! Raw JSVM-API calls belong in that scope or a native callback. An embedder
+//! with a VM of its own leaves that VM before it uses a runtime, except in a
+//! native callback.
 
 #[cfg(target_env = "ohos")]
 mod class;

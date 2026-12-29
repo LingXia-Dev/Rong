@@ -1,4 +1,5 @@
 use crate::runtime::JSVMRuntimeInner;
+use crate::scope::VmScope;
 use crate::{JSVMRuntime, JSVMValue, jsvm};
 use rong_core::{
     HostError, JSClass, JSContextImpl, JSErrorFactory, JSExceptionThrower, JSRuntimeImpl, JSTypeOf,
@@ -55,17 +56,12 @@ impl Drop for JSVMContextInner {
         let shared = std::mem::take(&mut *self.shared.borrow_mut());
         let seal = self.seal.replace(ptr::null_mut());
         crate::scope::when_idle(move || {
-            unsafe {
-                if !close_env(raw, seal) || !drain_engine_tasks(runtime.raw) {
-                    // A cleanup may still enter this env: keep it, its memory and its VM.
-                    crate::hilog::error("[JSVM] an env kept alive: it did not close cleanly");
-                    std::mem::forget(shared);
-                    std::mem::forget(runtime);
-                    return;
-                }
-                crate::class::cleanup_class_cache(raw);
-                crate::runtime::clear_unhandled_rejections(raw);
-                jsvm::OH_JSVM_DestroyEnv(raw);
+            if !destroy_env(runtime.raw, raw, seal) {
+                // A cleanup may still enter this env. Keep it, its memory and its VM.
+                crate::hilog::error("[JSVM] an env kept alive: it did not close cleanly");
+                std::mem::forget(shared);
+                std::mem::forget(runtime);
+                return;
             }
             // Shared memory the env viewed, then the VM, outlive the env.
             drop(shared);
@@ -249,6 +245,21 @@ impl JSVMContext {
     }
 }
 
+// The registry entry is gone. Leave the VM before dropping its last owner.
+fn destroy_env(vm: jsvm::JSVM_VM, env: jsvm::JSVM_Env, seal: jsvm::JSVM_Ref) -> bool {
+    let Some(_scope) = VmScope::enter(vm) else {
+        return false;
+    };
+    unsafe {
+        if !close_env(env, seal) || !drain_engine_tasks(vm) {
+            return false;
+        }
+        crate::class::cleanup_class_cache(env);
+        crate::runtime::clear_unhandled_rejections(env);
+        jsvm::OH_JSVM_DestroyEnv(env) == jsvm::JSVM_Status_JSVM_OK
+    }
+}
+
 /// While the env still lives: seals what V8 could run after it and cancels its registrations.
 /// Opens its own scopes, as it may run while the thread leaves the engine. Answers whether the
 /// env may go: an env left unsealed could still be entered by a cleanup.
@@ -353,12 +364,28 @@ pub(crate) fn context_guard_from_env(env: jsvm::JSVM_Env) -> Option<Rc<JSVMConte
     if env.is_null() {
         return None;
     }
-    CONTEXT_REGISTRY.with(|registry| {
-        registry
-            .borrow()
-            .get(&(env as usize))
-            .and_then(Weak::upgrade)
-    })
+    CONTEXT_REGISTRY
+        .try_with(|registry| {
+            registry
+                .borrow()
+                .get(&(env as usize))
+                .and_then(Weak::upgrade)
+        })
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn vm_of_env(env: jsvm::JSVM_Env, guard: Option<&JSVMContextInner>) -> jsvm::JSVM_VM {
+    if let Some(inner) = guard {
+        return inner.runtime.raw;
+    }
+    let mut vm = ptr::null_mut();
+    if !env.is_null() {
+        unsafe {
+            jsvm::OH_JSVM_GetVM(env, &mut vm);
+        }
+    }
+    vm
 }
 
 pub struct JSVMContext {
@@ -373,42 +400,35 @@ impl JSContextImpl for JSVMContext {
     type Value = JSVMValue;
 
     fn new(runtime: &Self::Runtime) -> Self {
+        let vm = runtime.to_raw();
         let mut env: jsvm::JSVM_Env = ptr::null_mut();
-
-        unsafe {
-            let status = {
-                let _busy = crate::scope::Busy::enter();
-                jsvm::OH_JSVM_CreateEnv(runtime.to_raw(), 0, ptr::null(), &mut env)
-            };
+        {
+            let _scope = VmScope::enter(vm).expect("Failed to enter an Ark JS VM");
+            let status = unsafe { jsvm::OH_JSVM_CreateEnv(vm, 0, ptr::null(), &mut env) };
             if status != jsvm::JSVM_Status_JSVM_OK {
                 panic!("Failed to create Ark JS environment: {:?}", status);
             }
-            // The env is entered per operation (`OpScope`), never for its lifetime.
-
-            // Store the VM pointer on the env so from_borrowed_raw can recover it
-            let vm = runtime.to_raw();
-            jsvm::OH_JSVM_SetInstanceData(env, vm as *mut std::ffi::c_void, None, ptr::null_mut());
-
-            let inner = Rc::new(JSVMContextInner {
-                raw: env,
-                runtime: runtime.inner.clone(),
-                seal: std::cell::Cell::new(ptr::null_mut()),
-                shared: RefCell::new(Vec::new()),
-            });
-            CONTEXT_REGISTRY.with(|registry| {
-                registry
-                    .borrow_mut()
-                    .insert(env as usize, Rc::downgrade(&inner));
-            });
-
-            let context = Self {
-                raw: env,
-                vm,
-                context_guard: Some(inner),
-            };
-            context.seal_finalizers();
-            context
         }
+
+        let inner = Rc::new(JSVMContextInner {
+            raw: env,
+            runtime: runtime.inner.clone(),
+            seal: std::cell::Cell::new(ptr::null_mut()),
+            shared: RefCell::new(Vec::new()),
+        });
+        CONTEXT_REGISTRY.with(|registry| {
+            registry
+                .borrow_mut()
+                .insert(env as usize, Rc::downgrade(&inner));
+        });
+
+        let context = Self {
+            raw: env,
+            vm,
+            context_guard: Some(inner),
+        };
+        context.seal_finalizers();
+        context
     }
 
     fn as_raw(&self) -> &Self::RawContext {
@@ -424,19 +444,9 @@ impl JSContextImpl for JSVMContext {
         *ctx as *const _ as usize
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     fn from_borrowed_raw(ctx: Self::RawContext) -> Self {
         let context_guard = context_guard_from_env(ctx);
-        let vm = context_guard.as_ref().map_or_else(
-            || unsafe {
-                // Support externally-created environments that are not in the
-                // registry by recovering the VM pointer from instance data.
-                let mut data: *mut std::ffi::c_void = ptr::null_mut();
-                jsvm::OH_JSVM_GetInstanceData(ctx, &mut data);
-                data as jsvm::JSVM_VM
-            },
-            |guard| guard.runtime.raw,
-        );
+        let vm = vm_of_env(ctx, context_guard.as_deref());
         Self {
             raw: ctx,
             vm,

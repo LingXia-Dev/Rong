@@ -1,5 +1,6 @@
 #![allow(clippy::missing_const_for_thread_local)]
 
+use crate::scope::VmScope;
 use crate::{JSVMContext, JSVMValue, jsvm};
 use rong_core::rejection::{self, RejectionHook};
 use rong_core::{JSEngine, JSRuntimeImpl, JSValueImpl};
@@ -217,6 +218,7 @@ unsafe extern "C" fn promise_reject_handler(
         return;
     }
 
+    let _called = crate::scope::Called::hook(env);
     unsafe {
         let mut promise: jsvm::JSVM_Value = ptr::null_mut();
         let mut value: jsvm::JSVM_Value = ptr::null_mut();
@@ -249,10 +251,9 @@ static JSVM_INIT: Once = Once::new();
 
 /// Stack for the threads rong runs JSVM on.
 const THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
-/// V8's JS stack limit below where a VM is created, in KiB. V8's own default (under 1 MiB)
-/// fits Rust's 2 MiB thread, but a debug build polls host futures over a MiB below the VM's
-/// creation point, and the first JS call then trips the limit. This keeps 1 MiB of the
-/// thread for native frames beneath JS.
+/// V8 sets the JS stack limit at VM initialization. Re-entering on the same
+/// thread leaves it in place. Debug futures can already be over 1 MiB deep
+/// at the first JS call. Reserve 1 MiB of the worker stack for native frames.
 const JS_STACK_KIB: usize = THREAD_STACK_BYTES / 1024 - 1024;
 
 fn ensure_jsvm_initialized() {
@@ -286,16 +287,13 @@ fn ensure_jsvm_initialized() {
 
 pub(crate) struct JSVMRuntimeInner {
     pub(crate) raw: jsvm::JSVM_VM,
-    vm_scope: jsvm::JSVM_VMScope,
 }
 
 impl Drop for JSVMRuntimeInner {
     fn drop(&mut self) {
         if !self.raw.is_null() {
+            crate::scope::leave(self.raw);
             unsafe {
-                if !self.vm_scope.is_null() {
-                    jsvm::OH_JSVM_CloseVMScope(self.raw, self.vm_scope);
-                }
                 jsvm::OH_JSVM_DestroyVM(self.raw);
             }
         }
@@ -318,7 +316,6 @@ impl JSRuntimeImpl for JSVMRuntime {
         ensure_jsvm_initialized();
 
         let mut vm: jsvm::JSVM_VM = ptr::null_mut();
-        let mut vm_scope: jsvm::JSVM_VMScope = ptr::null_mut();
 
         unsafe {
             let create_options = jsvm::JSVM_CreateVMOptions {
@@ -336,20 +333,14 @@ impl JSRuntimeImpl for JSVMRuntime {
                 panic!("Failed to create Ark JS VM: {:?}", status);
             }
 
-            let status = jsvm::OH_JSVM_OpenVMScope(vm, &mut vm_scope);
-            if status != jsvm::JSVM_Status_JSVM_OK {
-                jsvm::OH_JSVM_DestroyVM(vm);
-                panic!("Failed to open VM scope: {:?}", status);
-            }
-
-            // Register error handlers for diagnostics
+            let _scope = VmScope::enter(vm).expect("Failed to enter a new Ark JS VM");
             jsvm::OH_JSVM_SetHandlerForFatalError(vm, Some(fatal_error_handler));
             jsvm::OH_JSVM_SetHandlerForOOMError(vm, Some(oom_error_handler));
             jsvm::OH_JSVM_SetHandlerForPromiseReject(vm, Some(promise_reject_handler));
         }
 
         Self {
-            inner: Rc::new(JSVMRuntimeInner { raw: vm, vm_scope }),
+            inner: Rc::new(JSVMRuntimeInner { raw: vm }),
         }
     }
 
@@ -358,9 +349,10 @@ impl JSRuntimeImpl for JSVMRuntime {
     }
 
     fn run_pending_jobs(&self) -> i32 {
-        let _busy = crate::scope::Busy::enter();
-        unsafe {
-            let _ = jsvm::OH_JSVM_PerformMicrotaskCheckpoint(self.inner.raw);
+        if let Some(_scope) = VmScope::enter(self.inner.raw) {
+            unsafe {
+                let _ = jsvm::OH_JSVM_PerformMicrotaskCheckpoint(self.inner.raw);
+            }
         }
         0
     }
@@ -370,18 +362,20 @@ impl JSRuntimeImpl for JSVMRuntime {
     /// incremental marking, FinalizationRegistry callbacks. The queue reports
     /// no deadline, so it is polled.
     fn run_engine_timers(&self) -> Option<std::time::Duration> {
-        let _busy = crate::scope::Busy::enter();
-        let mut ran = false;
-        unsafe {
-            let _ = jsvm::OH_JSVM_PumpMessageLoop(self.inner.raw, &mut ran);
+        if let Some(_scope) = VmScope::enter(self.inner.raw) {
+            let mut ran = false;
+            unsafe {
+                let _ = jsvm::OH_JSVM_PumpMessageLoop(self.inner.raw, &mut ran);
+            }
         }
         Some(std::time::Duration::from_secs(1))
     }
 
     fn run_gc(&self) {
         // JSVM has no collect call; critical memory pressure runs a full GC.
-        if let Some(env) = crate::context::any_env_of_vm(self.inner.raw) {
-            let _busy = crate::scope::Busy::enter();
+        if let Some(env) = crate::context::any_env_of_vm(self.inner.raw)
+            && let Some(_scope) = VmScope::enter(self.inner.raw)
+        {
             unsafe {
                 let _ = jsvm::OH_JSVM_MemoryPressureNotification(
                     env,
@@ -392,9 +386,7 @@ impl JSRuntimeImpl for JSVMRuntime {
     }
 
     fn memory_usage(&self) -> Option<rong_core::MemoryUsage> {
-        if self.inner.raw.is_null() {
-            return None;
-        }
+        let _scope = VmScope::enter(self.inner.raw)?;
         let mut stats = std::mem::MaybeUninit::<jsvm::JSVM_HeapStatistics>::zeroed();
         let status = unsafe { jsvm::OH_JSVM_GetHeapStatistics(self.inner.raw, stats.as_mut_ptr()) };
         if status != jsvm::JSVM_Status_JSVM_OK {

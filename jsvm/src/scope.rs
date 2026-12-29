@@ -1,96 +1,91 @@
-//! A handle scope around each backend operation, so the handles an operation
-//! creates are freed when it returns. Values leaving an operation survive it:
-//! each holds a persistent reference or keeps its primitive by value.
-//!
-//! The outermost operation on an env also enters its context. V8 enters
-//! contexts and opens handle scopes as a stack per isolate, so neither may
-//! outlive the operation: contexts of one VM are created and dropped in any
-//! order, and a context left entered would have to be exited out of turn.
+//! VM entries form a stack per thread, contexts and handles a stack per VM.
+//! VMs and contexts end in any order, so contexts and handles are left with the
+//! operation. Entering a VM is slow: the last one used stays entered beneath the
+//! operations, until another is used or it ends.
 
+use crate::context::{context_guard_from_env, vm_of_env};
 use crate::jsvm;
 use std::cell::{Cell, RefCell};
-use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::ptr;
 
-// Operations in progress per env. Per env, not per thread: an operation on one
-// env that re-enters another (through a native callback) must still give the
-// second env its own scope, which may belong to another VM.
-thread_local! {
-    // Already const; clippy reports it as not on the OHOS target.
-    #[allow(clippy::missing_const_for_thread_local)]
-    static DEPTH: RefCell<Vec<(usize, u32)>> = const { RefCell::new(Vec::new()) };
+type Entry = (jsvm::JSVM_VM, jsvm::JSVM_Env);
+type Teardown = Box<dyn FnOnce()>;
 
-    // Engine work running outside any operation: a microtask checkpoint, a
-    // collection, a finalizer, or the teardown of an env.
+thread_local! {
+    // Only the top can be shared. A callback can go A -> B -> A.
+    static CURRENT: Cell<Entry> = const { Cell::new((ptr::null_mut(), ptr::null_mut())) };
+    // The VM left entered between operations; one of ours, so it cannot end unseen.
+    static PARKED: Parked = const { Parked(Cell::new((ptr::null_mut(), ptr::null_mut()))) };
     static BUSY: Cell<u32> = const { Cell::new(0) };
 
-    // Teardown waiting for the thread to leave the engine.
+    // DestroyEnv can release another env even during thread exit. Keep the
+    // queue accessible to those finalizers while OnExit drains it.
     #[allow(clippy::missing_const_for_thread_local)]
-    static DEFERRED: RefCell<Deferred> = const { RefCell::new(Deferred(Vec::new())) };
+    static DEFERRED: RefCell<ManuallyDrop<Vec<Teardown>>> =
+        const { RefCell::new(ManuallyDrop::new(Vec::new())) };
+    static ON_EXIT: OnExit = const { OnExit };
 }
 
-struct Deferred(Vec<Box<dyn FnOnce()>>);
+struct OnExit;
 
-impl Drop for Deferred {
-    // The thread ends with teardown still waiting: run it, so no env outlives its VM.
+impl Drop for OnExit {
     fn drop(&mut self) {
-        for teardown in std::mem::take(&mut self.0) {
-            teardown();
+        settle();
+    }
+}
+
+struct Parked(Cell<(jsvm::JSVM_VM, jsvm::JSVM_VMScope)>);
+
+impl Parked {
+    /// Only between operations: the parked VM lies beneath all of them.
+    fn close(&self) {
+        let (vm, scope) = self.0.replace((ptr::null_mut(), ptr::null_mut()));
+        if !vm.is_null() {
+            unsafe {
+                jsvm::OH_JSVM_CloseVMScope(vm, scope);
+            }
         }
     }
 }
 
-/// The thread is ending: its deferred teardown runs while thread-locals are destroyed, and the
-/// VM goes next, so nothing runs JS again.
-pub(crate) fn exiting() -> bool {
-    DEFERRED.try_with(|_| ()).is_err()
+// A value another thread-local keeps can enter its VM after `OnExit` ran.
+impl Drop for Parked {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
-/// Marks engine work that runs JS or collects garbage outside an [`OpScope`].
-/// Teardown asked for meanwhile waits until it ends.
-pub(crate) struct Busy {
-    settle: bool,
+/// No more JS runs while thread-local teardown drains the queue.
+pub(crate) fn exiting() -> bool {
+    ON_EXIT.try_with(|_| ()).is_err()
 }
+
+/// Defers teardown while a collection or teardown still walks the env.
+pub(crate) struct Busy;
 
 impl Busy {
-    /// Engine work started from Rust; runs deferred teardown when it ends.
-    pub(crate) fn enter() -> Self {
-        let _ = BUSY.try_with(|busy| busy.set(busy.get() + 1));
-        Self { settle: true }
-    }
-
-    /// A finalizer: it runs inside a collection the engine is still walking,
-    /// so it only defers.
     pub(crate) fn finalizing() -> Self {
-        let _ = BUSY.try_with(|busy| busy.set(busy.get() + 1));
-        Self { settle: false }
+        BUSY.set(BUSY.get() + 1);
+        Self
     }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        let _ = BUSY.try_with(|busy| busy.set(busy.get() - 1));
-        if self.settle {
-            settle();
-        }
+        BUSY.set(BUSY.get() - 1);
     }
 }
 
-/// Whether this thread is outside the engine: no operation, no checkpoint,
-/// no collection, no finalizer.
 fn idle() -> bool {
-    BUSY.try_with(|busy| busy.get() == 0).unwrap_or(false)
-        && DEPTH
-            .try_with(|depth| depth.borrow().is_empty())
-            .unwrap_or(false)
+    BUSY.get() == 0 && CURRENT.get().0.is_null()
 }
 
-/// Runs `teardown` now if the thread is outside the engine, else once it
-/// leaves. Destroying an env from inside a finalizer frees what the running
-/// collection still walks, and from inside a call leaves JS running on it.
+/// Destroying an env from inside a finalizer frees what the collection
+/// still walks, and from inside a call leaves JS running on it.
 pub(crate) fn when_idle(teardown: impl FnOnce() + 'static) {
     if !idle() {
-        let _ = DEFERRED.try_with(|deferred| deferred.borrow_mut().0.push(Box::new(teardown)));
+        DEFERRED.with(|queue| queue.borrow_mut().push(Box::new(teardown)));
         return;
     }
     {
@@ -100,16 +95,14 @@ pub(crate) fn when_idle(teardown: impl FnOnce() + 'static) {
     settle();
 }
 
-/// Runs deferred teardown once the thread is outside the engine.
 fn settle() {
+    let _ = ON_EXIT.try_with(|_| ());
     while idle() {
-        let batch = DEFERRED
-            .try_with(|deferred| std::mem::take(&mut deferred.borrow_mut().0))
-            .unwrap_or_default();
+        let batch = DEFERRED.with(|queue| std::mem::take(&mut **queue.borrow_mut()));
         if batch.is_empty() {
             return;
         }
-        // Teardown runs finalizers; what they release waits for the next pass.
+        // Teardown runs finalizers. What they release waits for the next pass.
         let _busy = Busy::finalizing();
         for teardown in batch {
             teardown();
@@ -117,16 +110,126 @@ fn settle() {
     }
 }
 
-/// Opens a handle scope for the outermost operation on its env; nested
-/// operations add to it. Inside a native callback driven from Rust, every
-/// operation is nested, so its handles stay until the callback returns:
-/// [`OpScope::enter_new`] bounds a long batch there. Lives on the stack of one synchronous backend
-/// function: not `Send`, never held across an await.
+fn parked(vm: jsvm::JSVM_VM) -> bool {
+    PARKED.try_with(|parked| parked.0.get().0) == Ok(vm)
+}
+
+fn unpark() {
+    let _ = PARKED.try_with(Parked::close);
+}
+
+/// Leaves `vm` for good, before it is destroyed.
+pub(crate) fn leave(vm: jsvm::JSVM_VM) {
+    if parked(vm) {
+        unpark();
+    }
+}
+
+/// The engine called us: its VM is entered, though not always by us. Without this an
+/// operation on another VM would close the parked one beneath the running script.
+pub(crate) struct Called {
+    previous: Entry,
+}
+
+impl Called {
+    /// In a native function, which has the env entered and handles of its own.
+    pub(crate) fn function(env: jsvm::JSVM_Env) -> Self {
+        let previous = CURRENT.get();
+        if previous.1 != env {
+            CURRENT.set((vm_of_env(env, None), env));
+        }
+        Self { previous }
+    }
+
+    /// In a hook or a finalizer, which has neither.
+    pub(crate) fn hook(env: jsvm::JSVM_Env) -> Self {
+        let previous = CURRENT.get();
+        if previous.0.is_null() {
+            CURRENT.set((vm_of_env(env, None), ptr::null_mut()));
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for Called {
+    fn drop(&mut self) {
+        CURRENT.set(self.previous);
+    }
+}
+
+fn open_vm(vm: jsvm::JSVM_VM) -> Option<jsvm::JSVM_VMScope> {
+    let mut scope = ptr::null_mut();
+    let status = unsafe { jsvm::OH_JSVM_OpenVMScope(vm, &mut scope) };
+    (status == jsvm::JSVM_Status_JSVM_OK && !scope.is_null()).then_some(scope)
+}
+
+pub(crate) struct VmScope {
+    vm: jsvm::JSVM_VM,
+    // Null when the VM was entered already.
+    scope: jsvm::JSVM_VMScope,
+    previous: Entry,
+}
+
+impl VmScope {
+    /// Enters a VM this crate made.
+    pub(crate) fn enter(vm: jsvm::JSVM_VM) -> Option<Self> {
+        Self::open(vm, || true)
+    }
+
+    /// `ours` tells whether this crate made the VM: another's may end unseen and never parks.
+    pub(crate) fn open(vm: jsvm::JSVM_VM, ours: impl FnOnce() -> bool) -> Option<Self> {
+        if vm.is_null() {
+            return None;
+        }
+        let previous = CURRENT.get();
+        let mut scope = ptr::null_mut();
+        if previous.0.is_null() {
+            if !parked(vm) {
+                unpark();
+                scope = open_vm(vm)?;
+                if ours() && PARKED.try_with(|parked| parked.0.set((vm, scope))).is_ok() {
+                    scope = ptr::null_mut();
+                }
+            }
+        } else if previous.0 != vm {
+            scope = open_vm(vm)?;
+        }
+        CURRENT.set((vm, ptr::null_mut()));
+        Some(Self {
+            vm,
+            scope,
+            previous,
+        })
+    }
+
+    pub(crate) fn is_current(vm: jsvm::JSVM_VM) -> bool {
+        !vm.is_null() && CURRENT.get().0 == vm
+    }
+}
+
+impl Drop for VmScope {
+    fn drop(&mut self) {
+        if !self.scope.is_null() {
+            unsafe {
+                jsvm::OH_JSVM_CloseVMScope(self.vm, self.scope);
+            }
+        }
+        CURRENT.set(self.previous);
+        // Deferred teardown may destroy the VM we just left.
+        if self.previous.0.is_null() {
+            settle();
+        }
+    }
+}
+
+/// Nested operations on the current env share its handles unless the
+/// embedder bounds a batch with [`OpScope::enter_new`].
 pub(crate) struct OpScope {
     env: jsvm::JSVM_Env,
     env_scope: jsvm::JSVM_EnvScope,
     scope: jsvm::JSVM_HandleScope,
-    _not_send: PhantomData<*const ()>,
+    // Drops after OpScope::drop closes the handle and env scopes.
+    _vm: Option<VmScope>,
 }
 
 impl OpScope {
@@ -134,55 +237,47 @@ impl OpScope {
         Self::open(env, false)
     }
 
-    /// Opens a scope even inside an operation in progress, so an embedder can
-    /// bound the handles of each step of a long batch within one native call.
     pub(crate) fn enter_new(env: jsvm::JSVM_Env) -> Self {
         Self::open(env, true)
     }
 
     fn open(env: jsvm::JSVM_Env, always: bool) -> Self {
-        let key = env as usize;
-        let outermost = DEPTH.with(|depth| {
-            let mut depth = depth.borrow_mut();
-            match depth.iter_mut().find(|(e, _)| *e == key) {
-                Some((_, n)) => {
-                    *n += 1;
-                    *n == 1
-                }
-                None => {
-                    depth.push((key, 1));
-                    true
-                }
-            }
-        });
-        let mut env_scope: jsvm::JSVM_EnvScope = ptr::null_mut();
-        if outermost && !env.is_null() {
-            let status = unsafe { jsvm::OH_JSVM_OpenEnvScope(env, &mut env_scope) };
-            if status != jsvm::JSVM_Status_JSVM_OK {
-                env_scope = ptr::null_mut();
-            }
-        }
-        let mut scope: jsvm::JSVM_HandleScope = ptr::null_mut();
-        if (outermost || always) && !env.is_null() {
-            let status = unsafe { jsvm::OH_JSVM_OpenHandleScope(env, &mut scope) };
-            if status != jsvm::JSVM_Status_JSVM_OK {
-                scope = ptr::null_mut();
-            }
-        }
-        Self {
+        let mut op = Self {
             env,
-            env_scope,
-            scope,
-            _not_send: PhantomData,
+            env_scope: ptr::null_mut(),
+            scope: ptr::null_mut(),
+            _vm: None,
+        };
+        if env.is_null() {
+            return op;
         }
+        if CURRENT.get().1 != env {
+            let vm = vm_of_env(env, None);
+            let Some(entry) = VmScope::open(vm, || context_guard_from_env(env).is_some()) else {
+                return op;
+            };
+            op._vm = Some(entry);
+            let status = unsafe { jsvm::OH_JSVM_OpenEnvScope(env, &mut op.env_scope) };
+            if status == jsvm::JSVM_Status_JSVM_OK {
+                CURRENT.set((vm, env));
+            } else {
+                op.env_scope = ptr::null_mut();
+            }
+        } else if !always {
+            return op;
+        }
+        let status = unsafe { jsvm::OH_JSVM_OpenHandleScope(env, &mut op.scope) };
+        if status != jsvm::JSVM_Status_JSVM_OK {
+            op.scope = ptr::null_mut();
+        }
+        op
     }
 }
 
 impl Drop for OpScope {
     fn drop(&mut self) {
         if !self.scope.is_null() {
-            // A pending exception lives on the VM, not in the scope; callers
-            // read it into a kept value before the scope closes.
+            // Pending exceptions survive the handle scope.
             unsafe {
                 jsvm::OH_JSVM_CloseHandleScope(self.env, self.scope);
             }
@@ -192,16 +287,5 @@ impl Drop for OpScope {
                 jsvm::OH_JSVM_CloseEnvScope(self.env, self.env_scope);
             }
         }
-        DEPTH.with(|depth| {
-            let mut depth = depth.borrow_mut();
-            let key = self.env as usize;
-            if let Some(i) = depth.iter().position(|(e, _)| *e == key) {
-                depth[i].1 -= 1;
-                if depth[i].1 == 0 {
-                    depth.swap_remove(i);
-                }
-            }
-        });
-        settle();
     }
 }
