@@ -26,14 +26,14 @@ fn log_line(line: &str) {
 fn used_heap(ctx: &JSContext) -> Option<usize> {
     use rong_core::JSContextImpl;
     use rong_jsvm_sys as sys;
-    unsafe {
+    ctx.handle_scope(|| unsafe {
         let env: sys::JSVM_Env = *ctx.as_ref().as_raw();
         let mut vm: sys::JSVM_VM = std::ptr::null_mut();
         let mut stats: sys::JSVM_HeapStatistics = std::mem::zeroed();
         sys::OH_JSVM_GetVM(env, &mut vm);
         sys::OH_JSVM_GetHeapStatistics(vm, &mut stats);
         Some(stats.usedHeapSize)
-    }
+    })
 }
 
 #[cfg(not(target_env = "ohos"))]

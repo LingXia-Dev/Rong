@@ -273,7 +273,7 @@ fn transform_source(
         // If previous line was a test attribute, this should be the fn declaration
         if (prev_was_test || prev_was_tokio_test) && fn_decl.is_match(line) {
             let is_async = prev_was_tokio_test || line.contains("async fn ");
-            let returns_result = line.contains("-> Result<");
+            let returns_result = line.contains("Result<");
             let cfgs = std::mem::take(&mut pending_cfgs);
             prev_was_test = false;
             prev_was_tokio_test = false;
