@@ -194,6 +194,7 @@ where
             return this_arg;
         }
 
+        let _called = crate::scope::Called::function(env);
         let ctx = JSVMContext::from_borrowed_raw(env);
         let this = JSVMValue::from_borrowed_raw(env, this_arg);
         let args: Vec<JSVMValue> = argv
@@ -256,6 +257,7 @@ where
             return undefined;
         };
 
+        let _called = crate::scope::Called::function(env);
         let ctx = JSVMContext::from_borrowed_raw(env);
         let func_data = &*(data as *const CallableFuncState);
         let mut func_value: jsvm::JSVM_Value = ptr::null_mut();
@@ -394,6 +396,7 @@ unsafe extern "C" fn callable_wrapper_finalizer(
         return;
     }
 
+    let _called = crate::scope::Called::hook(env);
     let wrapper = unsafe { Box::from_raw(finalize_data as *mut CallableWrapperData) };
     if !wrapper.state.is_null() {
         let state = unsafe { Box::from_raw(wrapper.state) };
@@ -418,7 +421,7 @@ unsafe extern "C" fn callable_wrapper_finalizer(
 // We must NOT use OH_JSVM_Unwrap or any V8 handle APIs here because
 // the handle scope may already be closed during env destruction.
 unsafe extern "C" fn finalizer<JC>(
-    _env: jsvm::JSVM_Env,
+    env: jsvm::JSVM_Env,
     finalize_data: *mut std::ffi::c_void,
     _finalize_hint: *mut std::ffi::c_void,
 ) where
@@ -426,6 +429,7 @@ unsafe extern "C" fn finalizer<JC>(
 {
     let _busy = crate::scope::Busy::finalizing();
     if !finalize_data.is_null() {
+        let _called = crate::scope::Called::hook(env);
         let _ = unsafe { Box::from_raw(finalize_data as *mut std::cell::RefCell<JC>) };
     }
 }

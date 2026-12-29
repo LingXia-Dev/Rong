@@ -1,4 +1,5 @@
-use crate::context::{JSVMContextInner, context_guard_from_env};
+use crate::context::{JSVMContextInner, context_guard_from_env, vm_of_env};
+use crate::scope::VmScope;
 use crate::{JSVMContext, jsvm};
 use rong_core::{
     JSContextImpl, JSErrorFactory, JSRawContext, JSTypeOf, JSValueImpl, RongJSError,
@@ -36,11 +37,14 @@ pub struct JSVMValue {
     reference: Option<jsvm::JSVM_Ref>,
     primitive: Option<Primitive>,
     // Keeps the env alive until this value has deleted its reference.
-    _context_guard: Option<Rc<JSVMContextInner>>,
+    context_guard: Option<Rc<JSVMContextInner>>,
 }
 
 impl PartialEq for JSVMValue {
     fn eq(&self, other: &Self) -> bool {
+        if self.env != other.env && self.vm() != other.vm() {
+            return false;
+        }
         let _scope = crate::scope::OpScope::enter(self.env);
         unsafe {
             let lhs = self.resolve_handle();
@@ -120,9 +124,13 @@ impl JSVMValue {
             value_type: JSVMValueType::Other,
             reference: None,
             primitive: Primitive::of(env, value),
-            _context_guard: context_guard_from_env(env),
+            context_guard: context_guard_from_env(env),
         }
         .protect()
+    }
+
+    fn vm(&self) -> jsvm::JSVM_VM {
+        vm_of_env(self.env, self.context_guard.as_deref())
     }
 
     pub(crate) fn with_exception(mut self) -> Self {
@@ -280,11 +288,21 @@ fn report_refused_reference(status: jsvm::JSVM_Status) {
 
 impl Drop for JSVMValue {
     fn drop(&mut self) {
-        // Release the reference if we have one
-        if let Some(reference) = self.reference {
-            unsafe {
-                jsvm::OH_JSVM_DeleteReference(self.env, reference);
-            }
+        let Some(reference) = self.reference else {
+            return;
+        };
+        // A finalizer can drop a value of another VM. Deleting a reference
+        // needs no handles, and the env may be past its last handle scope.
+        let vm = self.vm();
+        let _scope;
+        if !VmScope::is_current(vm) {
+            let Some(scope) = VmScope::open(vm, || self.context_guard.is_some()) else {
+                return;
+            };
+            _scope = scope;
+        }
+        unsafe {
+            jsvm::OH_JSVM_DeleteReference(self.env, reference);
         }
     }
 }
@@ -458,7 +476,7 @@ impl Clone for JSVMValue {
                 value_type: self.value_type,
                 reference: None,
                 primitive: self.primitive,
-                _context_guard: self._context_guard.clone(),
+                context_guard: self.context_guard.clone(),
             };
         }
         let _scope = crate::scope::OpScope::enter(self.env);
