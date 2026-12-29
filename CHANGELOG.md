@@ -6,6 +6,26 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-29
+
+Rong 0.9.7 fixes a crash on HarmonyOS when an app keeps several runtimes on one
+thread and ends an older one first.
+
+### Package versions
+
+| Package | Version | Notes |
+|---|---|---|
+| `rong_jsvm` | 0.9.1 | Runtimes on one thread end in any order |
+
+Every other package keeps its 0.9.6-release version; `cargo update` brings it
+in.
+
+### Fixed
+
+- HarmonyOS: ending the older of two runtimes on a thread no longer crashes the
+  younger one. A raw JSVM-API call outside a native callback belongs in
+  `JSContext::handle_scope`, which enters the right VM.
+
 ## [0.9.6] - 2026-12-25
 
 Rong 0.9.6 pulls a script's `ReadableStream` source as its stream is read, with

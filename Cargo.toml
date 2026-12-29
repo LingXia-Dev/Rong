@@ -50,7 +50,7 @@ rong_intl_tz = { path = "intl/tz", version = "0.9.0" }
 rong_quickjs_jit = { path = "quickjs/jit"      , version = "0.9.1" }
 rong_jscore = { path = "javascriptcore"      , version = "0.9.1" }
 rong_jscore_sys = { path = "javascriptcore/sys"      , version = "0.6.2" }
-rong_jsvm = { path = "jsvm"      , version = "0.9.0" }
+rong_jsvm = { path = "jsvm"      , version = "0.9.1" }
 rong_jsvm_sys = { path = "jsvm/sys"      , version = "0.9.0" }
 rong_macro = { path = "rong_macro"      , version = "0.8.0" }
 rong_test = { path = "testing/rong_test", default-features = false   , version = "0.4.0" }
