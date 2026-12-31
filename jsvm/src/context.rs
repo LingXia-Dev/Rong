@@ -19,6 +19,15 @@ fn compile_to_bytecode_failed() -> RongJSError {
     .into()
 }
 
+/// A script's name as the C string JSVM takes.
+fn resource_name(name: Option<&str>) -> CString {
+    let name = name.unwrap_or("eval");
+    CString::new(name).unwrap_or_else(|_| {
+        CString::new(name.replace('\0', "\u{fffd}"))
+            .expect("replacing null bytes must produce a valid C string")
+    })
+}
+
 thread_local! {
     static CONTEXT_REGISTRY: RefCell<HashMap<usize, Weak<JSVMContextInner>>> =
         RefCell::new(HashMap::new());
@@ -457,20 +466,11 @@ impl JSContextImpl for JSVMContext {
     fn eval(&self, source: rong_core::Source) -> Self::Value {
         let _scope = crate::scope::OpScope::enter(self.raw);
         let code = source.code();
-        let resource_name = source.name().unwrap_or("eval");
-        let resource_name = CString::new(resource_name).unwrap_or_else(|_| {
-            CString::new(resource_name.replace('\0', "\u{fffd}"))
-                .expect("replacing null bytes must produce a valid C string")
-        });
+        let resource_name = resource_name(source.name());
 
         unsafe {
             // Clear any pending exception so JSVM API calls succeed
-            let mut is_pending = false;
-            jsvm::OH_JSVM_IsExceptionPending(self.raw, &mut is_pending);
-            if is_pending {
-                let mut stale: jsvm::JSVM_Value = ptr::null_mut();
-                jsvm::OH_JSVM_GetAndClearLastException(self.raw, &mut stale);
-            }
+            self.take_exception();
 
             let mut result: jsvm::JSVM_Value = ptr::null_mut();
             let mut script_value: jsvm::JSVM_Value = ptr::null_mut();
@@ -698,34 +698,16 @@ impl JSContextImpl for JSVMContext {
     fn compile_to_bytecode(&self, source: rong_core::Source) -> Result<Vec<u8>, RongJSError> {
         let _scope = crate::scope::OpScope::enter(self.raw);
         let code = source.code();
+        let source_len = u32::try_from(code.len()).map_err(|_| compile_to_bytecode_failed())?;
 
         unsafe {
-            let code_cstr = CString::new(code).unwrap();
-            let mut script_value: jsvm::JSVM_Value = ptr::null_mut();
-            let status = jsvm::OH_JSVM_CreateStringUtf8(
-                self.raw,
-                code_cstr.as_ptr(),
-                code.len(),
-                &mut script_value,
-            );
-            if status != jsvm::JSVM_Status_JSVM_OK {
+            // JSVM compiles nothing while an exception is pending.
+            self.take_exception();
+            let Some(script) = self.compile_script(code, &[], source.name()) else {
+                // Reported by the error returned here, so not left for the next call.
+                self.take_exception();
                 return Err(compile_to_bytecode_failed());
-            }
-
-            let mut script: jsvm::JSVM_Script = ptr::null_mut();
-            let mut cache_rejected = false;
-            let status = jsvm::OH_JSVM_CompileScript(
-                self.raw,
-                script_value,
-                ptr::null(),
-                0,
-                true,
-                &mut cache_rejected,
-                &mut script,
-            );
-            if status != jsvm::JSVM_Status_JSVM_OK {
-                return Err(compile_to_bytecode_failed());
-            }
+            };
 
             // Generate code cache from compiled script
             let mut cache_data: *const u8 = ptr::null();
@@ -733,65 +715,50 @@ impl JSContextImpl for JSVMContext {
             let status =
                 jsvm::OH_JSVM_CreateCodeCache(self.raw, script, &mut cache_data, &mut cache_len);
             if status != jsvm::JSVM_Status_JSVM_OK || cache_data.is_null() {
+                self.take_exception();
                 return Err(compile_to_bytecode_failed());
             }
 
             // Pack: [source_len: 4 bytes LE][source bytes][cache bytes]
-            let source_bytes = code;
-            let source_len = source_bytes.len() as u32;
-            let mut result = Vec::with_capacity(4 + source_bytes.len() + cache_len);
+            let mut result = Vec::with_capacity(4 + code.len() + cache_len);
             result.extend_from_slice(&source_len.to_le_bytes());
-            result.extend_from_slice(source_bytes);
+            result.extend_from_slice(code);
             result.extend_from_slice(std::slice::from_raw_parts(cache_data, cache_len));
+
+            // The cache is the caller's to release.
+            let status = jsvm::OH_JSVM_ReleaseCache(
+                self.raw,
+                cache_data,
+                jsvm::JSVM_CacheType_JSVM_CACHE_TYPE_JS,
+            );
+            if status != jsvm::JSVM_Status_JSVM_OK {
+                crate::hilog::warn("[JSVM] releasing a code cache failed");
+            }
 
             Ok(result)
         }
     }
 
     fn run_bytecode(&self, bytes: &[u8]) -> Self::Value {
-        if bytes.len() < 4 {
-            return JSVMValue::create_undefined(self);
-        }
+        self.run_named_bytecode(bytes, None)
+    }
 
+    // V8 names a script by the origin it is loaded with, not the one it was compiled with.
+    fn run_named_bytecode(&self, bytes: &[u8], name: Option<&str>) -> Self::Value {
         // Unpack: [source_len: 4 bytes LE][source bytes][cache bytes]
-        let source_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-        if bytes.len() < 4 + source_len {
-            return JSVMValue::create_undefined(self);
-        }
-        let source_bytes = &bytes[4..4 + source_len];
-        let cache_bytes = &bytes[4 + source_len..];
+        let Some((code, cache)) = bytes.split_first_chunk().and_then(|(source_len, rest)| {
+            rest.split_at_checked(u32::from_le_bytes(*source_len) as usize)
+        }) else {
+            return self.bytecode_error("Invalid bytecode: it is cut short");
+        };
         let _scope = crate::scope::OpScope::enter(self.raw);
 
         unsafe {
-            let code_cstr = match CString::new(source_bytes) {
-                Ok(s) => s,
-                Err(_) => return JSVMValue::create_undefined(self),
+            // JSVM compiles nothing while an exception is pending.
+            self.take_exception();
+            let Some(script) = self.compile_script(code, cache, name) else {
+                return self.thrown_or("Failed to compile bytecode");
             };
-            let mut script_value: jsvm::JSVM_Value = ptr::null_mut();
-            let status = jsvm::OH_JSVM_CreateStringUtf8(
-                self.raw,
-                code_cstr.as_ptr(),
-                source_bytes.len(),
-                &mut script_value,
-            );
-            if status != jsvm::JSVM_Status_JSVM_OK {
-                return JSVMValue::create_undefined(self);
-            }
-
-            let mut script: jsvm::JSVM_Script = ptr::null_mut();
-            let mut cache_rejected = false;
-            let status = jsvm::OH_JSVM_CompileScript(
-                self.raw,
-                script_value,
-                cache_bytes.as_ptr(),
-                cache_bytes.len(),
-                true,
-                &mut cache_rejected,
-                &mut script,
-            );
-            if status != jsvm::JSVM_Status_JSVM_OK {
-                return JSVMValue::create_undefined(self);
-            }
 
             let mut result: jsvm::JSVM_Value = ptr::null_mut();
             let status = jsvm::OH_JSVM_RunScript(self.raw, script, &mut result);
@@ -799,12 +766,7 @@ impl JSContextImpl for JSVMContext {
             let _ = jsvm::OH_JSVM_PerformMicrotaskCheckpoint(self.vm);
 
             if status != jsvm::JSVM_Status_JSVM_OK {
-                let mut exception: jsvm::JSVM_Value = ptr::null_mut();
-                jsvm::OH_JSVM_GetAndClearLastException(self.raw, &mut exception);
-                if !exception.is_null() {
-                    return JSVMValue::from_owned_raw(self.raw, exception).with_exception();
-                }
-                return JSVMValue::create_undefined(self);
+                return self.thrown_or("Failed to run bytecode");
             }
 
             JSVMValue::from_owned_raw(self.raw, result)
@@ -813,6 +775,90 @@ impl JSContextImpl for JSVMContext {
 }
 
 impl JSVMContext {
+    /// Takes the pending exception, if there is one.
+    ///
+    /// # Safety
+    /// The env must be entered, with a handle scope open.
+    unsafe fn take_exception(&self) -> Option<jsvm::JSVM_Value> {
+        unsafe {
+            let mut is_pending = false;
+            jsvm::OH_JSVM_IsExceptionPending(self.raw, &mut is_pending);
+            if !is_pending {
+                return None;
+            }
+            let mut exception: jsvm::JSVM_Value = ptr::null_mut();
+            jsvm::OH_JSVM_GetAndClearLastException(self.raw, &mut exception);
+            (!exception.is_null()).then_some(exception)
+        }
+    }
+
+    /// Compiles `code` under `name`, from its code cache unless that is empty. An exception it
+    /// throws stays pending.
+    ///
+    /// # Safety
+    /// The env must be entered, with a handle scope open that outlives the script.
+    unsafe fn compile_script(
+        &self,
+        code: &[u8],
+        cache: &[u8],
+        name: Option<&str>,
+    ) -> Option<jsvm::JSVM_Script> {
+        let resource_name = resource_name(name);
+        unsafe {
+            let mut source: jsvm::JSVM_Value = ptr::null_mut();
+            let status = jsvm::OH_JSVM_CreateStringUtf8(
+                self.raw,
+                code.as_ptr().cast(),
+                code.len(),
+                &mut source,
+            );
+            if status != jsvm::JSVM_Status_JSVM_OK {
+                return None;
+            }
+
+            let cache_data = if cache.is_empty() {
+                ptr::null()
+            } else {
+                cache.as_ptr()
+            };
+            let mut script: jsvm::JSVM_Script = ptr::null_mut();
+            let mut cache_rejected = false;
+            let mut origin = jsvm::JSVM_ScriptOrigin {
+                sourceMapUrl: ptr::null(),
+                resourceName: resource_name.as_ptr(),
+                resourceLineOffset: 0,
+                resourceColumnOffset: 0,
+            };
+            let status = jsvm::OH_JSVM_CompileScriptWithOrigin(
+                self.raw,
+                source,
+                cache_data,
+                cache.len(),
+                true,
+                &mut cache_rejected,
+                &mut origin,
+                &mut script,
+            );
+            (status == jsvm::JSVM_Status_JSVM_OK).then_some(script)
+        }
+    }
+
+    /// The pending exception as a thrown value, or an error saying `message` without one.
+    ///
+    /// # Safety
+    /// The env must be entered, with a handle scope open.
+    unsafe fn thrown_or(&self, message: &str) -> JSVMValue {
+        match unsafe { self.take_exception() } {
+            Some(exception) => JSVMValue::from_owned_raw(self.raw, exception).with_exception(),
+            None => self.bytecode_error(message),
+        }
+    }
+
+    fn bytecode_error(&self, message: &str) -> JSVMValue {
+        self.new_error("Error", message, Some(rong_core::error::E_COMPILE))
+            .with_exception()
+    }
+
     pub(crate) fn to_raw(&self) -> jsvm::JSVM_Env {
         self.raw
     }

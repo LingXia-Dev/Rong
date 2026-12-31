@@ -147,6 +147,15 @@ pub trait JSContextImpl {
     /// The result of executing the bytecode as a JavaScript value
     fn run_bytecode(&self, bytes: &[u8]) -> Self::Value;
 
+    /// Executes previously compiled bytecode under the name of its [`Source`].
+    ///
+    /// An engine that names a script when it loads it overrides this, so stack
+    /// traces show the name. One whose bytecode carries a name keeps the default,
+    /// which ignores this one.
+    fn run_named_bytecode(&self, bytes: &[u8], _name: Option<&str>) -> Self::Value {
+        self.run_bytecode(bytes)
+    }
+
     /// The promise rejection events this engine can report. An engine that
     /// reports any must implement [`JSContextImpl::install_rejection_hook`].
     fn rejection_events(&self) -> RejectionEvents {
@@ -453,7 +462,7 @@ impl<C: JSContextImpl> JSContext<C> {
     {
         let aborts = self.begin_evaluation()?;
         let result = if let SourceKind::ByteCode(code) = source.kind() {
-            self.rc.inner.run_bytecode(code)
+            self.rc.inner.run_named_bytecode(code, source.name())
         } else {
             self.rc.inner.eval(source)
         };
@@ -919,7 +928,7 @@ impl<C: JSContextImpl> JSContext<C> {
     {
         let aborts = self.begin_evaluation()?;
         let result = if let SourceKind::ByteCode(code) = source.kind() {
-            self.rc.inner.run_bytecode(code)
+            self.rc.inner.run_named_bytecode(code, source.name())
         } else {
             self.rc.inner.eval(source)
         };
