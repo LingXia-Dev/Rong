@@ -890,6 +890,7 @@ if [[ -n "$FRAMEWORK" ]]; then
     # Keep the artifact relocatable and let build.rs stamp the real binary at
     # the final extracted path.
     find "$OUT_DIR/lib/JavaScriptCore.framework" -type f -name "*.tbd" -delete 2>/dev/null || true
+    codesign --force --sign - "$OUT_DIR/lib/JavaScriptCore.framework"
     for fw in "${FRAMEWORK_DIRS[@]}"; do
         copy_headers "$fw/Headers"        "$OUT_DIR/include/JavaScriptCore"
         copy_headers "$fw/PrivateHeaders"  "$OUT_DIR/include/JavaScriptCore/private"
@@ -1076,6 +1077,14 @@ fi
 if [[ "${RONG_JSC_SKIP_SMOKE:-0}" != "1" && "$HOST_TARGET" == "$TARGET" ]]; then
     echo "==> Smoke-testing artifact"
     SMOKE_JSC_ROOT="$OUT_DIR"
+    if [[ "${ARTIFACT_KIND:-}" == "framework" ]]; then
+        # build.rs stamps the framework it links with that framework's path:
+        # test a copy, so the artifact stays as built.
+        SMOKE_COPY="$(mktemp -d)"
+        trap 'rm -rf "$SMOKE_COPY"' EXIT
+        ditto "$OUT_DIR" "$SMOKE_COPY"
+        SMOKE_JSC_ROOT="$SMOKE_COPY"
+    fi
     SMOKE_ENV=("RONG_JSC_ROOT=$SMOKE_JSC_ROOT" "RONG_JSC_REQUIRE_BYTECODE=1")
     if [[ "$IS_WINDOWS" -eq 1 ]]; then
         SMOKE_JSC_ROOT="$(to_cmake_path "$OUT_DIR")"
@@ -1098,6 +1107,9 @@ echo "  lib:     $OUT_DIR/lib"
 # --- Optional: package + checksum -------------------------------------------
 if [[ -n "$PACKAGE" ]]; then
     echo "==> Packaging $PACKAGE"
+    if [[ "${ARTIFACT_KIND:-}" == "framework" ]]; then
+        codesign --verify --strict "$OUT_DIR/lib/JavaScriptCore.framework"
+    fi
     mkdir -p "$(dirname "$PACKAGE")"
     package_entries=(include lib)
     [[ -d "$OUT_DIR/bin" ]] && package_entries+=(bin)
