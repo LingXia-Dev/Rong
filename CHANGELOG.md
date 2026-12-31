@@ -6,6 +6,32 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.9] - 2026-12-31
+
+Rong 0.9.9 fixes bytecode on HarmonyOS: compiling it leaked memory, and running
+it lost the script's name and hid its errors.
+
+### Package versions
+
+| Package | Version | Notes |
+|---|---|---|
+| `rong_core` | 0.9.2 | Passes a bytecode `Source`'s name to the engine |
+| `rong_jsvm` | 0.9.2 | Bytecode leak, script name and errors |
+
+Every other package keeps its 0.9.8-release version; `cargo update` brings
+both in.
+
+### Fixed
+
+- HarmonyOS: `JSContext::compile_to_bytecode` releases the engine's code cache.
+  Every compilation leaked one.
+- HarmonyOS: bytecode runs under its `Source`'s name, so stack traces show it.
+  Name what `compile_to_bytecode` returns with `Source::with_name`; a `.rong`
+  file has its path.
+- HarmonyOS: bytecode that does not compile, or is cut short, throws. It
+  returned `undefined`, also when an earlier exception was still pending.
+- HarmonyOS: compiling source with a NUL byte to bytecode no longer panics.
+
 ## [0.9.8] - 2026-12-30
 
 Rong 0.9.8 fixes source-built JavaScriptCore on Apple Silicon, where macOS killed
