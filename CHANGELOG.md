@@ -6,6 +6,20 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.8] - 2026-12-30
+
+Rong 0.9.8 fixes source-built JavaScriptCore on Apple Silicon, where macOS killed
+every process that loaded it.
+
+### Package versions
+
+| Package | Version | Notes |
+|---|---|---|
+| `rong_jscore_sys` | 0.6.3 | The build signs the JavaScriptCore framework |
+
+Every other package keeps its 0.9.7-release version; `cargo update` brings it
+in.
+
 ### Fixed
 
 - macOS, source-built JavaScriptCore: the build signs the framework after it
