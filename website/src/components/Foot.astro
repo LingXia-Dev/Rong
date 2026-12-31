@@ -1,0 +1,95 @@
+---
+import type { Home } from '~/i18n/home';
+import { RONG_GLYPH } from '~/lib/glyph';
+import { GITHUB, blob, to, type Lang } from '~/lib/url';
+interface Props {
+  t: Home['foot'];
+  lang: Lang;
+}
+const { t, lang } = Astro.props;
+const l = t.links;
+const groups: [string, [string, string][]][] = [
+  [t.docs, [[l.start, to(lang, '/guide/getting-started/')], [l.modules, to(lang, '/modules/')], [l.testing, to(lang, '/guide/javascript-testing/')], [l.api, 'https://docs.rs/rong']]],
+  [t.project, [[l.source, GITHUB], [l.changelog, blob('CHANGELOG.md')], [l.contribute, blob('CONTRIBUTING.md')], [l.skills, blob('docs/skills/README.md')]]],
+  [t.packages, [[l.crate, 'https://crates.io/crates/rong'], ['rong_cli', 'https://crates.io/crates/rong_cli'], [l.types, 'https://www.npmjs.com/package/@rongjs/rong'], ['@rongjs/test', 'https://www.npmjs.com/package/@rongjs/test']]],
+];
+---
+
+<footer>
+  <div class="wrap foot">
+    <svg viewBox="0 0 100 100" aria-hidden="true"><path fill="currentColor" d={RONG_GLYPH}></path></svg>
+    <div>
+      <p class="say">{t.meaning}<br />{t.text}</p>
+      <div class="lists">
+        {groups.map(([title, links]) => (
+          <nav aria-label={title}>
+            <h2>{title}</h2>
+            <ul>{links.map(([label, href]) => <li><a {href}>{label}</a></li>)}</ul>
+          </nav>
+        ))}
+      </div>
+    </div>
+  </div>
+</footer>
+
+<style>
+  footer {
+    background: var(--seal);
+    color: #fff;
+  }
+  footer :global(:focus-visible) {
+    outline-color: #fff;
+  }
+  .foot {
+    display: grid;
+    grid-template-columns: minmax(0, 24rem) minmax(0, 1fr);
+    gap: clamp(2.5rem, 7vw, 7rem);
+    align-items: center;
+    padding-block: clamp(3.5rem, 7vw, 6rem);
+  }
+  svg {
+    display: block;
+    width: 100%;
+  }
+  .say {
+    font-size: clamp(1.5rem, 2.7vw, 2.2rem);
+    font-weight: 700;
+    font-stretch: 108%;
+    line-height: 1.25;
+    letter-spacing: -0.02em;
+  }
+  .say:lang(zh) {
+    line-height: 1.5;
+    letter-spacing: 0;
+  }
+  .lists {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2rem;
+    margin-top: 3rem;
+  }
+  h2 {
+    margin-bottom: 0.6rem;
+    font-size: 1.05rem;
+    letter-spacing: 0;
+  }
+  a {
+    display: inline-block;
+    padding-block: 0.25rem;
+    text-decoration: none;
+  }
+  a:hover {
+    text-decoration: underline;
+  }
+  @media (max-width: 56rem) {
+    .foot {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    svg {
+      width: 9rem;
+    }
+    .lists {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+</style>

@@ -1,0 +1,102 @@
+---
+import Snippet from './Snippet.astro';
+import { rich, type Home } from '~/i18n/home';
+import { to, type Lang } from '~/lib/url';
+import { readFile, readFileJs } from '~/samples';
+interface Props {
+  t: Home['rust'];
+  lang: Lang;
+}
+const { t, lang } = Astro.props;
+---
+
+<section id="rust" class="section">
+  <div class="wrap">
+    <h2 class="h2" set:html={rich(t.h2)} />
+    <p class="lede">{t.lede}</p>
+    <div class="cols">
+      <div class="pair">
+        <div class="panel"><p class="cap">{t.cap1}</p><Snippet code={readFile} lang="rust" /></div>
+        <div class="panel warm"><p class="cap">{t.cap2}</p><Snippet code={readFileJs} lang="js" /></div>
+      </div>
+      <div class="side">
+        <table>
+          <caption class="sr">{t.rowsLabel}</caption>
+          <thead class="sr"><tr><th>{t.from}</th><th>{t.becomes}</th></tr></thead>
+          <tbody>
+            {t.rows.map(([rust, js]) => <tr><th scope="row"><code translate="no">{rust}</code></th><td set:html={rich(js)} /></tr>)}
+          </tbody>
+        </table>
+        <a class="more" href={to(lang, '/guide/functions/')}>{t.more}</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+  .section {
+    background: var(--raised);
+  }
+  .cols {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: clamp(2.5rem, 5vw, 5rem);
+    margin-top: 3.25rem;
+    align-items: start;
+  }
+  .pair {
+    display: grid;
+    gap: 0;
+  }
+  .panel {
+    background: var(--bg);
+  }
+  .panel:first-child {
+    border-bottom: 0;
+    border-radius: 1rem 1rem 0 0;
+  }
+  .warm {
+    border-color: var(--warm-line);
+    border-radius: 0 0 1rem 1rem;
+    background: var(--warm);
+  }
+  .warm .cap {
+    border-color: var(--warm-line);
+  }
+  table {
+    width: 100%;
+    margin-bottom: 1.75rem;
+    border-collapse: collapse;
+  }
+  tbody tr {
+    border-top: 1px solid var(--line);
+  }
+  tbody tr:first-child {
+    border-top: 0;
+  }
+  tbody :is(th, td) {
+    padding: 1.05rem 0;
+    text-align: left;
+    vertical-align: baseline;
+    line-height: 1.45;
+  }
+  tbody tr:first-child :is(th, td) {
+    padding-top: 0;
+  }
+  tbody th {
+    width: 50%;
+    padding-right: 1rem;
+    font-weight: 600;
+  }
+  th code {
+    font-size: 0.98rem;
+  }
+  td :global(code) {
+    font-size: 0.92em;
+  }
+  @media (max-width: 60rem) {
+    .cols {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

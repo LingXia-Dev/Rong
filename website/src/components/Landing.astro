@@ -1,0 +1,33 @@
+---
+import Cli from './Cli.astro';
+import Engines from './Engines.astro';
+import Foot from './Foot.astro';
+import Hero from './Hero.astro';
+import Limits from './Limits.astro';
+import Modules from './Modules.astro';
+import Nav from './Nav.astro';
+import Rust from './Rust.astro';
+import Workers from './Workers.astro';
+import Page from '~/layouts/Page.astro';
+import { HOME } from '~/i18n/home';
+import type { Lang } from '~/lib/url';
+interface Props {
+  lang: Lang;
+}
+const { lang } = Astro.props;
+const t = HOME[lang];
+---
+
+<Page {lang} title={t.title} description={t.description}>
+  <Nav t={t.nav} {lang} />
+  <main id="main">
+    <Hero t={t.hero} {lang} />
+    <Rust t={t.rust} {lang} />
+    <Engines t={t.engines} {lang} />
+    <Workers t={t.workers} {lang} />
+    <Limits t={t.limits} {lang} />
+    <Cli t={t.cli} {lang} />
+    <Modules t={t.modules} {lang} />
+  </main>
+  <Foot t={t.foot} {lang} />
+</Page>

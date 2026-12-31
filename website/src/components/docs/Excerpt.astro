@@ -1,0 +1,34 @@
+---
+/** Lines of a file in this repository, shown as they are there. */
+import { Code } from '@astrojs/starlight/components';
+import { blob, excerpt, fence } from '~/lib/repo.mjs';
+interface Props {
+  file: string;
+  /** The line it starts with, and the line it ends with (one line when left out). */
+  from?: string;
+  to?: string;
+  /** For a document: the code block that has this text. */
+  block?: string;
+  lang?: string;
+}
+const { file, from, to, block, lang = 'rust' } = Astro.props;
+const zh = Astro.currentLocale?.startsWith('zh');
+---
+
+<Code code={block ? fence(file, block) : excerpt(file, from!, to)} {lang} />
+<p><a href={blob(file)}>{zh ? `来自 ${file}` : `From ${file}`}</a></p>
+
+<style>
+  p {
+    margin-top: 0.4rem !important;
+    font-size: var(--sl-text-xs);
+    text-align: right;
+  }
+  a {
+    color: var(--sl-color-gray-3);
+    text-decoration: none;
+  }
+  a:hover {
+    text-decoration: underline;
+  }
+</style>

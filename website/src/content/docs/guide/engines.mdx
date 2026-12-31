@@ -1,0 +1,84 @@
+---
+title: Choose an engine
+description: Which JavaScript engine to use on each platform, how to switch, and where they differ.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import Excerpt from '~/components/docs/Excerpt.astro';
+import { JSC_PREBUILT, RONG_VERSION } from '~/lib/repo.mjs';
+
+You choose the engine with a Cargo feature. The Rust code around it stays the same.
+
+<Code lang="toml" title="Cargo.toml" code={`[dependencies]
+rong = { version = "${RONG_VERSION}", features = ["quickjs"] }`} />
+
+| You build for | Good first choice | Why |
+|---|---|---|
+| macOS, iOS | `jscore` | The system has the engine already |
+| Linux, Windows, Android | `quickjs` | Nothing to download, small, easy to build |
+| HarmonyOS | `jsvm` | The system has the engine already |
+| Every platform, with the same behavior | `quickjs` | It is the same engine everywhere |
+
+To use a different engine for each platform, let Cargo choose by target:
+
+<Code lang="toml" title="Cargo.toml" code={`[target.'cfg(target_vendor = "apple")'.dependencies]
+rong = { version = "${RONG_VERSION}", features = ["jscore"] }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+rong = { version = "${RONG_VERSION}", features = ["quickjs"] }`} />
+
+## Where the engines differ
+
+| Ability | QuickJS | JavaScriptCore | JSVM |
+|---|---|---|---|
+| [Stops a loop that never pauses](../deadlines/) | Yes | Yes; on the system engine with `jscore-interrupt` | No |
+| [Saves compiled scripts](../scripts/#start-faster-with-bytecode) | Yes | Not with the system engine | Yes |
+| Reports [memory use](../threads/#watch-memory) | Yes | Not with the system engine | Yes |
+| Has `Intl` | With the `intl` feature | Built in | With the `intl` feature |
+
+The system engine is the JavaScriptCore of macOS and iOS.
+
+## QuickJS
+
+Rong compiles [QuickJS-NG](https://github.com/quickjs-ng/quickjs) into your program. Building for Android needs `ANDROID_NDK_ROOT`, and building for HarmonyOS needs `OHOS_NDK_HOME`.
+
+The `quickjs-jit` feature adds a compiler that turns functions that run often into machine code. It works on x86-64 and ARM64, except on iOS. Turn it on for each runtime:
+
+```rust
+rong::quickjs::jit::init(&ctx, Default::default())?;
+```
+
+A signed macOS app needs the `com.apple.security.cs.allow-jit` entitlement. Without it `init` returns an error, and scripts run without the compiler.
+
+## JavaScriptCore
+
+On macOS and iOS, `jscore` links the system's framework. Elsewhere, the build downloads a copy that was made from WebKit's source and checks it against a known checksum. There are copies for:
+
+<ul>{JSC_PREBUILT.map((target) => <li><code>{target}</code></li>)}</ul>
+
+For any other target, build one yourself and point `RONG_JSC_ROOT` at it; [these are the steps](https://github.com/LingXia-Dev/Rong/blob/master/javascriptcore/sys/README.md#building-an-artifact). To use the downloaded copy on a Mac too, enable `jscore-source`.
+
+:::caution[Before you submit to the App Store]
+`jscore-interrupt` and `jscore-rejection` use private Apple APIs. They are off unless you enable them.
+:::
+
+## JSVM
+
+`jsvm` works on HarmonyOS and OpenHarmony only. Install the native toolchain and set `OHOS_NDK_HOME`:
+
+```bash
+export OHOS_NDK_HOME=/path/to/ohos-sdk
+cargo build --target aarch64-unknown-linux-ohos
+```
+
+## Two engines in one program
+
+Enable both features, then name the engine where you use it:
+
+<Excerpt file="tests/multi_engine.rs" from="let qjs_runtime" to="    assert_eq!(a, b);" />
+
+`rong::RongJS`, `#[js_class]` and the modules belong to one of them: JavaScriptCore if it is enabled, otherwise JSVM, otherwise QuickJS. Enable `primary-quickjs`, `primary-jscore` or `primary-jsvm` to decide it yourself.
+
+## HTTPS
+
+If scripts use the network, choose who does the encryption as well: `tls-aws-lc` on desktop systems, `tls-ring` on HarmonyOS. Enable one, not both.

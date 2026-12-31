@@ -1,0 +1,124 @@
+/* The docs in the landing page's clothes. */
+@import './fonts.css';
+
+:root {
+  --sl-font: var(--font);
+  --sl-font-mono: var(--mono);
+  --sl-content-width: 47rem;
+  --sl-text-h1: 2.5rem;
+  --sl-text-h2: 1.65rem;
+  --sl-text-h3: 1.25rem;
+  --sl-line-height: 1.7;
+
+  /* Dark comes first in Starlight. */
+  --sl-color-accent-low: #2a1713;
+  --sl-color-accent: #d23a1e;
+  --sl-color-accent-high: #ff9a83;
+  --sl-color-white: #f0f2f5;
+  --sl-color-gray-1: #e4e7ec;
+  --sl-color-gray-2: #c5cbd5;
+  --sl-color-gray-3: #a0a8b6;
+  --sl-color-gray-4: #59616f;
+  --sl-color-gray-5: #2a2f39;
+  --sl-color-gray-6: #171a20;
+  --sl-color-black: #0e1014;
+  --sl-color-bg-nav: #0e1014;
+  --sl-color-bg-sidebar: #0e1014;
+}
+:root[data-theme='light'] {
+  --sl-color-accent-low: #fce9e3;
+  --sl-color-accent: #b92f15;
+  --sl-color-accent-high: #95230d;
+  --sl-color-white: #14171d;
+  --sl-color-gray-1: #20242c;
+  --sl-color-gray-2: #333a46;
+  --sl-color-gray-3: #4a5260;
+  --sl-color-gray-4: #818a99;
+  --sl-color-gray-5: #d9dde4;
+  --sl-color-gray-6: #edeff3;
+  --sl-color-gray-7: #f5f6f8;
+  --sl-color-black: #ffffff;
+  --sl-color-bg-nav: #ffffff;
+  --sl-color-bg-sidebar: #f5f6f8;
+}
+
+h1,
+.sl-markdown-content :is(h2, h3, h4) {
+  font-weight: 700;
+  font-stretch: 108%;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+:lang(zh) :is(h1, h2, h3, h4) {
+  letter-spacing: 0 !important;
+}
+.sl-markdown-content :is(h2):not(:where(.not-content *)) {
+  margin-top: 3rem;
+}
+.sl-markdown-content :is(h2, h3) code:not(:where(.not-content *)) {
+  padding: 0;
+  background: none;
+}
+.content-panel + .content-panel {
+  border-top: 0;
+  padding-top: 0;
+}
+nav.sidebar a[aria-current='page'],
+nav.sidebar a[aria-current='page']:is(:hover, :focus) {
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-accent-high);
+}
+nav.sidebar ul ul .group-label .large {
+  font-size: var(--sl-text-sm);
+  font-weight: 500;
+}
+/* The documents put a rule between sections; the headings are enough. */
+.sl-markdown-content hr {
+  display: none;
+}
+.sl-markdown-content :is(code, pre) {
+  font-variant-ligatures: none;
+}
+.sl-markdown-content code:not(:where(.not-content *)) {
+  padding: 0.12em 0.36em;
+  border-radius: 0.35rem;
+}
+.sl-markdown-content table:not(:where(.not-content *)) {
+  font-size: 0.95rem;
+}
+@media (min-width: 50rem) {
+  .sl-markdown-content td:first-child code {
+    white-space: nowrap;
+  }
+}
+@media (max-width: 50rem) {
+  .sl-markdown-content td code {
+    overflow-wrap: break-word;
+  }
+  .sl-markdown-content table:not(:where(.not-content *)) {
+    font-size: 0.875rem;
+  }
+  .sl-markdown-content :is(th, td):not(:first-child, :where(.not-content *)) {
+    padding-inline-start: 0.6rem;
+  }
+  .sl-markdown-content :is(th, td):not(:last-child, :where(.not-content *)) {
+    padding-inline-end: 0.6rem;
+  }
+}
+
+/* Notes in the site's own colors */
+.starlight-aside {
+  border: 0;
+  border-radius: 0.75rem;
+}
+.starlight-aside--note,
+.starlight-aside--tip {
+  --sl-color-asides-text-accent: var(--sl-color-white);
+  background: var(--sl-color-gray-6);
+  color: var(--sl-color-gray-1);
+}
+.starlight-aside--caution {
+  --sl-color-asides-text-accent: var(--sl-color-accent-high);
+  background: var(--sl-color-accent-low);
+  color: var(--sl-color-white);
+}

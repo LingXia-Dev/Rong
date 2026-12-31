@@ -1,0 +1,193 @@
+---
+import Snippet from './Snippet.astro';
+import { rich, type Home } from '~/i18n/home';
+import { RONG_VERSION } from '~/lib/repo.mjs';
+import { to, type Lang } from '~/lib/url';
+interface Props {
+  t: Home['engines'];
+  lang: Lang;
+}
+const { t, lang } = Astro.props;
+const platforms = ['macOS', 'iOS', 'Linux', 'Windows', 'Android', 'HarmonyOS'];
+// How each engine gets into a program, platform by platform: javascriptcore/sys/README.md, jsvm/README.md.
+const rows: { name: string; spans: [number, string, string][] }[] = [
+  { name: 'QuickJS', spans: [[6, t.everywhere, 'full']] },
+  { name: 'JavaScriptCore', spans: [[2, t.system, 'full'], [2, t.prebuilt, 'full'], [1, t.own, 'part'], [1, t.none, 'no']] },
+  { name: 'JSVM', spans: [[5, t.none, 'no'], [1, t.jsvm, 'full']] },
+];
+const at = (row: (typeof rows)[number], platform: number) => {
+  let end = 0;
+  return row.spans.find(([n]) => (end += n) > platform)!;
+};
+---
+
+<section id="engines" class="section">
+  <div class="wrap">
+    <h2 class="h2" set:html={rich(t.h2)} />
+    <p class="lede" set:html={rich(t.lede)} />
+
+    <table class="map">
+      <caption class="sr">{t.caption}</caption>
+      <thead><tr><td></td>{platforms.map((p) => <th scope="col">{p}</th>)}</tr></thead>
+      <tbody>
+        {rows.map((row) => (
+          <tr>
+            <th scope="row">{row.name}</th>
+            {row.spans.map(([n, text, kind]) => <td colspan={n}><span class={kind}>{kind === 'no' ? <span class="sr">{text}</span> : text}</span></td>)}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+
+    <dl class="phone">
+      {platforms.map((p, i) => (
+        <div>
+          <dt>{p}</dt>
+          {rows.filter((row) => at(row, i)[2] !== 'no').map((row) => (
+            <dd><b>{row.name}</b> {at(row, i)[1]}</dd>
+          ))}
+        </div>
+      ))}
+    </dl>
+
+    <ul class="three">
+      {t.list.map((e) => (
+        <li>
+          <h3>{e.name}</h3>
+          <p>{e.text}</p>
+          <Snippet code={`rong = { version = "${RONG_VERSION}",\n         features = ["${e.feature}"] }`} lang="toml" />
+        </li>
+      ))}
+    </ul>
+    <p class="after">{t.both} <a class="more" href={to(lang, '/guide/engines/')}>{t.more}</a></p>
+  </div>
+</section>
+
+<style>
+  .map {
+    width: 100%;
+    margin-top: 3.5rem;
+    border-collapse: collapse;
+    table-layout: fixed;
+  }
+  .map td:first-child,
+  .map tbody th {
+    width: 11rem;
+  }
+  thead th {
+    padding: 0 0 1.1rem;
+    font-weight: 600;
+    text-align: center;
+  }
+  tbody th {
+    padding-right: 1rem;
+    font-size: 1.15rem;
+    font-weight: 700;
+    font-stretch: 108%;
+    letter-spacing: -0.015em;
+    text-align: left;
+  }
+  tbody td {
+    height: 4.6rem;
+    padding: 0.3rem;
+  }
+  td > span {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 100%;
+    padding: 0.4rem 0.6rem;
+    border-radius: 0.6rem;
+    font-size: 0.95rem;
+    font-weight: 600;
+    line-height: 1.25;
+    text-align: center;
+    text-wrap: balance;
+  }
+  .full {
+    background: var(--seal);
+    color: #fff;
+  }
+  tr:nth-child(2) .full {
+    background: var(--ink);
+    color: var(--bg);
+  }
+  tr:nth-child(3) .full {
+    background: var(--warm);
+    color: var(--ink);
+    box-shadow: inset 0 0 0 1.5px var(--seal);
+  }
+  .part {
+    border: 1.5px dashed var(--ink-2);
+    color: var(--ink-2);
+  }
+  .phone {
+    display: none;
+  }
+  .three {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2.5rem;
+    margin-top: 4rem;
+  }
+  .three li {
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+  }
+  h3 {
+    font-size: 1.45rem;
+    line-height: 1.2;
+  }
+  .three p {
+    margin-block: 0.6rem 1.2rem;
+    color: var(--ink-2);
+  }
+  .three :global(pre) {
+    padding: 0.9rem 0 0;
+    border-top: 2px solid var(--ink);
+    font-size: 0.85rem;
+  }
+  .after {
+    margin-top: 2.75rem;
+  }
+  .after .more {
+    margin-left: 0.6em;
+  }
+  @media (max-width: 56rem) {
+    .map {
+      display: none;
+    }
+    .phone {
+      display: block;
+      margin-top: 2.25rem;
+    }
+    .phone > div {
+      padding-block: 0.95rem;
+      border-top: 1px solid var(--line);
+    }
+    .phone dt {
+      margin-bottom: 0.2rem;
+      font-size: 1.15rem;
+      font-weight: 700;
+    }
+    .phone dd {
+      color: var(--ink-2);
+    }
+    .phone b {
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .phone dd b::after {
+      content: ' · ';
+      color: var(--ink-2);
+    }
+    .three {
+      grid-template-columns: minmax(0, 1fr);
+      margin-top: 2.5rem;
+    }
+    .after .more {
+      display: flex;
+      margin: 0.4rem 0 0;
+    }
+  }
+</style>

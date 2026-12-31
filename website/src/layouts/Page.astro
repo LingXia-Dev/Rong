@@ -1,0 +1,41 @@
+---
+import '~/styles/global.css';
+import { asset, to, type Lang } from '~/lib/url';
+interface Props {
+  lang: Lang;
+  title: string;
+  description: string;
+}
+const { lang, title, description } = Astro.props;
+const url = (path: string) => new URL(path, Astro.site).href;
+---
+
+<!doctype html>
+<html lang={lang === 'zh' ? 'zh-CN' : 'en'} data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={url(to(lang))} />
+    <link rel="alternate" hreflang="en" href={url(to('en'))} />
+    <link rel="alternate" hreflang="zh-CN" href={url(to('zh'))} />
+    <link rel="alternate" hreflang="x-default" href={url(to('en'))} />
+    <link rel="icon" type="image/svg+xml" href={asset('/favicon.svg')} />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Rong" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={url(to(lang))} />
+    <meta property="og:image" content={url(asset('/og.png'))} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script is:inline>
+      // The reader's choice, shared with the docs (Starlight keeps it under this name); otherwise the system's.
+      {
+        const chosen = (() => { try { return localStorage.getItem('starlight-theme'); } catch {} })();
+        document.documentElement.dataset.theme = chosen || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      }
+    </script>
+  </head>
+  <body><slot /></body>
+</html>

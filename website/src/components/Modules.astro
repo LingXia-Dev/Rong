@@ -1,0 +1,101 @@
+---
+import Snippet from './Snippet.astro';
+import { GROUPS, MODULES } from '~/data/modules.mjs';
+import { rich, type Home } from '~/i18n/home';
+import { to, type Lang } from '~/lib/url';
+import { install } from '~/samples';
+interface Props {
+  t: Home['modules'];
+  lang: Lang;
+}
+const { t, lang } = Astro.props;
+const groups = GROUPS.map((g) => ({ ...g, list: Object.entries(MODULES).filter(([, m]) => m.group === g.id) }));
+---
+
+<section id="modules" class="section">
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <h2 class="h2" set:html={rich(t.h2)} />
+        <p class="lede">{t.lede}</p>
+      </div>
+      <div class="panel"><Snippet code={install} lang="rust" /></div>
+    </div>
+    {groups.map((g) => (
+      <div class="group">
+        <h3>{g.title[lang]}</h3>
+        <ul>
+          {g.list.map(([name, m]) => (
+            <li>
+              <a href={to(lang, `/modules/rong_${name}/`)}>{m.title[lang]}</a>
+              <span>{m.does[lang]}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    ))}
+    <a class="more" href={to(lang, '/modules/')}>{t.more}</a>
+  </div>
+</section>
+
+<style>
+  .top {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: clamp(2rem, 5vw, 5rem);
+    align-items: end;
+    margin-bottom: 3.5rem;
+  }
+  .group {
+    display: grid;
+    grid-template-columns: 13rem minmax(0, 1fr);
+    gap: 1.5rem 3rem;
+    padding-block: 2rem;
+    border-top: 1px solid var(--line);
+  }
+  h3 {
+    font-size: 1.15rem;
+    line-height: 1.35;
+    letter-spacing: -0.01em;
+  }
+  ul {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1.6rem 2.25rem;
+  }
+  li a {
+    display: block;
+    font-size: 1.15rem;
+    font-weight: 700;
+    line-height: 1.35;
+    text-decoration: none;
+  }
+  li a:hover {
+    color: var(--hot);
+    text-decoration: underline;
+  }
+  li span {
+    display: block;
+    margin-top: 0.15rem;
+    font-size: 0.97rem;
+    line-height: 1.45;
+    color: var(--ink-2);
+    text-wrap: pretty;
+  }
+  .more {
+    margin-top: 0.75rem;
+  }
+  @media (max-width: 60rem) {
+    .top,
+    .group {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .top {
+      margin-bottom: 2.25rem;
+    }
+    ul {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.3rem 1.25rem;
+    }
+  }
+</style>

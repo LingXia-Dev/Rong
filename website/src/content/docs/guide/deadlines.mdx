@@ -1,0 +1,57 @@
+---
+title: Set a deadline
+description: Stop a script that runs too long, tell a timeout from other errors, and stop one yourself.
+---
+
+A script can loop forever, by mistake or on purpose. Give a call a deadline, and your program goes on when it passes.
+
+```rust
+use std::time::Duration;
+
+let result = rong
+    .call_with_timeout(Duration::from_secs(1), |runtime, _receiver| async move {
+        let ctx = runtime.context();
+        ctx.eval::<i32>(Source::from_bytes("while (true) {}"))
+    })
+    .await;
+
+match result {
+    Ok(value) => println!("{value}"),
+    Err(error) if error.is_timeout() => println!("took too long"),
+    Err(error) => println!("failed: {error}"),
+}
+```
+
+`rong` is a [pool](../threads/). After the timeout the script is gone and its thread takes the next task.
+
+The time counts from the call, so waiting for a free thread is part of it. A task that runs out of time while it waits never starts, and the task ahead of it is left alone.
+
+If you started the task with `spawn`, use `task.join_with_timeout(…)`.
+
+## What each engine can do
+
+| Engine | A loop that never pauses |
+|---|---|
+| QuickJS | Stopped |
+| JavaScriptCore, downloaded or built from source | Stopped |
+| JavaScriptCore of macOS and iOS | Stopped if you enable `jscore-interrupt`, which uses a [private Apple API](../engines/#javascriptcore) |
+| JSVM | Not stopped |
+
+Where the loop cannot be stopped, you still get the timeout error on time. The thread stays busy, though, so keep others in the pool. Scripts that pause, for example at an `await`, are stopped on every engine.
+
+To ask at run time, use `worker.interrupt_mode()`. `Preemptive` can stop any script, and `Cooperative` only one that pauses.
+
+## Stop a script yourself
+
+For a Stop button, or a rule of your own, take the interrupt handle of a runtime or a worker. It works from any thread:
+
+```rust
+let stop = worker.interrupt_handle();
+
+stop.interrupt(); // stops what runs now, and refuses new scripts
+stop.clear();     // lets new scripts run again
+```
+
+The stopped call returns an error for which `is_interrupted()` is true. The script does not go on after `clear()`. A script cannot catch the interruption, so `try … catch` does not keep it running.
+
+When several parts of a program may stop scripts, use `interrupt_scoped()`. Each request ends when its guard is dropped, and leaves the others in place.

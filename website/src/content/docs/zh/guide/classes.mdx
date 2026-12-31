@@ -1,0 +1,65 @@
+---
+title: 把 Rust 类型交给脚本
+description: 把 Rust 结构体变成 JavaScript 类，带构造函数、方法和属性。
+---
+
+import Excerpt from '~/components/docs/Excerpt.astro';
+
+Rust 结构体可以成为 JavaScript 里的类。脚本用 `new` 创建实例，调用方法，读取属性，数据则留在 Rust 里。
+
+<Excerpt file="examples/src/point.rs" from="#[js_class(clone)]" to="}" />
+
+<Excerpt file="examples/src/point.rs" from='#[js_class(rename = "Point2D")]' to="}" />
+
+在每个上下文里注册一次：
+
+```rust
+ctx.register_class::<Point>()?;
+```
+
+之后脚本就能像用普通的类一样用它：
+
+```js
+const p = new Point2D(10, 20).add(new Point2D(30, 40));
+p.moveBy(5, 5);
+p.x; // 45
+```
+
+想运行完整的例子，请克隆仓库，然后执行 `cargo run -p examples --example point`。
+
+## 标出脚本能用的部分
+
+只有标记过的内容，脚本才看得到。
+
+| 写法 | 脚本里得到 |
+|---|---|
+| `#[js_method(constructor)]` | `new Point2D(…)` |
+| `#[js_method]`，参数有 `&self` | 一个方法 |
+| `#[js_method]`，参数有 `&mut self` | 会修改对象的方法 |
+| `#[js_method]`，没有 `self` | 类上的方法，如 `Point2D.origin()` |
+| `#[js_method(getter)]` | 可以读取的属性 |
+| `#[js_method(setter, rename = "x")]` | 同一个属性，可以写入 |
+
+加上 `rename = "moveBy"`，就能换成 JavaScript 习惯的名字。给 getter 加上 `enumerable`，它就会出现在 `Object.keys()` 里。
+
+方法遵守和[函数](../functions/)一样的规则：可以是 `async`，用 `JSResult` 报告错误。构造函数返回 `JSResult<Self>` 时，也可以失败。
+
+## 取回 Rust 值
+
+`ctx.eval` 可以直接返回你的类型，函数也可以把它当作参数。这样会复制一份，所以结构体上写的是 `#[js_class(clone)]`。
+
+```rust
+let point: Point = ctx.eval(Source::from_bytes("new Point2D(2, 3)"))?;
+```
+
+不想复制，只想看一看，可以接收 `JSObject`，再调用 `object.borrow::<Point>()?`。
+
+## 不公开构造函数
+
+如果只有 Rust 能创建实例，请用 `register_hidden_class` 注册。脚本里没有 `Point2D` 可以调用，对象由你给出：
+
+```rust
+ctx.register_hidden_class::<Point>()?;
+let class = Class::lookup::<Point>(&ctx)?;
+ctx.global().set("start", class.instance(Point { x: 1, y: 2 }))?;
+```

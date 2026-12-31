@@ -1,0 +1,71 @@
+---
+title: Run your first script
+description: Add Rong to a Rust program, evaluate JavaScript and use the result.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+import Excerpt from '~/components/docs/Excerpt.astro';
+import { RUST_VERSION } from '~/lib/repo.mjs';
+
+In a few minutes you have a Rust program that runs JavaScript and works with what it returns.
+
+You need **Rust {RUST_VERSION} or later**, a C compiler and libclang, because the engine is compiled along with your program. On macOS the Xcode command line tools have both. On Debian and Ubuntu, install `clang` and `libclang-dev`.
+
+<Steps>
+
+1. **Create a program and add Rong**
+
+   ```bash
+   cargo new hello-rong
+   cd hello-rong
+   cargo add rong --features quickjs
+   ```
+
+   `quickjs` is the engine. Rong has no default one, so you always name it.
+
+2. **Replace `src/main.rs`**
+
+   <Excerpt file="README.md" block="let rt = RongJS::runtime();" />
+
+3. **Run it**
+
+   ```bash
+   cargo run
+   ```
+
+   It prints `Result: 5`.
+
+</Steps>
+
+## What the program does
+
+- `RongJS::runtime()` starts an engine. A runtime stays on the thread that made it.
+- `rt.context()` makes a place for scripts to run, with its own global variables. A runtime can have several.
+- `ctx.eval` runs the script and converts its last value to the type you ask for, here `i32`. If the value does not fit, you get an error, never a wrong number.
+
+## When a script fails
+
+An exception in the script is an `Err` in Rust. Printed, it says what was thrown:
+
+```rust
+let error = ctx
+    .eval::<()>(Source::from_bytes("throw new TypeError('bad input')"))
+    .unwrap_err();
+assert_eq!(error.to_string(), "TypeError: bad input");
+```
+
+## When a script is asynchronous
+
+`eval_async` waits for a promise and gives you the value it settles to. Run it inside a [pool of runtimes](../threads/), which has the event loop that promises and timers need.
+
+```rust
+let total: i32 = ctx
+    .eval_async(Source::from_bytes("(async () => 40 + 2)()"))
+    .await?;
+```
+
+## Next
+
+- [Give scripts your Rust functions](../functions/)
+- [Choose what else scripts can use](../modules/), such as `fetch`, files and timers
+- [Use another engine](../engines/) on Apple devices or HarmonyOS

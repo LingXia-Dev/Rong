@@ -1,0 +1,19 @@
+---
+import Default from '@astrojs/starlight/components/MarkdownContent.astro';
+---
+
+<Default><slot /></Default>
+
+<script>
+  // What is wider than the screen scrolls, so the keyboard has to reach it. Widths are final once the fonts are in.
+  const reach = () =>
+    document.querySelectorAll<HTMLElement>('.sl-markdown-content :is(table, .expressive-code pre)').forEach((box) => {
+      if (box.scrollWidth > box.clientWidth) box.tabIndex = 0;
+      else box.removeAttribute('tabindex');
+    });
+  document.fonts.ready.then(reach);
+  addEventListener('resize', reach);
+  // The name of the search button has to contain what the button shows, shortcut included.
+  const search = document.querySelector('button[data-open-modal]');
+  search?.setAttribute('aria-label', search.textContent!.replace(/\s+/g, ' ').trim());
+</script>

@@ -1,0 +1,50 @@
+---
+import { MODULES } from '~/data/modules.mjs';
+import { MODULE_NEEDS } from '~/lib/repo.mjs';
+import { to, type Lang } from '~/lib/url';
+const lang: Lang = Astro.currentLocale?.startsWith('zh') ? 'zh' : 'en';
+interface Props {
+  group: string;
+}
+const { group } = Astro.props;
+const head = { en: ['Module', 'What it adds', 'Brings along'], zh: ['模块', '脚本里多出来的', '会一并装上'] }[lang];
+---
+
+<table>
+  <thead><tr>{head.map((h) => <th>{h}</th>)}</tr></thead>
+  <tbody>
+    {Object.entries(MODULES).filter(([, m]) => m.group === group).map(([name, m]) => (
+      <tr>
+        <td><a href={to(lang, `/modules/rong_${name}/`)}><code>{name}</code></a></td>
+        <td>{m.does[lang]}<br /><small>{m.gives.map((x, i) => <>{i > 0 && ' '}<code>{x}</code></>)}</small></td>
+        <td>{MODULE_NEEDS.get(name)!.map((x, i) => <>{i > 0 && ' '}<code>{x}</code></>)}</td>
+      </tr>
+    ))}
+  </tbody>
+</table>
+
+<style>
+  table {
+    display: table;
+    width: 100%;
+    table-layout: fixed;
+  }
+  :is(th, td):first-child {
+    width: 8.5rem;
+  }
+  :is(th, td):last-child {
+    width: 26%;
+  }
+  small code {
+    background: none;
+    padding: 0 0.5em 0 0;
+    font-size: 0.85rem;
+    color: var(--sl-color-gray-3);
+    overflow-wrap: anywhere;
+  }
+  @media (max-width: 40rem) {
+    :is(th, td):last-child {
+      display: none;
+    }
+  }
+</style>

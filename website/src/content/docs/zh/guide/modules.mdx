@@ -1,0 +1,69 @@
+---
+title: 决定脚本能用什么
+description: 装上脚本需要的内置模块，其余的不给。
+---
+
+import { Code } from '@astrojs/starlight/components';
+import { MODULES_VERSION, MODULE_NEEDS } from '~/lib/repo.mjs';
+
+新建的上下文里只有 JavaScript 语言本身：脚本不能读文件，不能联网，也不能设定时器。这些能力来自 {MODULE_NEEDS.size} 个[内置模块](../../modules/)，给脚本哪几个，由你决定。
+
+1. 把可能用到的模块编译进程序：
+
+   <Code lang="toml" title="Cargo.toml" code={`[dependencies]
+rong_modules = { version = "${MODULES_VERSION}", features = [
+  "quickjs", "tls-aws-lc",
+  "http", "console",
+] }`} />
+
+   引擎要和 `rong` 用的一致。`tls-…` 用于 HTTPS，`http` 和 `s3` 需要它。
+
+2. 在上下文里安装：
+
+   ```rust
+   rong_modules::init(&ctx, ["http", "console"])?;
+   ```
+
+下面是运行一个脚本文件的完整程序：
+
+```rust
+use rong::{JSResult, Rong, RongJS, Source};
+
+#[tokio::main]
+async fn main() -> JSResult<()> {
+    let rong = Rong::<RongJS>::builder().shared().build()?;
+    rong.call(|runtime, _receiver| async move {
+        let ctx = runtime.context();
+        rong_modules::init(&ctx, ["http", "console"])?;
+        ctx.eval_async::<()>(Source::from_path(&ctx, "main.js").await?).await
+    })
+    .await
+}
+```
+
+这里用了只有一个线程的[运行时池](../threads/)，`fetch` 和定时器需要的事件循环由它提供。
+
+## 不同的脚本，不同的模块
+
+模块是按上下文安装的，所以信得过和信不过的脚本可以在同一个程序里：
+
+```rust
+rong_modules::init(&trusted, ["fs", "http", "console"])?;
+rong_modules::init(&plugin, ["console"])?;
+```
+
+有些模块会带上别的模块，例如 `http` 包含 `stream` 和 `url`。[总览](../../modules/)里列出了会一并装上的模块，`rong_modules::resolve_modules(["http"])` 会返回完整的名单。
+
+`rong_modules::init_all(&ctx)` 会装上编译进来的所有模块。它适合你自己的脚本，不适合别人的。
+
+## 交出连接，不交出密码
+
+Redis 和 S3 客户端可以在 Rust 里建好，再交给脚本使用。脚本能用它读写，但看不到地址和密钥。你还可以限定它只能访问某个前缀下的键。见 [Redis](../../modules/rong_redis/#connection) 和 [S3](../../modules/rong_s3/#constructor)。
+
+## 启动程序，由你把关
+
+有了 `command`，脚本可以启动任何程序。想每次都由你判断，请不要把 `command` 写进列表，而是调用 `rong_command::init_with_authority`，传入你自己的检查。检查不通过时，正在运行的程序也会被停下。见[命令](../../modules/rong_command/#host-process-authority)。
+
+## 名字写错了
+
+名字不存在，或者没有编译进来，都会报错，并且一个模块也不会装。同一个模块装两次，第二次什么也不做。
