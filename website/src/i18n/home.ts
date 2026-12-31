@@ -22,13 +22,13 @@ const en = {
     lede: 'You name the engine in `Cargo.toml`. The Rust code you write stays the same.',
     caption: 'Which engine runs on which platform',
     engine: 'Engine',
-    everywhere: 'Compiled into your program', system: 'Part of the system', prebuilt: `Downloaded by the build${x64}`, own: 'From your own build', jsvm: 'Part of the system', none: 'Not available',
+    everywhere: 'Compiled into your program', system: 'Part of the system', prebuilt: `Downloaded by the build${x64}`, jsvm: 'Part of the system', none: 'Not available',
     list: [
       { name: 'QuickJS', feature: 'quickjs', text: 'Small, and the same on every platform. You can add a JIT compiler to it, except on iOS.' },
       { name: 'JavaScriptCore', feature: 'jscore', text: 'WebKit’s engine. macOS and iOS already have it, so an app for them carries no engine of its own.' },
       { name: 'JSVM', feature: 'jsvm', text: 'The V8 that HarmonyOS offers to native code.' },
     ],
-    both: 'One program can also run two engines side by side.', more: 'Choose an engine',
+    more: 'Choose an engine',
   },
   rust: {
     h2: 'Your Rust functions become JavaScript functions.',
@@ -99,13 +99,13 @@ const zh: typeof en = {
     lede: '在 `Cargo.toml` 里选引擎，Rust 代码不用改。',
     caption: '各平台上可用的引擎',
     engine: '引擎',
-    everywhere: '编译进你的程序', system: '系统自带', prebuilt: `构建时自动下载${x64.replace(' (', '（').replace(')', '）')}`, own: '需要自己构建', jsvm: '系统自带', none: '不可用',
+    everywhere: '编译进你的程序', system: '系统自带', prebuilt: `构建时自动下载${x64.replace(' (', '（').replace(')', '）')}`, jsvm: '系统自带', none: '不可用',
     list: [
       { name: 'QuickJS', feature: 'quickjs', text: '体积小，各个平台上行为一致。除 iOS 外，还可以开启 JIT。' },
       { name: 'JavaScriptCore', feature: 'jscore', text: 'WebKit 的引擎。macOS 和 iOS 系统自带，应用里不用再打包一个。' },
       { name: 'JSVM', feature: 'jsvm', text: '鸿蒙提供给原生代码的 V8。' },
     ],
-    both: '同一个程序也可以同时运行两个引擎。', more: '选择引擎',
+    more: '选择引擎',
   },
   rust: {
     h2: '脚本可以直接|调用 Rust 函数',

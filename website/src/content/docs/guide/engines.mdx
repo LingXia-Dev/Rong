@@ -56,7 +56,7 @@ On macOS and iOS, `jscore` links the system's framework. Elsewhere, the build do
 
 <ul>{JSC_PREBUILT.map((target) => <li><code>{target}</code></li>)}</ul>
 
-For any other target, build one yourself and point `RONG_JSC_ROOT` at it; [these are the steps](https://github.com/LingXia-Dev/Rong/blob/master/javascriptcore/sys/README.md#building-an-artifact). To use the downloaded copy on a Mac too, enable `jscore-source`.
+On Android, use QuickJS. For another desktop target, build one yourself and point `RONG_JSC_ROOT` at it; [these are the steps](https://github.com/LingXia-Dev/Rong/blob/master/javascriptcore/sys/README.md#building-an-artifact). To use the downloaded copy on a Mac too, enable `jscore-source`.
 
 :::caution[Before you submit to the App Store]
 `jscore-interrupt` and `jscore-rejection` use private Apple APIs. They are off unless you enable them.
