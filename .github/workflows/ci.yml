@@ -573,6 +573,17 @@ jobs:
             exit 1
           fi
 
+      # The runners load code with an invalid signature; users' Macs kill it.
+      - name: Verify the linked framework's signature (macOS)
+        if: steps.source-artifact.outputs.run_source == 'true' && runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          frameworks="$(find "$RONG_JSC_CACHE_DIR" -type d -name JavaScriptCore.framework)"
+          test -n "$frameworks"
+          while IFS= read -r framework; do
+            codesign --verify --strict --verbose "$framework"
+          done <<< "$frameworks"
+
       - name: Test JSC source backend (Windows)
         if: steps.source-artifact.outputs.run_source == 'true' && runner.os == 'Windows'
         shell: pwsh

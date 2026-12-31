@@ -336,19 +336,51 @@ fn stamp_apple_framework_install_name(framework_dir: &Path) {
         return;
     };
 
-    let status = Command::new("install_name_tool")
-        .arg("-id")
-        .arg(&binary)
-        .arg(&binary)
-        .status();
-    match status {
+    // Builds share the cached framework: leave one that is ready alone.
+    if has_install_name(&binary) && has_valid_signature(framework_dir) {
+        return;
+    }
+    run_apple_tool(
+        Command::new("install_name_tool")
+            .arg("-id")
+            .arg(&binary)
+            .arg(&binary),
+    );
+    // Changing the binary invalidates its signature, and Apple Silicon kills any
+    // process that loads code whose signature is invalid.
+    run_apple_tool(
+        Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(framework_dir),
+    );
+}
+
+fn has_install_name(binary: &Path) -> bool {
+    // `otool -D` prints the file it read, then its install name.
+    Command::new("otool")
+        .arg("-D")
+        .arg(binary)
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).lines().nth(1) == binary.to_str()
+        })
+}
+
+fn has_valid_signature(framework_dir: &Path) -> bool {
+    Command::new("codesign")
+        .args(["--verify", "--strict"])
+        .arg(framework_dir)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Run a tool the framework is unusable without.
+fn run_apple_tool(command: &mut Command) {
+    match command.status() {
         Ok(status) if status.success() => {}
-        Ok(status) => {
-            println!("cargo:warning=rong_jscore_sys: install_name_tool failed with status {status}")
-        }
-        Err(err) => {
-            println!("cargo:warning=rong_jscore_sys: could not run install_name_tool: {err}")
-        }
+        Ok(status) => panic!("rong_jscore_sys: {command:?} failed with {status}"),
+        Err(err) => panic!("rong_jscore_sys: could not run {command:?}: {err}"),
     }
 }
 
