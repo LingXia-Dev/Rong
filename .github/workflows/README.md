@@ -5,12 +5,13 @@
 - **Trigger:** push to `master`, pull_request, and manual `workflow_dispatch`
 - **Concurrency:** PR and branch runs cancel older in-progress runs for the same PR/ref, so the Actions page shows the latest relevant CI instead of stale queued attempts.
 - **Scope:** a lightweight `scope` job classifies changed files. `docs/*`,
-  `packages/*`, Markdown, and GitHub metadata changes do not run the Rust/JSC
+  `website/*`, `packages/*`, Markdown, and GitHub metadata changes do not run the Rust/JSC
   matrix. `docs/api`, `docs/skills`, `packages/rong_types`, `packages/skill`,
   and npm release script changes run only the npm package validation job.
   `packages/test` changes run both npm validation and the host-engine matrix
   because `UnitJSRunner` embeds that runtime. Workflow and local
-  action changes run every scope so CI validates changes to itself. Manual
+  action changes run every scope so CI validates changes to itself, except
+  `deploy-website.yml`, which only publishes the site. Manual
   `workflow_dispatch` also runs all scopes.
 - **Runs:** for Rust/source changes, `cargo fmt` runs once (without the
   QuickJS-NG submodule), then each host matrix job runs `clippy` and `test`
