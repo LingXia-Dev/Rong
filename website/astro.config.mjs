@@ -5,10 +5,10 @@ import { GROUPS, MODULES } from './src/data/modules.mjs';
 import { dark, light } from './src/lib/code-theme.mjs';
 import { GITHUB } from './src/lib/repo.mjs';
 
-// GitHub Pages serves this repository's site at https://lingxia-dev.github.io/Rong/.
+// GitHub Pages serves this repository's site at https://rong.lingxia.app/.
 // Another address builds with SITE_URL=https://<domain> BASE_PATH=/<path>.
-const site = process.env.SITE_URL ?? 'https://lingxia-dev.github.io';
-const base = process.env.BASE_PATH ?? '/Rong';
+const site = process.env.SITE_URL ?? 'https://rong.lingxia.app';
+const base = process.env.BASE_PATH ?? '/';
 
 /** @param {string} label @param {string} zh @param {any[]} items */
 const group = (label, zh, items) => ({ label, translations: { 'zh-CN': zh }, items });
