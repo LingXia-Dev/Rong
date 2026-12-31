@@ -1,10 +1,10 @@
 # Rong website
 
-The site at <https://lingxia-dev.github.io/Rong/>: a landing page and the docs, in English at the root and in Chinese under `/zh/`. It is built with [Astro](https://astro.build) and [Starlight](https://starlight.astro.build).
+The site at <https://rong.lingxia.app/>: a landing page and the docs, in English at the root and in Chinese under `/zh/`. It is built with [Astro](https://astro.build) and [Starlight](https://starlight.astro.build).
 
 ```bash
 npm ci
-npm run dev      # http://localhost:4321/Rong/
+npm run dev      # http://localhost:4321/
 npm run build    # the site in dist/
 npm run preview  # serve dist/
 ```
