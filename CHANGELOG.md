@@ -6,6 +6,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Fixed
+
+- macOS, source-built JavaScriptCore: the build signs the framework after it
+  sets the install name. Apple Silicon killed every process that loaded it
+  (`SIGKILL`, exit 137). A build now fails when it cannot prepare the framework,
+  instead of only warning.
+
 ## [0.9.7] - 2026-12-29
 
 Rong 0.9.7 fixes a crash on HarmonyOS when an app keeps several runtimes on one
