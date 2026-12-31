@@ -1,6 +1,6 @@
 ---
 title: 在多个线程上运行脚本
-description: 使用运行时池，为每个键保留状态，以及关闭运行时池。
+description: 使用运行时池，按键保留状态，以及怎样关闭它。
 ---
 
 
@@ -26,13 +26,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `#[tokio::main]` 需要 Tokio：`cargo add tokio --features macros,rt-multi-thread`。
 
-用哪一种池总要写明：`shared()` 或 `pinned()`。
+创建时要指定用哪一种：`shared()` 或 `pinned()`。
 
-## 哪个线程空闲就用哪个：`shared()`
+## 谁空闲就交给谁：`shared()`
 
-任务交给空闲的线程，都不空闲就等待。下一个任务可能在别的线程上运行，所以不要依赖脚本之前留下的东西。
+任务交给空闲的线程，都在忙就排队。下一个任务可能换到别的线程上，所以不要指望脚本上次留下的变量还在。
 
-## 同一个键总在同一个线程：`pinned()`
+## 同一个键固定用同一个线程：`pinned()`
 
 同一个键的任务都在同一个线程上运行，每次都能拿到上一次返回的状态。适合用户、文档或会话：
 
@@ -52,11 +52,11 @@ let visits = rong
 
 任务返回两样东西：给调用者的结果，和为这个键保留的状态。`pinned::<String, usize>()` 里的两个类型，分别是键和状态的类型。不同的键可能共用一个线程，但不会共用状态。
 
-## 先启动，后等待
+## 先启动，稍后再等结果
 
 `call` 启动任务并等它完成。`spawn` 返回一个句柄，你可以先启动几个任务，用 `task.send(…)` 给它们发消息，再用 `task.join()` 等结果。[worker 示例](https://github.com/LingXia-Dev/Rong/blob/master/examples/src/worker.rs)演示了怎样给运行中的任务发消息。
 
-## 程序里没有 `async`
+## 在同步程序里使用
 
 `rong.call_blocking(…)` 和 `call` 做同样的事，但会阻塞当前线程。在池的线程里或 Tokio 运行时里调用它会返回错误，因为阻塞会让其他任务都停下来；那里请用 `call`。
 
@@ -68,4 +68,4 @@ let visits = rong
 
 - `rong.join().await?` 等所有任务完成。
 - `rong.shutdown()?` 结束所有线程。池被丢弃时也会这样做。
-- `worker.terminate()?` 在任务下一次停顿时结束它。它停不下不停歇的死循环，[期限](../deadlines/)可以。
+- `worker.terminate()?` 在任务下一次停顿时结束它。遇到死循环它停不了，要靠[时限](../deadlines/)。

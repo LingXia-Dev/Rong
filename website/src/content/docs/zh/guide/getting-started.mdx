@@ -1,13 +1,13 @@
 ---
 title: 运行第一个脚本
-description: 把 Rong 加进 Rust 程序，执行 JavaScript，并使用它的结果。
+description: 把 Rong 加进 Rust 程序，运行 JavaScript，拿到结果。
 ---
 
 import { Steps } from '@astrojs/starlight/components';
 import Excerpt from '~/components/docs/Excerpt.astro';
 import { RUST_VERSION } from '~/lib/repo.mjs';
 
-几分钟后，你会有一个能运行 JavaScript、并使用其返回值的 Rust 程序。
+照着做完，你会得到一个能运行 JavaScript、并拿到返回值的 Rust 程序。
 
 你需要 **Rust {RUST_VERSION} 或更新版本**，还需要 C 编译器和 libclang，因为引擎会和你的程序一起编译。macOS 的 Xcode 命令行工具两样都有；Debian 和 Ubuntu 请安装 `clang` 和 `libclang-dev`。
 
@@ -21,7 +21,7 @@ import { RUST_VERSION } from '~/lib/repo.mjs';
    cargo add rong --features quickjs
    ```
 
-   `quickjs` 是引擎的名字。Rong 没有默认引擎，所以总要写明用哪个。
+   `quickjs` 是引擎的名字。Rong 没有默认引擎，所以要写明用哪个。
 
 2. **替换 `src/main.rs` 的内容**
 
@@ -41,7 +41,7 @@ import { RUST_VERSION } from '~/lib/repo.mjs';
 
 - `RongJS::runtime()` 启动一个引擎。运行时只能留在创建它的线程上。
 - `rt.context()` 给脚本准备一个运行环境，有自己的全局变量。一个运行时可以有多个上下文。
-- `ctx.eval` 运行脚本，把最后一个值转换成你要的类型，这里是 `i32`。值放不进这个类型时，你会得到错误，而不是一个错的数字。
+- `ctx.eval` 运行脚本，把最后一个值转换成你要的类型，这里是 `i32`。转换不了时会返回错误，不会给你一个错的数字。
 
 ## 脚本出错时
 
@@ -54,9 +54,9 @@ let error = ctx
 assert_eq!(error.to_string(), "TypeError: bad input");
 ```
 
-## 脚本是异步的
+## 运行异步脚本
 
-`eval_async` 会等 Promise 完成，再把结果交给你。请在[运行时池](../threads/)里使用它，Promise 和定时器需要的事件循环在那里。
+`eval_async` 会等 Promise 完成，再把结果交给你。它要在[运行时池](../threads/)里用，因为 Promise 和定时器需要事件循环。
 
 ```rust
 let total: i32 = ctx
