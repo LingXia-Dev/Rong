@@ -81,12 +81,12 @@ const restored = Rong.zstdDecompressSync(compressed);
 
 ## Options
 
-### `level`
+### `level` for Zstandard
 
 - integer from `1` to `22`
 - default: `3`
 
-### `gzip level`
+### `level` for gzip
 
 - integer from `-1` to `9`
 - default: `-1`

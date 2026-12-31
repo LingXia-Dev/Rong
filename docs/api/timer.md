@@ -44,9 +44,8 @@ A host with its own event loop drives the queue itself: `rong_timer::init_with` 
 `TimerHost` (clock, wake-up, owners, throttling, the opt-in nesting clamp) and a `TaskHost` (how each callback runs); see the
 crate README.
 
-Known gap: the default task discipline drains microtasks with no budget, so a callback that
-re-queues itself with `queueMicrotask` forever never yields. A host's `TaskHost` can bound it;
-a budgeted default is a follow-up.
+A callback that queues itself again with `queueMicrotask` forever never yields. A host's
+`TaskHost` can bound it; the default one does not.
 
 ## Async / Sync Waiting
 

@@ -76,7 +76,7 @@ When embedding `rong` as a library, select the engine and TLS backend
 explicitly in your dependency features. Example for desktop QuickJS:
 
 ```toml
-rong = { version = "0.6", features = ["quickjs", "tls-aws-lc"] }
+rong = { version = "0.9", features = ["quickjs", "tls-aws-lc"] }
 ```
 
 ## Common Usage: Worker Pools
@@ -181,7 +181,7 @@ cargo run -p rong_cli --no-default-features --features jscore,tls-aws-lc
 
 On **macOS and iOS**, `jscore` links the system `JavaScriptCore.framework`.
 Supported source-backend targets use a source-built WebKit/JSCOnly artifact
-instead; Windows source artifacts are temporarily rejected. `build.rs` downloads
+instead. `build.rs` downloads
 a pinned prebuilt artifact when one is listed for the target, or uses
 `RONG_JSC_ROOT` when an explicit artifact is provided. Force
 the source backend on macOS/iOS too with the `jscore-source` feature on the
@@ -212,7 +212,7 @@ For TLS backend selection, use `tls-aws-lc` on desktop hosts and `tls-ring` on H
 Rong comes with a rich set of built-in modules:
 
 - **rong_timer** - setTimeout, setInterval, async timers
-- **rong_http** - HTTP client/server, fetch API
+- **rong_http** - HTTP client: `fetch` and server-sent events
 - **rong_fs** - File system operations
 - **rong_console** - Console logging and debugging
 - **rong_url** - URL parsing and manipulation
@@ -225,9 +225,12 @@ Rong comes with a rich set of built-in modules:
 - **rong_storage** - Storage APIs
 - **rong_stream** - Stream APIs
 - **rong_command** - Command execution APIs for subprocesses and shell commands
-- **rong_cron** - Cron parsing and macOS scheduled job registration
+- **rong_compression** - gzip and Zstandard
+- **rong_worker** - JavaScript workers, each on its own thread
+- **rong_cron** - Cron parsing and jobs scheduled inside the process
 - **rong_exception** - Exception handling
 - **rong_sqlite** - SQLite APIs
+- **rong_redis** - Redis client
 - **rong_s3** - S3-compatible object storage APIs
 
 ## 📚 Documentation
