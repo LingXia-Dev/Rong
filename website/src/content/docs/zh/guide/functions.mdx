@@ -40,7 +40,7 @@ fn main() -> JSResult<()> {
 | `()` | `undefined` |
 | `JSObject`、`JSArray`、`JSFunc`、`JSValue` | JavaScript 值本身 |
 
-传进 Rust 时，类型检查很严格。`i32` 参数不接受 `"5"`、`1.5` 和 `NaN`，脚本会得到一个 `TypeError`，说明这里应该是什么。想要 JavaScript 那种宽松的转换，请用 `Coerced<String>` 或 `Coerced<i32>`。
+传进 Rust 时，类型检查很严格。`i32` 参数不接受 `"5"`、`1.5` 和 `NaN`，脚本会收到一个 `TypeError`，里面写明应该传什么。想要 JavaScript 那种宽松的转换，请用 `Coerced<String>` 或 `Coerced<i32>`。
 
 ## 可以省略的参数
 
@@ -56,11 +56,11 @@ fn main() -> JSResult<()> {
 
 <Excerpt file="docs/skills/rong-module-author/references/functions.md" block="async fn read_file" />
 
-凡是要等待的事，例如读文件和联网，都用这种写法。不是 `async` 的函数在返回之前，会让整个运行时停在那里。
+读文件、联网这类需要等待的操作，都应该写成 `async`。普通函数在返回之前会一直占着运行时，其他任务只能等它。
 
 ## 出错的时候
 
-让函数返回 `JSResult<T>`。`Err` 会在脚本里抛出；如果是 `async` 函数，Promise 会被拒绝。脚本用 `code` 区分错误：
+让函数返回 `JSResult<T>`。`Err` 会在脚本里抛出；如果是 `async` 函数，对应的 Promise 会 reject。脚本用 `code` 区分错误：
 
 ```js
 try {
@@ -79,7 +79,7 @@ try {
 
 <Excerpt file="tests/macro.rs" from="#[derive(FromJSObject)]" to="}" />
 
-缺少 `age` 会被拒绝，错误是 `` `age` is required ``。缺少 `nickname` 得到 `None`，缺少 `status` 得到 `"active"`。
+没传 `age` 会报错：`` `age` is required ``。没传 `nickname` 得到 `None`，没传 `status` 得到 `"active"`。
 
 ## 调用脚本传来的函数
 

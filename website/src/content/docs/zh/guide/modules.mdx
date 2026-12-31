@@ -1,12 +1,12 @@
 ---
 title: 决定脚本能用什么
-description: 装上脚本需要的内置模块，其余的不给。
+description: 只安装脚本需要的内置模块。
 ---
 
 import { Code } from '@astrojs/starlight/components';
 import { MODULES_VERSION, MODULE_NEEDS } from '~/lib/repo.mjs';
 
-新建的上下文里只有 JavaScript 语言本身：脚本不能读文件，不能联网，也不能设定时器。这些能力来自 {MODULE_NEEDS.size} 个[内置模块](../../modules/)，给脚本哪几个，由你决定。
+新建的上下文里只有 JavaScript 语言本身：脚本不能读文件，不能联网，也不能设定时器。这些功能来自 {MODULE_NEEDS.size} 个[内置模块](../../modules/)，装哪几个由你决定。
 
 1. 把可能用到的模块编译进程序：
 
@@ -45,25 +45,25 @@ async fn main() -> JSResult<()> {
 
 ## 不同的脚本，不同的模块
 
-模块是按上下文安装的，所以信得过和信不过的脚本可以在同一个程序里：
+模块是按上下文安装的，所以可信的脚本和不可信的脚本可以放在同一个程序里运行：
 
 ```rust
 rong_modules::init(&trusted, ["fs", "http", "console"])?;
 rong_modules::init(&plugin, ["console"])?;
 ```
 
-有些模块会带上别的模块，例如 `http` 包含 `stream` 和 `url`。[总览](../../modules/)里列出了会一并装上的模块，`rong_modules::resolve_modules(["http"])` 会返回完整的名单。
+有些模块依赖别的模块，例如 `http` 包含 `stream` 和 `url`。[总览](../../modules/)里列出了会一并装上的模块，`rong_modules::resolve_modules(["http"])` 会返回完整的名单。
 
-`rong_modules::init_all(&ctx)` 会装上编译进来的所有模块。它适合你自己的脚本，不适合别人的。
+`rong_modules::init_all(&ctx)` 会装上编译进来的所有模块。只建议用来运行你自己的脚本。
 
-## 交出连接，不交出密码
+## 给脚本连接，但不给密钥
 
 Redis 和 S3 客户端可以在 Rust 里建好，再交给脚本使用。脚本能用它读写，但看不到地址和密钥。你还可以限定它只能访问某个前缀下的键。见 [Redis](../../modules/rong_redis/#connection) 和 [S3](../../modules/rong_s3/#constructor)。
 
-## 启动程序，由你把关
+## 限制脚本能启动的程序
 
 有了 `command`，脚本可以启动任何程序。想每次都由你判断，请不要把 `command` 写进列表，而是调用 `rong_command::init_with_authority`，传入你自己的检查。检查不通过时，正在运行的程序也会被停下。见[命令](../../modules/rong_command/#host-process-authority)。
 
-## 名字写错了
+## 模块名写错时
 
-名字不存在，或者没有编译进来，都会报错，并且一个模块也不会装。同一个模块装两次，第二次什么也不做。
+名字不存在，或者没有编译进来，都会报错，这时一个模块也不会装。同一个模块装两次，第二次什么也不做。

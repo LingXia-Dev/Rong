@@ -10,21 +10,25 @@ interface Props {
 }
 const { t, lang } = Astro.props;
 
-// The class of examples/src/point.rs, less the methods this page has no room for, and the script its test runs.
-const example = 'examples/src/point.rs';
-const cut = (from: string, end?: string) => excerpt(example, from, end);
+// The class of tests/async_class.rs, the script its first test runs, and how the test waits for it.
+const example = 'tests/async_class.rs';
+const inside = (code: string) => code.split('\n').map((l) => `    ${l}`).join('\n');
+// A literal with one field takes one line here, so that the whole exchange fits the first screen.
+const short = (code: string) => code.replace(/\{\n\s+(folder: [^\n]+?),\n\s*\}/, '{ $1 }');
 const rust = [
-  cut('#[js_class(clone)]'),
-  cut('#[derive(Debug)]'),
-  cut('struct Point', '}'),
+  '#[js_class]',
+  short(excerpt(example, 'struct Notes', '}')),
   '',
-  cut('#[js_class(rename', 'impl Point'),
-  ...[cut('#[js_method(constructor)]', '    }'), '', cut('#[js_method(rename = "add")]', '    }')].join('\n').split('\n').map((l) => l && `    ${l}`),
+  '#[js_class]',
+  'impl Notes {',
+  inside(short(excerpt(example, '#[js_method(constructor)]', '    }'))),
+  '',
+  inside(excerpt(example, '#[js_method]', '    }')),
   '}',
 ].join('\n');
-const js = cut('"new Point2D(2, 3)').replace(/^"|",$/g, '');
-const x = cut('assert_eq!(point.x').match(/\d+/)![0];
-const y = cut('assert_eq!(point.y').match(/\d+/)![0];
+const js = excerpt(example, 'const notes', `${' '.repeat(16)}return a + b;`).replace(/^ +/gm, '  ');
+const wait = excerpt(example, 'let text: String');
+const text = excerpt(example, 'assert_eq!(text').match(/"(.*)"/)![0];
 ---
 
 <section class="wrap hero">
@@ -52,7 +56,7 @@ const y = cut('assert_eq!(point.y').match(/\d+/)![0];
     </div>
     <div class="hot">
       <p>{t.back}</p>
-      <pre translate="no">{`Point { x: ${x}, y: ${y} }`}</pre>
+      <pre translate="no">{wait}{'\n'}<b>{text}</b></pre>
     </div>
   </figure>
 </section>
@@ -63,7 +67,7 @@ const y = cut('assert_eq!(point.y').match(/\d+/)![0];
     grid-template-columns: minmax(0, 1.02fr) minmax(0, 1fr);
     gap: clamp(2.5rem, 5vw, 5rem);
     align-items: center;
-    padding-block: clamp(2.5rem, 5vw, 5rem) clamp(4.5rem, 9vw, 8rem);
+    padding-block: clamp(2rem, 3vw, 3.5rem) clamp(4.5rem, 9vw, 8rem);
   }
   h1 {
     font-size: clamp(2.7rem, 5.2vw, 4.5rem);
@@ -125,10 +129,10 @@ const y = cut('assert_eq!(point.y').match(/\d+/)![0];
     box-shadow: 0 1.5rem 4rem -2rem rgb(20 23 29 / 0.35);
   }
   .melt > div {
-    padding: 1.5rem 1.75rem 1.6rem;
+    padding: 1.25rem 1.75rem 1.35rem;
   }
   .melt p {
-    margin-bottom: 0.7rem;
+    margin-bottom: 0.55rem;
     font-size: 0.92rem;
     font-weight: 600;
     color: var(--ink-2);
@@ -147,9 +151,12 @@ const y = cut('assert_eq!(point.y').match(/\d+/)![0];
     color: inherit;
   }
   .hot pre {
+    white-space: pre-wrap;
+    font-size: 0.88rem;
+    line-height: 1.65;
+  }
+  .hot b {
     font-size: 1.15rem;
-    font-weight: 600;
-    line-height: 1.5;
   }
   @media (max-width: 60rem) {
     .hero {

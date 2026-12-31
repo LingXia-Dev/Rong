@@ -24,6 +24,7 @@ on:
       - "javascriptcore/sys/webkit-artifacts.tsv"
       - "examples/src/point.rs"
       - "src/host_functions.md"
+      - "tests/async_class.rs"
       - "tests/function.rs"
       - "tests/macro.rs"
       - "tests/multi_engine.rs"

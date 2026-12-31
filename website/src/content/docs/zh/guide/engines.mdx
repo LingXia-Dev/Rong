@@ -7,7 +7,7 @@ import { Code } from '@astrojs/starlight/components';
 import Excerpt from '~/components/docs/Excerpt.astro';
 import { JSC_PREBUILT, RONG_VERSION } from '~/lib/repo.mjs';
 
-用哪个引擎，由 Cargo feature 决定，周围的 Rust 代码不用改。
+用哪个引擎，由 Cargo feature 决定，Rust 代码不用改。
 
 <Code lang="toml" title="Cargo.toml" code={`[dependencies]
 rong = { version = "${RONG_VERSION}", features = ["quickjs"] }`} />
@@ -17,7 +17,7 @@ rong = { version = "${RONG_VERSION}", features = ["quickjs"] }`} />
 | macOS、iOS | `jscore` | 系统里已经有这个引擎 |
 | Linux、Windows、Android | `quickjs` | 不用下载，体积小，容易构建 |
 | 鸿蒙 | `jsvm` | 系统里已经有这个引擎 |
-| 所有平台行为一致 | `quickjs` | 在哪里都是同一个引擎 |
+| 所有平台行为一致 | `quickjs` | 各个平台用的是同一个引擎 |
 
 想让每个平台用不同的引擎，可以让 Cargo 按目标来选：
 
@@ -31,7 +31,7 @@ rong = { version = "${RONG_VERSION}", features = ["quickjs"] }`} />
 
 | 能力 | QuickJS | JavaScriptCore | JSVM |
 |---|---|---|---|
-| [停下不停歇的死循环](../deadlines/) | 能 | 能；系统自带的需要 `jscore-interrupt` | 不能 |
+| [停掉死循环](../deadlines/) | 能 | 能；系统自带的需要 `jscore-interrupt` | 不能 |
 | [保存编译后的脚本](../scripts/#用字节码加快启动) | 能 | 系统自带的不能 | 能 |
 | 报告[内存用量](../threads/#查看内存用量) | 能 | 系统自带的不能 | 能 |
 | 有 `Intl` | 打开 `intl` feature | 自带 | 打开 `intl` feature |
@@ -42,13 +42,13 @@ rong = { version = "${RONG_VERSION}", features = ["quickjs"] }`} />
 
 Rong 会把 [QuickJS-NG](https://github.com/quickjs-ng/quickjs) 编译进你的程序。构建 Android 版本需要设置 `ANDROID_NDK_ROOT`，构建鸿蒙版本需要设置 `OHOS_NDK_HOME`。
 
-`quickjs-jit` feature 会加入一个编译器，把经常运行的函数变成机器码。它支持 x86-64 和 ARM64，iOS 除外。每个运行时要单独打开：
+`quickjs-jit` feature 会加入 JIT 编译器，把经常运行的函数编译成机器码。它支持 x86-64 和 ARM64，iOS 除外。每个运行时要单独打开：
 
 ```rust
 rong::quickjs::jit::init(&ctx, Default::default())?;
 ```
 
-签名的 macOS 应用需要 `com.apple.security.cs.allow-jit` 权限。没有它，`init` 会返回错误，脚本照常运行，只是不经过这个编译器。
+签名的 macOS 应用需要 `com.apple.security.cs.allow-jit` 权限。没有它，`init` 会返回错误，脚本照常运行，只是没有 JIT 加速。
 
 ## JavaScriptCore
 
@@ -59,7 +59,7 @@ rong::quickjs::jit::init(&ctx, Default::default())?;
 其他目标需要自己构建，再用 `RONG_JSC_ROOT` 指向它，[步骤在这里](https://github.com/LingXia-Dev/Rong/blob/master/javascriptcore/sys/README.md#building-an-artifact)。想在 Mac 上也用下载的版本，请打开 `jscore-source`。
 
 :::caution[提交 App Store 之前]
-`jscore-interrupt` 和 `jscore-rejection` 会用到 Apple 的私有 API。你不打开，它们就不会启用。
+`jscore-interrupt` 和 `jscore-rejection` 会用到 Apple 的私有 API。不打开这两个 feature，就不会用到。
 :::
 
 ## JSVM
@@ -81,4 +81,4 @@ cargo build --target aarch64-unknown-linux-ohos
 
 ## HTTPS
 
-脚本要联网时，还要选择由谁来加密：桌面系统用 `tls-aws-lc`，鸿蒙用 `tls-ring`。只能打开一个。
+脚本要访问 HTTPS 地址时，还要选一个 TLS 库：桌面系统用 `tls-aws-lc`，鸿蒙用 `tls-ring`。只能选一个。

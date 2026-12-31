@@ -5,7 +5,7 @@ description: 把 Rust 结构体变成 JavaScript 类，带构造函数、方法�
 
 import Excerpt from '~/components/docs/Excerpt.astro';
 
-Rust 结构体可以成为 JavaScript 里的类。脚本用 `new` 创建实例，调用方法，读取属性，数据则留在 Rust 里。
+Rust 结构体可以在 JavaScript 里当类来用。脚本用 `new` 创建实例，调用方法，读取属性，数据则留在 Rust 里。
 
 <Excerpt file="examples/src/point.rs" from="#[js_class(clone)]" to="}" />
 
@@ -42,7 +42,7 @@ p.x; // 45
 
 加上 `rename = "moveBy"`，就能换成 JavaScript 习惯的名字。给 getter 加上 `enumerable`，它就会出现在 `Object.keys()` 里。
 
-方法遵守和[函数](../functions/)一样的规则：可以是 `async`，用 `JSResult` 报告错误。构造函数返回 `JSResult<Self>` 时，也可以失败。
+方法遵守和[函数](../functions/)一样的规则：可以是 `async`，用 `JSResult` 报告错误。构造函数也可以返回 `JSResult<Self>` 来报告错误。
 
 ## 取回 Rust 值
 
@@ -52,11 +52,11 @@ p.x; // 45
 let point: Point = ctx.eval(Source::from_bytes("new Point2D(2, 3)"))?;
 ```
 
-不想复制，只想看一看，可以接收 `JSObject`，再调用 `object.borrow::<Point>()?`。
+如果只是读取，不想复制，可以接收 `JSObject`，再调用 `object.borrow::<Point>()?`。
 
 ## 不公开构造函数
 
-如果只有 Rust 能创建实例，请用 `register_hidden_class` 注册。脚本里没有 `Point2D` 可以调用，对象由你给出：
+如果只有 Rust 能创建实例，请用 `register_hidden_class` 注册。这样脚本里就没有 `Point2D` 可以调用，只能用你给它的对象：
 
 ```rust
 ctx.register_hidden_class::<Point>()?;
