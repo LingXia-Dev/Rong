@@ -1,0 +1,169 @@
+---
+import Copy from './Copy.astro';
+import Snippet from './Snippet.astro';
+import { rich, type Home } from '~/i18n/home';
+import { RELEASE, RUST_VERSION, excerpt } from '~/lib/repo.mjs';
+import { GITHUB, blob, to, type Lang } from '~/lib/url';
+interface Props {
+  t: Home['hero'];
+  lang: Lang;
+}
+const { t, lang } = Astro.props;
+
+// The class of examples/src/point.rs, less the methods this page has no room for, and the script its test runs.
+const example = 'examples/src/point.rs';
+const cut = (from: string, end?: string) => excerpt(example, from, end);
+const rust = [
+  cut('#[js_class(clone)]'),
+  cut('#[derive(Debug)]'),
+  cut('struct Point', '}'),
+  '',
+  cut('#[js_class(rename', 'impl Point'),
+  ...[cut('#[js_method(constructor)]', '    }'), '', cut('#[js_method(rename = "add")]', '    }')].join('\n').split('\n').map((l) => l && `    ${l}`),
+  '}',
+].join('\n');
+const js = cut('"new Point2D(2, 3)').replace(/^"|",$/g, '');
+const x = cut('assert_eq!(point.x').match(/\d+/)![0];
+const y = cut('assert_eq!(point.y').match(/\d+/)![0];
+---
+
+<section class="wrap hero">
+  <div class="words">
+    <h1 set:html={rich(t.h1)} />
+    <p class="lede">{t.lede}</p>
+    <div class="go">
+      <a class="btn main" href={to(lang, '/guide/getting-started/')}>{t.start}</a>
+      <a class="btn" href={GITHUB}>{t.github}</a>
+    </div>
+    <Copy command="cargo add rong --features quickjs" label={t.copy} done={t.copied} />
+    <p class="facts">
+      <a href={blob('CHANGELOG.md')}>{t.release.replace('{v}', RELEASE)}</a><span>{t.rust} {RUST_VERSION} {t.rustAfter}</span><span>{t.license}</span>
+    </p>
+  </div>
+
+  <figure class="melt" aria-label={t.figure}>
+    <div class="cold">
+      <p>{t.inRust}</p>
+      <Snippet code={rust} lang="rust" />
+    </div>
+    <div class="warm">
+      <p>{t.inJs}</p>
+      <Snippet code={js} lang="js" />
+    </div>
+    <div class="hot">
+      <p>{t.back}</p>
+      <pre translate="no">{`Point { x: ${x}, y: ${y} }`}</pre>
+    </div>
+  </figure>
+</section>
+
+<style>
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1.02fr) minmax(0, 1fr);
+    gap: clamp(2.5rem, 5vw, 5rem);
+    align-items: center;
+    padding-block: clamp(2.5rem, 5vw, 5rem) clamp(4.5rem, 9vw, 8rem);
+  }
+  h1 {
+    font-size: clamp(2.7rem, 5.2vw, 4.5rem);
+    font-stretch: 112%;
+    font-weight: 740;
+    line-height: 1;
+    letter-spacing: -0.035em;
+  }
+  h1:lang(zh) {
+    font-size: clamp(2.5rem, 5.2vw, 4.5rem);
+    line-height: 1.18;
+    letter-spacing: -0.01em;
+  }
+  .lede {
+    max-width: 31em;
+    margin-top: 1.6rem;
+  }
+  .go {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-block: 2.1rem 1rem;
+  }
+  .btn {
+    padding: 0.8rem 1.4rem;
+    border: 1px solid var(--line);
+    border-radius: 0.7rem;
+    background: var(--raised);
+    font-weight: 600;
+    line-height: 1.4;
+    text-decoration: none;
+  }
+  .btn:hover {
+    border-color: var(--ink-2);
+  }
+  .main {
+    border-color: var(--seal);
+    background: var(--seal);
+    color: #fff;
+  }
+  .main:hover {
+    border-color: #b92f15;
+    background: #b92f15;
+  }
+  .facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 1.4rem;
+    margin-top: 1.4rem;
+    font-size: 0.92rem;
+    color: var(--ink-2);
+  }
+
+  /* Three states of one block: cold Rust, warm script, molten result. */
+  .melt {
+    min-width: 0;
+    overflow: hidden;
+    border-radius: 1.4rem;
+    box-shadow: 0 1.5rem 4rem -2rem rgb(20 23 29 / 0.35);
+  }
+  .melt > div {
+    padding: 1.5rem 1.75rem 1.6rem;
+  }
+  .melt p {
+    margin-bottom: 0.7rem;
+    font-size: 0.92rem;
+    font-weight: 600;
+    color: var(--ink-2);
+  }
+  .cold {
+    background: var(--raised);
+  }
+  .warm {
+    background: var(--warm);
+  }
+  .melt .hot {
+    background: var(--seal);
+    color: #fff;
+  }
+  .melt .hot p {
+    color: inherit;
+  }
+  .hot pre {
+    font-size: 1.15rem;
+    font-weight: 600;
+    line-height: 1.5;
+  }
+  @media (max-width: 60rem) {
+    .hero {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 3rem;
+      padding-top: 2rem;
+    }
+  }
+  @media (max-width: 40rem) {
+    .melt > div {
+      padding: 1.2rem 1.15rem 1.3rem;
+    }
+    .melt :global(.code pre) {
+      font-size: clamp(0.62rem, 3.05vw, 0.8rem);
+    }
+  }
+</style>

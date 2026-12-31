@@ -1,0 +1,31 @@
+@import '@fontsource-variable/archivo/wdth.css';
+@import '@fontsource/ibm-plex-mono/400.css';
+@import '@fontsource/ibm-plex-mono/600.css';
+
+/* 融 is to melt: cold ink and paper, and one color, the vermilion of a seal. */
+:root {
+  --font: 'Archivo Variable', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif;
+  --mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'PingFang SC', 'Microsoft YaHei', monospace;
+  --seal: #d23a1e;
+
+  --bg: #f5f6f8;
+  --raised: #ffffff;
+  --warm: #fce9e3;
+  --warm-line: #f0c9bd;
+  --line: #d9dde4;
+  --ink: #14171d;
+  --ink-2: #4a5260;
+  --hot: #b92f15;
+  color-scheme: light;
+}
+:root[data-theme='dark'] {
+  --bg: #0e1014;
+  --raised: #14171d;
+  --warm: #2a1713;
+  --warm-line: #55291f;
+  --line: #2a2f39;
+  --ink: #f0f2f5;
+  --ink-2: #a9b1be;
+  --hot: #ff8a70;
+  color-scheme: dark;
+}

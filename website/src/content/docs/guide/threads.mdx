@@ -1,0 +1,71 @@
+---
+title: Run scripts on several threads
+description: Use a pool of runtimes, keep state for a key, and shut the pool down.
+---
+
+
+A runtime stays on the thread that made it. To run scripts from an asynchronous program, or several at a time, use a pool: it starts the threads, gives each its own runtime, and hands them your work.
+
+```rust
+use rong::{Rong, RongJS, Source};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let rong = Rong::<RongJS>::builder().shared().workers(2).build()?;
+    let value: i32 = rong
+        .call(|runtime, _receiver| async move {
+            let ctx = runtime.context();
+            ctx.eval(Source::from_bytes(b"21 * 2"))
+        })
+        .await?;
+
+    println!("JS result: {value}");
+    Ok(())
+}
+```
+
+Add Tokio for `#[tokio::main]`: `cargo add tokio --features macros,rt-multi-thread`.
+
+You always say which kind of pool you want: `shared()` or `pinned()`.
+
+## Any free thread: `shared()`
+
+Each task goes to a thread that is free, and waits if none is. The next task may run somewhere else, so do not rely on anything a script left behind.
+
+## The same thread for the same key: `pinned()`
+
+All tasks for a key run on the same thread, and each one receives what the last one returned. Use it for a user, a document or a session:
+
+```rust
+let rong = Rong::<RongJS>::builder()
+    .pinned::<String, usize>()
+    .workers(2)
+    .build()?;
+
+let visits = rong
+    .call("anna".to_string(), |_runtime, _key, state, _receiver| async move {
+        let visits = state.unwrap_or(0) + 1;
+        (Ok(visits), Some(visits))
+    })
+    .await?;
+```
+
+The task returns two things: the result for the caller, and the state to keep for the key. The two types in `pinned::<String, usize>()` are those of the key and the state. Different keys can share a thread, but never state.
+
+## Start now, wait later
+
+`call` starts a task and waits for it. `spawn` gives you a handle, so you can start several tasks, send them messages with `task.send(…)`, and wait with `task.join()`. The [worker example](https://github.com/LingXia-Dev/Rong/blob/master/examples/src/worker.rs) sends messages to tasks while they run.
+
+## From a program without `async`
+
+`rong.call_blocking(…)` does the same as `call` and blocks the current thread. It returns an error inside a pool thread or a Tokio runtime, where blocking would stop everything else; use `call` there.
+
+## Watch memory
+
+`rong.memory_usage().await` reports the memory that scripts use, for each thread. It walks through the whole JavaScript heap, so ask now and then, not on every call. The JavaScriptCore of macOS and iOS does not report it, and you get `None`.
+
+## Shut down
+
+- `rong.join().await?` waits until all tasks are done.
+- `rong.shutdown()?` ends the threads. This also happens when the pool is dropped.
+- `worker.terminate()?` ends the task of one worker at its next pause. It does not stop a loop that never pauses; a [deadline](../deadlines/) does.

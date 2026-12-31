@@ -1,0 +1,11 @@
+---
+import { Code } from 'astro:components';
+import { dark, light } from '~/lib/code-theme.mjs';
+interface Props {
+  code: string;
+  lang: 'rust' | 'js' | 'toml' | 'bash';
+}
+const { code, lang } = Astro.props;
+---
+
+<div class="code" translate="no"><Code {code} {lang} themes={{ light, dark } as never} defaultColor={false} /></div>

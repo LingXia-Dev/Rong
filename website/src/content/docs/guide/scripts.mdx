@@ -1,0 +1,81 @@
+---
+title: Write and run scripts
+description: Use the rong command, read arguments, bundle a project, get types in your editor and start faster.
+---
+
+import Excerpt from '~/components/docs/Excerpt.astro';
+
+The `rong` command runs JavaScript with every [module](../../modules/) installed. Use it to try things out, or for scripts of your own.
+
+```bash
+cargo install rong_cli
+rong hello.js Ada
+```
+
+```js
+// hello.js
+const [name = "world"] = Rong.args;
+console.log(`Hello, ${name}!`);
+
+await Rong.write("greeting.txt", `Hello, ${name}!`);
+```
+
+`Rong.args` holds what you type after the file name. You can use `await` at the top of a script.
+
+Without a file, `rong` lets you type JavaScript line by line. `.help` shows what else it can do, and `_` is the last result.
+
+## What a script can use
+
+- What browsers have too, by the same names: `fetch`, `URL`, `setTimeout`, `crypto`, streams, workers and more.
+- What only Rong has, under `Rong`: files, other programs, SQLite, Redis, S3 and compression.
+
+This program starts another one and reads its output:
+
+<Excerpt file="docs/api/command.md" block="const result = await Rong.$" lang="js" />
+
+## Use packages
+
+Rong runs one plain script. It has no `import`, no `require` and no `node_modules`, so bundle a project into a single file first. With esbuild, for example:
+
+```bash
+npx esbuild main.js --bundle --format=iife --outfile=app.js
+rong app.js
+```
+
+A package that needs Node's own modules, such as `node:fs`, will not work.
+
+## Types in your editor
+
+```bash
+npm install --save-dev @rongjs/rong
+```
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM"],
+    "types": ["@rongjs/rong"]
+  }
+}
+```
+
+There is nothing to import: everything is global. The package has types only.
+
+## Start faster with bytecode
+
+Compile a script once, and the engine can skip reading the source:
+
+```bash
+rong compile app.js app.rong
+rong app.rong
+```
+
+A `.rong` file runs only in the engine that made it, so keep the JavaScript as well. The JavaScriptCore of macOS and iOS cannot make or run these files. From Rust, use `ctx.compile_to_bytecode(…)`.
+
+## Use another engine
+
+The command uses QuickJS. To install it with JavaScriptCore:
+
+```bash
+cargo install rong_cli --no-default-features --features jscore,tls-aws-lc
+```

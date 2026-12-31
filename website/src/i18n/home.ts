@@ -1,333 +1,167 @@
-import type { Locale } from "./ui";
+import { JSC_PREBUILT, MODULE_NEEDS } from '~/lib/repo.mjs';
+import type { Lang } from '~/lib/url';
 
-// All translatable copy for the landing page. Code samples stay in
-// Home.astro — they are shared verbatim across locales.
+// Text of the landing page. A “|” in a heading is a place where Chinese may break the line; `code` is code.
+const count = MODULE_NEEDS.size;
+const x64 = JSC_PREBUILT.filter((t) => /linux|windows/.test(t)).every((t) => t.startsWith('x86_64')) ? ' (x86-64)' : '';
 
-type Feature = { icon: string; title: string; body: string };
-type Engine = { name: string; tag: string; body: string; accent: string };
-
-const FEATURE_ICONS = [
-  "M4 7h16M4 12h16M4 17h10",
-  "M12 2l3 3-3 3-3-3 3-3zM12 16l3 3-3 3-3-3 3-3zM2 12l3-3 3 3-3 3-3-3zM16 12l3-3 3 3-3 3-3-3z",
-  "M13 2L3 14h7l-1 8 10-12h-7l1-8z",
-  "M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z",
-  "M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12M12 9v3l2 2",
-  "M12 5v14M5 12h14",
-];
-
-const ENGINE_ACCENTS = ["var(--jade)", "var(--celadon)", "var(--gold)"];
-
-export interface HomeStrings {
+const en = {
+  title: 'Rong: run JavaScript inside your Rust program',
+  description: 'A Rust library with one API over QuickJS, JavaScriptCore and HarmonyOS’s JSVM. Call Rust from scripts, set deadlines, and choose what scripts may use.',
+  nav: { skip: 'Skip to content', home: 'Rong home', main: 'Main', engines: 'Engines', rust: 'Rust in scripts', limits: 'Deadlines', modules: 'Modules', docs: 'Docs', menu: 'Menu', toDark: 'Use the dark theme', toLight: 'Use the light theme', other: '中文', github: 'Rong on GitHub' },
   hero: {
-    badge: string;
-    title1: string;
-    title2: string;
-    subHtml: string;
-    getStarted: string;
-    viewOnGitHub: string;
-    enginesLabel: string;
-    copyInstall: string;
-  };
-  stats: [string, string][];
-  featuresHead: { eyebrow: string; title: string; body: string };
-  features: Feature[];
-  enginesHead: { eyebrow: string; title: string; body: string };
-  engines: Engine[];
-  archHead: { eyebrow: string; title: string; body: string };
-  arch: { core: string; services: string[]; modulesTitle: string };
-  startHead: { eyebrow: string; title: string; body: string; tabsLabel: string };
-  codeTabs: string[];
-  modulesHead: { eyebrow: string; title: string; body: string };
-  ecoHead: { eyebrow: string; title: string; body: string };
-  eco: { crate: string; test: string; types: string; skill: string; cli: string };
-  skillsHead: { eyebrow: string; title: string; bodyHtml: string };
-  skills: {
-    runtimeEmbedder: string;
-    runtimeDev: string;
-    moduleAuthor: string;
-    noteHtml: string;
-    copyInstall: string;
-  };
-  cta: { title: string; body: string; start: string; moduleGuide: string };
-}
-
-export const HOME: Record<Locale, HomeStrings> = {
-  en: {
-    hero: {
-      badge: "See what's new",
-      title1: "One JavaScript API.",
-      title2: "Every engine, in Rust.",
-      subHtml:
-        "<strong>Rong</strong> (融) is a JavaScript runtime for Rust with a unified API over QuickJS, JavaScriptCore, and JSVM — built for embedding, Rust-driven JS APIs, and long-lived worker runtimes.",
-      getStarted: "Get started",
-      viewOnGitHub: "View on GitHub",
-      enginesLabel: "Supported engines",
-      copyInstall: "Copy install command",
-    },
-    stats: [
-      ["3", "JavaScript engines"],
-      ["21", "built-in modules"],
-      ["1.95+", "Rust toolchain (2024 edition)"],
-      ["MIT / Apache-2.0", "dual licensed"],
-    ],
-    featuresHead: {
-      eyebrow: "Why Rong",
-      title: "Fusion, harmony, and flow — by design.",
-      body: "In Chinese, 融 means to merge and harmonize. Rong fuses JavaScript engines with Rust native code, unifying diverse runtimes under a single, elegant API.",
-    },
-    features: [
-      {
-        icon: FEATURE_ICONS[0],
-        title: "Unified API",
-        body: "Write once, run anywhere. The same Rust code drives QuickJS, JavaScriptCore, and JSVM — engines are selected at build time, with no engine-specific branches in your code.",
-      },
-      {
-        icon: FEATURE_ICONS[1],
-        title: "Declarative class bindings",
-        body: "Expose Rust structs to JavaScript with #[js_class] and #[js_method] — constructors, getters, setters, and static methods, all type-checked by Rust.",
-      },
-      {
-        icon: FEATURE_ICONS[2],
-        title: "Async / await",
-        body: "First-class Promise and async iterator integration so JavaScript and Rust futures interleave naturally across the engine boundary.",
-      },
-      {
-        icon: FEATURE_ICONS[3],
-        title: "Worker pools",
-        body: "Choose your execution model explicitly: shared() workers for stateless work, pinned() workers for keyed state that must live on the same long-lived runtime.",
-      },
-      {
-        icon: FEATURE_ICONS[4],
-        title: "Bounded execution",
-        body: "Apply task deadlines across queueing and execution, interrupt non-yielding JavaScript where the engine supports it, and reuse workers safely after timeout.",
-      },
-      {
-        icon: FEATURE_ICONS[5],
-        title: "TypeScript & tooling",
-        body: "Type definitions ship as @rongjs/rong on npm, and @rongjs/rong-skill packages an installable agent skill with generated API references.",
-      },
-    ],
-    enginesHead: {
-      eyebrow: "Multi-engine support",
-      title: "Three engines, one codebase.",
-      body: "Engines are mutually exclusive and chosen at build time — if multiple engines are enabled, the build fails fast. The library ships no default; downstream crates select an engine and TLS backend explicitly.",
-    },
-    engines: [
-      {
-        name: "QuickJS",
-        tag: "Default · Desktop",
-        body: "Lightweight and fast. The default engine for the Rong CLI on desktop hosts, paired with the aws-lc TLS backend.",
-        accent: ENGINE_ACCENTS[0],
-      },
-      {
-        name: "JavaScriptCore",
-        tag: "Apple system + source builds",
-        body: "Links the system JavaScriptCore.framework on macOS and iOS, or uses pinned source-built WebKit/JSCOnly artifacts on supported targets. Windows source artifacts are currently unavailable.",
-        accent: ENGINE_ACCENTS[1],
-      },
-      {
-        name: "JSVM",
-        tag: "HarmonyOS / OpenHarmony",
-        body: "The HarmonyOS JavaScript engine, for aarch64 OpenHarmony targets with the ring TLS backend.",
-        accent: ENGINE_ACCENTS[2],
-      },
-    ],
-    archHead: {
-      eyebrow: "Architecture",
-      title: "A unified core over swappable engines.",
-      body: "The Rong core provides the unified API, type system, memory management, and async layer. Engines and built-in modules plug in beneath it.",
-    },
-    arch: {
-      core: "Rong Core",
-      services: ["Unified API", "Type System", "Memory Management", "Async / Await"],
-      modulesTitle: "Built-in Modules & Extensions",
-    },
-    startHead: {
-      eyebrow: "Quick start",
-      title: "From zero to evaluating JS in seconds.",
-      body: "Add the dependency, pick an engine, and run JavaScript from Rust — or expose Rust classes to JavaScript.",
-      tabsLabel: "Quick start examples",
-    },
-    codeTabs: ["Embed & eval", "Worker pool", "Class bindings", "Cargo.toml", "CLI"],
-    modulesHead: {
-      eyebrow: "Batteries included",
-      title: "Twenty-one built-in modules.",
-      body: "Common runtime tasks ship in the box — timers, HTTP, file system, storage, workers, Redis, SQLite, S3, and more. Click a module to read its API reference.",
-    },
-    ecoHead: {
-      eyebrow: "Ecosystem",
-      title: "Beyond the crate.",
-      body: "Rong ships to crates.io and npm, with focused packages for TypeScript, JavaScript testing, and AI agents.",
-    },
-    eco: {
-      crate:
-        "The runtime itself, plus per-module crates published in dependency order from a single release workflow.",
-      test:
-        "A zero-dependency test framework with sequential async cases, nested hooks, strict matchers, and structured reports across Rong engines.",
-      types:
-        "TypeScript type definitions for the Rong runtime, so JS authored for Rong gets full editor support.",
-      skill:
-        "An installable agent skill with self-contained docs and generated API references for AI coding agents.",
-      cli: "Local runtime execution and REPL workflows, with engine selection via Cargo features.",
-    },
-    skillsHead: {
-      eyebrow: "Agent skills",
-      title: "Teach your AI agent Rong.",
-      bodyHtml:
-        '<code class="inline-code">@rongjs/rong-skill</code> bundles three installable agent skills — self-contained <code class="inline-code">SKILL.md</code> documents with generated API references, for any agent runtime that supports file-based skills.',
-    },
-    skills: {
-      runtimeEmbedder:
-        "Build Rust hosts around Rong runtimes, choose module capabilities, supervise worker lifecycles, and apply cancellation, deadlines, and interruption correctly.",
-      runtimeDev:
-        'Write Rong JavaScript scripts, choose the right public APIs, adapt examples, run <code class="inline-code">rong_cli</code>, and compile bytecode.',
-      moduleAuthor:
-        "Write or edit Rust modules that expose Rong APIs, classes, functions, type conversions, and JavaScript errors.",
-      noteHtml:
-        'Use <code class="inline-code">--project</code> for a project-local install, or <code class="inline-code">--skill &lt;name&gt;</code> to install just one. The skills share their source with the module API docs on this site — one source of truth.',
-      copyInstall: "Copy skill install command",
-    },
-    cta: {
-      title: "Bring JavaScript into your Rust application.",
-      body: "Embed a runtime, expose Rust-driven APIs, and scale with worker pools — across every supported engine.",
-      start: "Start building",
-      moduleGuide: "Module guide",
-    },
+    h1: 'Run JavaScript inside your Rust program.',
+    lede: 'Rong is a library that gives a Rust program a JavaScript runtime. You write against one API. Underneath runs QuickJS, JavaScriptCore or HarmonyOS’s JSVM, as you choose for each platform.',
+    start: 'Get started', github: 'See the source', copy: 'Copy', copied: 'Copied',
+    release: 'What is new in {v}', rust: 'Rust', rustAfter: 'or later', license: 'MIT or Apache-2.0',
+    inRust: 'You write a type in Rust', inJs: 'A script uses it', back: 'Rust gets the result',
+    figure: 'A Rust type, a script that uses it, and the value that comes back',
   },
-  zh: {
-    hero: {
-      badge: "查看更新内容",
-      title1: "一套 JavaScript API。",
-      title2: "贯通所有引擎，尽在 Rust。",
-      subHtml:
-        "<strong>Rong</strong>（融）是一个面向 Rust 的 JavaScript 运行时，以统一的 API 覆盖 QuickJS、JavaScriptCore 和 JSVM —— 专为嵌入式场景、Rust 驱动的 JS API 以及长生命周期的 worker 运行时而设计。",
-      getStarted: "快速开始",
-      viewOnGitHub: "在 GitHub 上查看",
-      enginesLabel: "支持的引擎",
-      copyInstall: "复制安装命令",
-    },
-    stats: [
-      ["3", "种 JavaScript 引擎"],
-      ["21", "个内置模块"],
-      ["1.95+", "Rust 工具链（2024 edition）"],
-      ["MIT / Apache-2.0", "双重许可"],
+  engines: {
+    h2: 'One API. An engine for every platform.',
+    lede: 'You name the engine in `Cargo.toml`. The Rust code you write stays the same.',
+    caption: 'Which engine runs on which platform',
+    engine: 'Engine',
+    everywhere: 'Compiled into your program', system: 'Part of the system', prebuilt: `Downloaded by the build${x64}`, own: 'From your own build', jsvm: 'Part of the system', none: 'Not available',
+    list: [
+      { name: 'QuickJS', feature: 'quickjs', text: 'Small, and the same on every platform. You can add a JIT compiler to it, except on iOS.' },
+      { name: 'JavaScriptCore', feature: 'jscore', text: 'WebKit’s engine. macOS and iOS already have it, so an app for them carries no engine of its own.' },
+      { name: 'JSVM', feature: 'jsvm', text: 'The V8 that HarmonyOS offers to native code.' },
     ],
-    featuresHead: {
-      eyebrow: "为什么选择 Rong",
-      title: "融合、和谐、流动 —— 源于设计。",
-      body: "「融」意为交融与和谐。Rong 将 JavaScript 引擎与 Rust 原生代码融为一体，以单一而优雅的 API 统一各式运行时。",
-    },
-    features: [
-      {
-        icon: FEATURE_ICONS[0],
-        title: "统一 API",
-        body: "一次编写，到处运行。同一份 Rust 代码即可驱动 QuickJS、JavaScriptCore 和 JSVM —— 引擎在构建时选定，代码中没有任何引擎相关的分支。",
-      },
-      {
-        icon: FEATURE_ICONS[1],
-        title: "声明式类绑定",
-        body: "使用 #[js_class] 和 #[js_method] 将 Rust 结构体暴露给 JavaScript —— 构造函数、getter、setter 与静态方法，全部经过 Rust 类型检查。",
-      },
-      {
-        icon: FEATURE_ICONS[2],
-        title: "Async / await",
-        body: "一流的 Promise 与异步迭代器集成，让 JavaScript 与 Rust 的 Future 跨越引擎边界自然交织。",
-      },
-      {
-        icon: FEATURE_ICONS[3],
-        title: "Worker 池",
-        body: "显式选择执行模型：shared() worker 处理无状态任务，pinned() worker 让按键关联的状态始终驻留在同一个长生命周期运行时上。",
-      },
-      {
-        icon: FEATURE_ICONS[4],
-        title: "有界执行",
-        body: "让任务截止时间覆盖排队与执行；在引擎支持时中断不让出执行权的 JavaScript，并在超时后安全复用 worker。",
-      },
-      {
-        icon: FEATURE_ICONS[5],
-        title: "TypeScript 与工具链",
-        body: "类型定义以 @rongjs/rong 发布到 npm；@rongjs/rong-skill 则打包了带生成式 API 参考的可安装智能体技能。",
-      },
+    both: 'One program can also run two engines side by side.', more: 'Choose an engine',
+  },
+  rust: {
+    h2: 'Your Rust functions become JavaScript functions.',
+    lede: 'Arguments and results are converted for you. A script that passes the wrong type gets an error that says what was expected.',
+    cap1: 'In Rust', cap2: 'In a script',
+    rowsLabel: 'What scripts see', from: 'Rust', becomes: 'JavaScript',
+    rows: [
+      ['async fn', 'a promise'],
+      ['Err(error)', 'a thrown error, with a `code`'],
+      ['Option<T>', 'the value, or `null`'],
+      ['Vec<T>', 'an array'],
+      ['#[js_class] struct', 'a class, made with `new`'],
+      ['JSFunc', 'a callback you can call'],
     ],
-    enginesHead: {
-      eyebrow: "多引擎支持",
-      title: "三个引擎，一套代码。",
-      body: "引擎彼此互斥，在构建时选定 —— 若同时启用多个引擎，构建会立即失败。库本身不预设默认引擎；由下游 crate 显式选择引擎与 TLS 后端。",
-    },
-    engines: [
-      {
-        name: "QuickJS",
-        tag: "默认 · 桌面端",
-        body: "轻量且快速。Rong CLI 在桌面主机上的默认引擎，搭配 aws-lc TLS 后端。",
-        accent: ENGINE_ACCENTS[0],
-      },
-      {
-        name: "JavaScriptCore",
-        tag: "Apple 系统 + 源码构建",
-        body: "在 macOS 和 iOS 上链接系统 JavaScriptCore.framework，或在受支持目标上使用固定版本、源码构建的 WebKit/JSCOnly 产物。Windows 源码产物目前不可用。",
-        accent: ENGINE_ACCENTS[1],
-      },
-      {
-        name: "JSVM",
-        tag: "HarmonyOS / OpenHarmony",
-        body: "HarmonyOS 的 JavaScript 引擎，面向 aarch64 OpenHarmony 目标，搭配 ring TLS 后端。",
-        accent: ENGINE_ACCENTS[2],
-      },
+    more: 'Call Rust from JavaScript',
+  },
+  limits: {
+    h2: 'A script that never ends does not hang your program.',
+    lede: 'Give a call a deadline. When it passes, you get a timeout error, the script is stopped, and its thread takes the next task.',
+    question: 'Can it stop a loop that never pauses?',
+    rows: [
+      ['QuickJS', 'Yes', ''],
+      ['JavaScriptCore from the build', 'Yes', ''],
+      ['JavaScriptCore of macOS and iOS', 'If you ask for it', 'The `jscore-interrupt` feature uses a private Apple API, which matters for the App Store.'],
+      ['JSVM', 'No', 'You still get the timeout error. The thread is busy until the script pauses.'],
     ],
-    archHead: {
-      eyebrow: "架构",
-      title: "统一内核，引擎可换。",
-      body: "Rong 内核提供统一 API、类型系统、内存管理与异步层，引擎和内置模块在其下方接入。",
-    },
-    arch: {
-      core: "Rong 内核",
-      services: ["统一 API", "类型系统", "内存管理", "Async / Await"],
-      modulesTitle: "内置模块与扩展",
-    },
-    startHead: {
-      eyebrow: "快速上手",
-      title: "从零到运行 JS，只需几秒。",
-      body: "添加依赖、选择引擎，即可在 Rust 中运行 JavaScript —— 或将 Rust 类暴露给 JavaScript。",
-      tabsLabel: "快速上手示例",
-    },
-    codeTabs: ["嵌入与求值", "Worker 池", "类绑定", "Cargo.toml", "CLI"],
-    modulesHead: {
-      eyebrow: "开箱即用",
-      title: "二十一个内置模块。",
-      body: "常见的运行时任务尽在其中 —— 定时器、HTTP、文件系统、存储、worker、Redis、SQLite、S3 等。点击模块即可阅读其 API 参考。",
-    },
-    ecoHead: {
-      eyebrow: "生态",
-      title: "不止于 crate。",
-      body: "Rong 同时发布到 crates.io 和 npm，并为 TypeScript、JavaScript 测试与 AI 智能体提供专用软件包。",
-    },
-    eco: {
-      crate: "运行时本体，以及由单一发布工作流按依赖顺序发布的各模块 crate。",
-      test: "零依赖测试框架，在所有 Rong 引擎上提供顺序异步用例、嵌套 hooks、严格 matchers 与结构化报告。",
-      types: "Rong 运行时的 TypeScript 类型定义，让面向 Rong 编写的 JS 获得完整的编辑器支持。",
-      skill: "可安装的智能体技能，内含自洽的文档与生成式 API 参考，服务 AI 编码智能体。",
-      cli: "本地运行时执行与 REPL 工作流，通过 Cargo features 选择引擎。",
-    },
-    skillsHead: {
-      eyebrow: "智能体技能",
-      title: "让你的 AI 智能体学会 Rong。",
-      bodyHtml:
-        '<code class="inline-code">@rongjs/rong-skill</code> 打包了三个可安装的智能体技能 —— 自洽的 <code class="inline-code">SKILL.md</code> 文档与生成式 API 参考，适用于任何支持文件式技能的智能体运行时。',
-    },
-    skills: {
-      runtimeEmbedder: "围绕 Rong runtime 构建 Rust host，选择模块能力，管理 worker 生命周期，并正确应用取消、截止时间与执行中断。",
-      runtimeDev:
-        '编写 Rong JavaScript 脚本、选择正确的公共 API、改编示例、运行 <code class="inline-code">rong_cli</code> 并编译字节码。',
-      moduleAuthor: "编写或修改 Rust 模块，暴露 Rong API、类、函数、类型转换及 JavaScript 错误。",
-      noteHtml:
-        '使用 <code class="inline-code">--project</code> 进行项目级安装，或用 <code class="inline-code">--skill &lt;name&gt;</code> 只安装其中一个。这些技能与本站的模块 API 文档同源 —— 单一事实来源。',
-      copyInstall: "复制技能安装命令",
-    },
-    cta: {
-      title: "把 JavaScript 带进你的 Rust 应用。",
-      body: "嵌入运行时、暴露 Rust 驱动的 API，并以 worker 池扩展 —— 覆盖所有受支持的引擎。",
-      start: "开始构建",
-      moduleGuide: "模块开发指南",
-    },
+    more: 'Set a deadline',
+  },
+  workers: {
+    h2: 'Spread scripts over threads.',
+    lede: 'A pool holds several runtimes, each on a thread of its own. You choose how work reaches them.',
+    worker: 'Thread',
+    shared: { title: 'Whichever is free', text: 'For scripts that keep nothing between calls.', alt: 'Shared pool: tasks for anna, ben and cara run on whichever of three threads is free.' },
+    pinned: { title: 'Always the same one for a key', text: 'For a user, a document or a session that keeps state.', alt: 'Pinned pool: every task for anna runs on thread 1, every task for ben on thread 2, every task for cara on thread 3.' },
+    more: 'Run scripts on several threads',
+  },
+  modules: {
+    h2: 'Scripts can use what you give them.',
+    lede: `A new context has the JavaScript language, but no files and no network. ${count} modules add such things, and you install the ones you want.`,
+    more: 'See every module',
+  },
+  cli: {
+    h2: 'Try it before you write any Rust.',
+    lede: 'The `rong` command runs a script with every module installed. Start it without a file and you can type JavaScript line by line.',
+    more: 'Write and run scripts',
+  },
+  foot: {
+    meaning: '融, róng: to melt, to merge.', text: 'JavaScript and Rust, made into one program.',
+    docs: 'Docs', project: 'Project', packages: 'Packages',
+    links: { start: 'Get started', modules: 'Modules', testing: 'Test JavaScript', source: 'Source', changelog: 'Changelog', contribute: 'Contribute', skills: 'Skills for coding agents', types: 'TypeScript types', crate: 'rong', api: 'Rust API' },
   },
 };
+
+const zh: typeof en = {
+  title: 'Rong：在 Rust 程序里运行 JavaScript',
+  description: '一个 Rust 库，用同一套 API 驱动 QuickJS、JavaScriptCore 和鸿蒙的 JSVM。脚本可以调用 Rust，运行可以限时，能用哪些功能由你决定。',
+  nav: { skip: '跳到正文', home: 'Rong 首页', main: '主导航', engines: '引擎', rust: '脚本调用 Rust', limits: '限时', modules: '模块', docs: '文档', menu: '菜单', toDark: '换成深色', toLight: '换成浅色', other: 'EN', github: 'GitHub 上的 Rong' },
+  hero: {
+    h1: '在 Rust 程序里|运行 JavaScript',
+    lede: 'Rong 是一个 Rust 库，给你的程序加上 JavaScript 运行时。代码只写一套 API，底下用 QuickJS、JavaScriptCore 还是鸿蒙的 JSVM，每个平台由你来选。',
+    start: '开始使用', github: '查看源码', copy: '复制', copied: '已复制',
+    release: '{v} 更新了什么', rust: 'Rust', rustAfter: '或更新版本', license: 'MIT 或 Apache-2.0 许可',
+    inRust: '用 Rust 写一个类型', inJs: '脚本拿来用', back: 'Rust 收到结果',
+    figure: '一个 Rust 类型、使用它的脚本，以及传回来的值',
+  },
+  engines: {
+    h2: '一套 API，|每个平台都有引擎可用',
+    lede: '用哪个引擎，写在 `Cargo.toml` 里。Rust 代码不用改。',
+    caption: '各平台上可用的引擎',
+    engine: '引擎',
+    everywhere: '编译进你的程序', system: '系统自带', prebuilt: `构建时自动下载${x64.replace(' (', '（').replace(')', '）')}`, own: '需要自己构建', jsvm: '系统自带', none: '不可用',
+    list: [
+      { name: 'QuickJS', feature: 'quickjs', text: '体积小，在每个平台上都一样。除 iOS 外，还可以加上 JIT 编译器。' },
+      { name: 'JavaScriptCore', feature: 'jscore', text: 'WebKit 的引擎。macOS 和 iOS 系统里已经有它，应用不必再带一个引擎。' },
+      { name: 'JSVM', feature: 'jsvm', text: '鸿蒙提供给原生代码的 V8。' },
+    ],
+    both: '同一个程序也可以同时运行两个引擎。', more: '选择引擎',
+  },
+  rust: {
+    h2: 'Rust 函数，|到了脚本里就是|JavaScript 函数',
+    lede: '参数和返回值自动转换。脚本传错了类型，会得到一个错误，说明这里应该是什么。',
+    cap1: 'Rust 里', cap2: '脚本里',
+    rowsLabel: '脚本看到的样子', from: 'Rust', becomes: 'JavaScript',
+    rows: [
+      ['async fn', '一个 Promise'],
+      ['Err(error)', '抛出的错误，带有 `code`'],
+      ['Option<T>', '值本身，或者 `null`'],
+      ['Vec<T>', '数组'],
+      ['#[js_class] struct', '一个类，用 `new` 创建'],
+      ['JSFunc', '可以回调的函数'],
+    ],
+    more: '从 JavaScript 调用 Rust',
+  },
+  limits: {
+    h2: '脚本停不下来，|程序也不会卡死',
+    lede: '给一次调用设一个期限。到了时间，你会收到超时错误，脚本被停下，所在的线程接着处理下一个任务。',
+    question: '遇到不停歇的死循环，能停下来吗？',
+    rows: [
+      ['QuickJS', '能', ''],
+      ['构建时下载的 JavaScriptCore', '能', ''],
+      ['macOS 和 iOS 自带的 JavaScriptCore', '需要打开', '`jscore-interrupt` 用到 Apple 的私有 API，上架 App Store 前要考虑。'],
+      ['JSVM', '不能', '你仍会按时收到超时错误，但线程要等脚本停顿时才空出来。'],
+    ],
+    more: '设置期限',
+  },
+  workers: {
+    h2: '让脚本分散到多个线程',
+    lede: '一个池里有多个运行时，各占一个线程。任务怎样分给它们，由你选择。',
+    worker: '线程',
+    shared: { title: '哪个空闲就用哪个', text: '适合两次调用之间不留状态的脚本。', alt: '共享池：anna、ben 和 cara 的任务在三个线程里哪个空闲就用哪个。' },
+    pinned: { title: '同一个键总在同一个线程', text: '适合要保留状态的用户、文档或会话。', alt: '固定池：anna 的任务都在线程 1，ben 的都在线程 2，cara 的都在线程 3。' },
+    more: '在多个线程上运行脚本',
+  },
+  modules: {
+    h2: '脚本能用什么，|由你来给',
+    lede: `新建的上下文里只有 JavaScript 语言本身，不能读文件，也不能联网。这些能力由 ${count} 个模块提供，需要哪个就装哪个。`,
+    more: '查看全部模块',
+  },
+  cli: {
+    h2: '还没写 Rust，|也可以先试试',
+    lede: '`rong` 命令会装好所有模块再运行脚本。不带文件启动，就可以一行一行地输入 JavaScript。',
+    more: '编写和运行脚本',
+  },
+  foot: {
+    meaning: '融：融化，融合。', text: '把 JavaScript 和 Rust 融成一个程序。',
+    docs: '文档', project: '项目', packages: '软件包',
+    links: { start: '开始使用', modules: '模块', testing: '测试 JavaScript', source: '源码', changelog: '更新日志', contribute: '参与贡献', skills: '给编程智能体的技能', types: 'TypeScript 类型', crate: 'rong', api: 'Rust API' },
+  },
+};
+
+export const HOME: Record<Lang, typeof en> = { en, zh };
+export type Home = typeof en;
+
+const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+/** `code` as code, and “|” as a place to break. */
+export const rich = (s: string) => escape(s).replace(/`([^`]+)`/g, '<code translate="no">$1</code>').replace(/\|/g, '<wbr>');

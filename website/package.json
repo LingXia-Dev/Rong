@@ -3,13 +3,27 @@
   "type": "module",
   "version": "0.1.0",
   "private": true,
+  "description": "The website of Rong, the JavaScript runtime for Rust programs",
   "scripts": {
-    "dev": "astro dev",
-    "build": "astro build",
+    "gen": "node scripts/gen-docs.mjs",
+    "dev": "npm run gen && astro dev",
+    "build": "npm run gen && astro build",
     "preview": "astro preview",
     "astro": "astro"
   },
+  "engines": {
+    "node": ">=22.12"
+  },
   "dependencies": {
-    "astro": "^5.6.0"
+    "@astrojs/starlight": "^0.43.4",
+    "@fontsource-variable/archivo": "^6.0.2",
+    "@fontsource/ibm-plex-mono": "^6.0.2",
+    "astro": "^7.5.5",
+    "sharp": "^0.35.6"
+  },
+  "overrides": {
+    "css-select": "^7.0.0",
+    "css-what": "^8.1.0",
+    "postcss-selector-parser": "^7.1.8"
   }
 }

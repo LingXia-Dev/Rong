@@ -1,0 +1,95 @@
+---
+title: 让脚本调用 Rust 函数
+description: 注册 Rust 函数，转换参数和返回值，报告错误，以及回调 JavaScript。
+---
+
+import Excerpt from '~/components/docs/Excerpt.astro';
+
+Rust 函数注册之后，脚本就能调用。参数和返回值由 Rong 转换。
+
+```rust
+use rong::*;
+
+fn greet(name: String) -> String {
+    format!("Hello, {name}!")
+}
+
+fn main() -> JSResult<()> {
+    let rt = RongJS::runtime();
+    let ctx = rt.context();
+    ctx.global().set("greet", JSFunc::new(&ctx, greet)?)?;
+
+    let text: String = ctx.eval(Source::from_bytes("greet('Rust')"))?;
+    println!("{text}"); // Hello, Rust!
+    Ok(())
+}
+```
+
+`ctx.global()` 就是 `globalThis`。内置功能都在 `Rong` 对象下，想把你的函数也放进去，请改用 `ctx.host_namespace()`。
+
+## 类型怎样对应
+
+| Rust | JavaScript |
+|---|---|
+| `bool` | 布尔值 |
+| `i32`、`u32`、`f64` 等数字类型 | 数字 |
+| `String`、`&str` | 字符串 |
+| `Vec<T>` | 数组 |
+| `Option<T>` | 值本身，或者 `null` |
+| `SystemTime` | `Date` |
+| `()` | `undefined` |
+| `JSObject`、`JSArray`、`JSFunc`、`JSValue` | JavaScript 值本身 |
+
+传进 Rust 时，类型检查很严格。`i32` 参数不接受 `"5"`、`1.5` 和 `NaN`，脚本会得到一个 `TypeError`，说明这里应该是什么。想要 JavaScript 那种宽松的转换，请用 `Coerced<String>` 或 `Coerced<i32>`。
+
+## 可以省略的参数
+
+`Optional<T>` 是脚本可以不传的参数：
+
+<Excerpt file="tests/function.rs" from="let func = JSFunc::new(ctx, |a: i32, b: Optional<i32>|" to='        .name("add_optional")?;' />
+
+`Rest<T>` 接收剩下的所有参数。两者都在 `rong::function` 里。
+
+## 需要等待的函数
+
+`async` 函数返回 Promise，脚本用 `await` 等它：
+
+<Excerpt file="docs/skills/rong-module-author/references/functions.md" block="async fn read_file" />
+
+凡是要等待的事，例如读文件和联网，都用这种写法。不是 `async` 的函数在返回之前，会让整个运行时停在那里。
+
+## 出错的时候
+
+让函数返回 `JSResult<T>`。`Err` 会在脚本里抛出；如果是 `async` 函数，Promise 会被拒绝。脚本用 `code` 区分错误：
+
+```js
+try {
+  await readFile("notes.txt");
+} catch (error) {
+  error.code;    // "E_IO"
+  error.message; // "read failed: …"
+}
+```
+
+用 `.with_name("RangeError")` 指定 JavaScript 错误类型，用 `.with_data(…)` 附上细节，脚本从 `error.data` 读取。[全部错误码](https://github.com/LingXia-Dev/Rong/blob/master/docs/internals/error_handling.md#error-code-reference)见错误处理指南（英文）。
+
+## 接收和返回对象
+
+把对象写成结构体。`FromJSObject` 用来读取，`IntoJSObject` 用来生成：
+
+<Excerpt file="tests/macro.rs" from="#[derive(FromJSObject)]" to="}" />
+
+缺少 `age` 会被拒绝，错误是 `` `age` is required ``。缺少 `nickname` 得到 `None`，缺少 `status` 得到 `"active"`。
+
+## 调用脚本传来的函数
+
+接收一个 `JSFunc`，用元组传参数来调用它：
+
+<Excerpt file="src/host_functions.md" block="let visit = rong::JSFunc::new(" />
+
+你的函数还没返回，回调就可能再次调用它，所以函数不能直接修改捕获的变量。请把这类状态放进 `Cell` 或 `RefCell`，并在调用脚本之前结束借用。
+
+## 更多
+
+- [把 Rust 类型交给脚本](../classes/)，带上方法和属性
+- [编写模块](https://github.com/LingXia-Dev/Rong/blob/master/docs/internals/module_development.md)，让别人也能加进自己的程序（英文）

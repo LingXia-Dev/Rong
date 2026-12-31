@@ -1,9 +1,12 @@
 # build output
 dist/
-# dependencies
-node_modules/
 # generated types
 .astro/
+# published from docs/ and modules/ by scripts/gen-docs.mjs
+src/content/docs/modules/rong_*.md
+src/content/docs/guide/javascript-testing.md
+# dependencies
+node_modules/
 # logs / env
 *.log
 .env

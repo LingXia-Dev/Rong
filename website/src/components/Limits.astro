@@ -1,0 +1,84 @@
+---
+import Snippet from './Snippet.astro';
+import { rich, type Home } from '~/i18n/home';
+import { to, type Lang } from '~/lib/url';
+import { endless } from '~/samples';
+interface Props {
+  t: Home['limits'];
+  lang: Lang;
+}
+const { t, lang } = Astro.props;
+---
+
+<section id="deadlines" class="section">
+  <div class="wrap cols">
+    <div>
+      <h2 class="h2" set:html={rich(t.h2)} />
+      <p class="lede">{t.lede}</p>
+      <div class="panel"><Snippet code={endless} lang="rust" /></div>
+    </div>
+    <div class="ask">
+      <h3>{t.question}</h3>
+      <dl>
+        {t.rows.map(([engine, answer, why]) => (
+          <div>
+            <dt>{engine}</dt>
+            <dd><b>{answer}</b>{why && <span set:html={rich(why)} />}</dd>
+          </div>
+        ))}
+      </dl>
+      <a class="more" href={to(lang, '/guide/deadlines/')}>{t.more}</a>
+    </div>
+  </div>
+</section>
+
+<style>
+  .cols {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: clamp(2.5rem, 5vw, 5rem);
+    align-items: end;
+  }
+  .h2 {
+    max-width: 13em;
+  }
+  .panel {
+    margin-top: 2.5rem;
+  }
+  h3 {
+    font-size: 1.3rem;
+    line-height: 1.3;
+  }
+  dl {
+    margin-block: 1.25rem 1.75rem;
+  }
+  dl > div {
+    padding-block: 1rem;
+    border-top: 1px solid var(--line);
+  }
+  dt {
+    color: var(--ink-2);
+  }
+  dd b {
+    display: block;
+    font-size: 1.2rem;
+    font-weight: 700;
+    line-height: 1.4;
+  }
+  dd span {
+    display: block;
+    margin-top: 0.2rem;
+    font-size: 0.95rem;
+    line-height: 1.55;
+    color: var(--ink-2);
+  }
+  dd :global(code) {
+    font-size: 0.9em;
+    color: var(--ink);
+  }
+  @media (max-width: 60rem) {
+    .cols {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

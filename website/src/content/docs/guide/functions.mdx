@@ -1,0 +1,95 @@
+---
+title: Give scripts your Rust functions
+description: Register a Rust function, convert arguments and results, report errors and call back into JavaScript.
+---
+
+import Excerpt from '~/components/docs/Excerpt.astro';
+
+A script can call any Rust function you register. Rong converts the arguments, and the result, for you.
+
+```rust
+use rong::*;
+
+fn greet(name: String) -> String {
+    format!("Hello, {name}!")
+}
+
+fn main() -> JSResult<()> {
+    let rt = RongJS::runtime();
+    let ctx = rt.context();
+    ctx.global().set("greet", JSFunc::new(&ctx, greet)?)?;
+
+    let text: String = ctx.eval(Source::from_bytes("greet('Rust')"))?;
+    println!("{text}"); // Hello, Rust!
+    Ok(())
+}
+```
+
+`ctx.global()` is `globalThis`. To keep your functions under the `Rong` object, where the built-in ones live, use `ctx.host_namespace()` in its place.
+
+## What becomes what
+
+| Rust | JavaScript |
+|---|---|
+| `bool` | boolean |
+| `i32`, `u32`, `f64` and the other numbers | number |
+| `String`, `&str` | string |
+| `Vec<T>` | array |
+| `Option<T>` | the value, or `null` |
+| `SystemTime` | `Date` |
+| `()` | `undefined` |
+| `JSObject`, `JSArray`, `JSFunc`, `JSValue` | the JavaScript value itself |
+
+Going into Rust, the types are strict. An `i32` parameter refuses `"5"`, `1.5` and `NaN`, and the script gets a `TypeError` that says what was expected. Take `Coerced<String>` or `Coerced<i32>` where you want JavaScript's own loose conversion.
+
+## Optional arguments
+
+`Optional<T>` is an argument the script may leave out:
+
+<Excerpt file="tests/function.rs" from="let func = JSFunc::new(ctx, |a: i32, b: Optional<i32>|" to='        .name("add_optional")?;' />
+
+`Rest<T>` takes all the arguments that are left. Both are in `rong::function`.
+
+## Functions that take time
+
+An `async` function returns a promise, and scripts `await` it:
+
+<Excerpt file="docs/skills/rong-module-author/references/functions.md" block="async fn read_file" />
+
+Use one for anything that waits, such as files and the network. A function that is not `async` holds up the runtime until it returns.
+
+## When something goes wrong
+
+Return `JSResult<T>`. An `Err` is thrown in the script; from an `async` function, it rejects the promise. A script tells errors apart by `code`:
+
+```js
+try {
+  await readFile("notes.txt");
+} catch (error) {
+  error.code;    // "E_IO"
+  error.message; // "read failed: …"
+}
+```
+
+Give the error a JavaScript type with `.with_name("RangeError")`, and details for `error.data` with `.with_data(…)`. [All codes](https://github.com/LingXia-Dev/Rong/blob/master/docs/internals/error_handling.md#error-code-reference) are in the error handling guide.
+
+## Take and return objects
+
+Describe the object as a struct. `FromJSObject` reads one and `IntoJSObject` makes one:
+
+<Excerpt file="tests/macro.rs" from="#[derive(FromJSObject)]" to="}" />
+
+A missing `age` is refused with `` `age` is required ``. A missing `nickname` is `None`, and a missing `status` is `"active"`.
+
+## Call a function the script gives you
+
+Take a `JSFunc` and call it with a tuple of arguments:
+
+<Excerpt file="src/host_functions.md" block="let visit = rong::JSFunc::new(" />
+
+The callback may call your function again before it returns. That is why a function cannot change what it captures directly: keep such state in a `Cell` or a `RefCell`, and end the borrow before you call into the script.
+
+## More
+
+- [Give scripts your Rust types](../classes/), with methods and properties
+- [Write a module](https://github.com/LingXia-Dev/Rong/blob/master/docs/internals/module_development.md) that others can add to their programs

@@ -1,6 +1,6 @@
 # SQLite
 
-Embedded SQLite database with synchronous API. Uses WAL mode by default.
+Embedded SQLite database with a synchronous API. A database in a file uses WAL mode when it can.
 
 ## Quick Start
 
@@ -135,6 +135,7 @@ db.inTransaction; // true if inside a transaction
 | `boolean` | INTEGER (0 or 1) |
 | `number` (integer) | INTEGER |
 | `number` (float) | REAL |
+| `bigint` | INTEGER |
 | `string` | TEXT |
 | `ArrayBuffer` / `Uint8Array` | BLOB |
 
@@ -143,7 +144,7 @@ db.inTransaction; // true if inside a transaction
 | SQLite | JavaScript |
 |--------|------------|
 | NULL | `null` |
-| INTEGER | `number` |
+| INTEGER | `number`, or `bigint` beyond the safe integers |
 | REAL | `number` |
 | TEXT | `string` |
 | BLOB | `ArrayBuffer` |

@@ -1,0 +1,57 @@
+---
+title: 设置期限
+description: 停下运行太久的脚本，区分超时和其他错误，以及自己动手停下脚本。
+---
+
+脚本可能陷入死循环，也许是失误，也许是故意。给调用设一个期限，时间一到，你的程序就能继续。
+
+```rust
+use std::time::Duration;
+
+let result = rong
+    .call_with_timeout(Duration::from_secs(1), |runtime, _receiver| async move {
+        let ctx = runtime.context();
+        ctx.eval::<i32>(Source::from_bytes("while (true) {}"))
+    })
+    .await;
+
+match result {
+    Ok(value) => println!("{value}"),
+    Err(error) if error.is_timeout() => println!("took too long"),
+    Err(error) => println!("failed: {error}"),
+}
+```
+
+`rong` 是一个[运行时池](../threads/)。超时之后脚本已经停下，它的线程接着处理下一个任务。
+
+时间从调用那一刻算起，等待空闲线程的时间也包括在内。还在等待就超时的任务不会再启动，排在它前面的任务也不受影响。
+
+用 `spawn` 启动的任务，请用 `task.join_with_timeout(…)`。
+
+## 各个引擎能做到什么
+
+| 引擎 | 遇到不停歇的死循环 |
+|---|---|
+| QuickJS | 能停下 |
+| JavaScriptCore，下载的或自己用源码构建的 | 能停下 |
+| macOS 和 iOS 自带的 JavaScriptCore | 打开 `jscore-interrupt` 后能停下，它会用到 [Apple 的私有 API](../engines/#javascriptcore) |
+| JSVM | 停不下 |
+
+循环停不下来时，你仍会按时收到超时错误，但那个线程会一直被占用，所以池里要留有别的线程。会停顿的脚本，例如停在 `await` 上的，在所有引擎上都能停下。
+
+想在运行时查询，请用 `worker.interrupt_mode()`。`Preemptive` 能停下任何脚本，`Cooperative` 只能停下会停顿的脚本。
+
+## 自己停下脚本
+
+做一个“停止”按钮，或者有你自己的规则时，可以取得运行时或 worker 的中断句柄。它在任何线程上都能用：
+
+```rust
+let stop = worker.interrupt_handle();
+
+stop.interrupt(); // 停下正在运行的脚本，并拒绝新的脚本
+stop.clear();     // 重新允许运行脚本
+```
+
+被停下的调用会返回错误，它的 `is_interrupted()` 为真。`clear()` 之后，原来的脚本不会继续。脚本捕获不到中断，`try … catch` 不能让它接着运行。
+
+程序里有几个地方都可能停下脚本时，请用 `interrupt_scoped()`。每个请求在它的守卫被丢弃时结束，不影响其他请求。

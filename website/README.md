@@ -1,63 +1,42 @@
 # Rong website
 
-Marketing/landing site for **Rong (融)** — the JavaScript runtime for Rust.
-Built with [Astro](https://astro.build) and deployed as static files to GitHub Pages.
-
-## Module API pages
-
-`/modules/<crate>/` pages are generated **at build time** from the repo's
-existing markdown — no copies to maintain:
-
-- `../docs/api/<name>.md` — the public JS API references (same source that
-  `@rongjs/rong-skill` packages)
-- `../modules/<crate>/README.md` — fallback for modules without a `docs/api`
-  entry (currently only `rong_cron`)
-
-The wiring lives in [`src/content.config.ts`](./src/content.config.ts)
-(Astro content collections with glob loaders) and
-[`src/pages/modules/[slug].astro`](./src/pages/modules/). The module list
-itself is in [`src/data/modules.ts`](./src/data/modules.ts) — add a row there
-when a new module crate lands; everything else updates automatically on build.
-
-## Develop
+The site at <https://lingxia-dev.github.io/Rong/>: a landing page and the docs, in English at the root and in Chinese under `/zh/`. It is built with [Astro](https://astro.build) and [Starlight](https://starlight.astro.build).
 
 ```bash
-cd website
-npm install
-npm run dev      # http://localhost:4321/Rong
+npm ci
+npm run dev      # http://localhost:4321/Rong/
+npm run build    # the site in dist/
+npm run preview  # serve dist/
 ```
 
-## Build
+## Where things are
+
+| What | Where |
+|---|---|
+| Landing page text, both languages | `src/i18n/home.ts` |
+| Landing page sections | `src/components/` |
+| Guides | `src/content/docs/guide/` and `src/content/docs/zh/guide/` |
+| Module reference | the repository's `docs/api/*.md`, or the module's `README.md` |
+| JavaScript testing guide | `docs/guides/javascript-testing.md` |
+| Names and one-line descriptions of modules | `src/data/modules.mjs` |
+| Colors and fonts | `src/styles/fonts.css` |
+
+Change an English page and its Chinese one together. The module reference and the testing guide are in English only.
+
+## Nothing is copied by hand
+
+- `scripts/gen-docs.mjs` turns the repository's documents into pages. The pages are ignored by git: edit the documents.
+- `src/lib/repo.mjs` reads versions, the module list with its dependencies, and the JavaScriptCore downloads from the repository.
+- Code samples marked "From …" are cut out of tests, examples and documents by `Excerpt.astro`.
+
+The build stops with a message when one of these no longer matches, for example when a module has no description or the first line of an excerpt has changed. A new module needs an entry in `src/data/modules.mjs`.
+
+## Deploying
+
+`.github/workflows/deploy-website.yml` builds and publishes the site when a push to `master` changes `website/` or a file the site reads. It also runs after a product release, for the version number, and by hand. If the site reads a new file, add its path to the workflow.
+
+To build for another address, set both variables:
 
 ```bash
-npm run build    # outputs static site to ./dist
-npm run preview  # serve the production build locally
+SITE_URL=https://example.com BASE_PATH=/ npm run build
 ```
-
-## Deploy to GitHub Pages
-
-This site is configured for a **project Pages site** at
-`https://lingxia-dev.github.io/Rong` — note `base: '/Rong'` in
-[`astro.config.mjs`](./astro.config.mjs). Pages must be set to
-**Settings → Pages → Build and deployment → Source: GitHub Actions**.
-
-The repo-root workflow `.github/workflows/deploy-website.yml` builds and
-publishes automatically when:
-
-- a push to `master` touches `website/**`, `docs/api/**`, or
-  `modules/*/README.md` (module API pages are generated from those files)
-- the `Publish Packages` workflow completes a product release (it dispatches
-  this workflow so the version badge updates)
-- it is run manually via workflow dispatch
-
-## Release integration
-
-The hero version badge and the Cargo example version are resolved at build
-time by [`src/data/version.ts`](./src/data/version.ts): latest `vX.Y.Z` git
-tag first, `CHANGELOG.md` heading as fallback. Nothing to edit when releasing.
-
-### Deploying somewhere else?
-
-- **User/org site** (`<user>.github.io`) or **custom domain** → set `base: '/'`
-  in `astro.config.mjs` and update `site`.
-- The repo name in `base` must match exactly (case-sensitive) for asset URLs to resolve.

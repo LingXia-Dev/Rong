@@ -1,0 +1,52 @@
+---
+import Snippet from './Snippet.astro';
+import { rich, type Home } from '~/i18n/home';
+import { fence } from '~/lib/repo.mjs';
+import { to, type Lang } from '~/lib/url';
+interface Props {
+  t: Home['cli'];
+  lang: Lang;
+}
+const { t, lang } = Astro.props;
+const script = fence('docs/api/sqlite.md', 'const db = new Rong.SQLite("mydb.sqlite");\n\n').replace('// [{', '\n// [{').replace(/ *\n\/\/ \[/, '\n// [');
+---
+
+<section class="section">
+  <div class="wrap cols">
+    <div>
+      <h2 class="h2" set:html={rich(t.h2)} />
+      <p class="lede" set:html={rich(t.lede)} />
+      <div class="run"><Snippet code={'cargo install rong_cli\nrong users.js'} lang="bash" /></div>
+      <a class="more" href={to(lang, '/guide/scripts/')}>{t.more}</a>
+    </div>
+    <div class="panel"><p class="cap" translate="no">users.js</p><Snippet code={script} lang="js" /></div>
+  </div>
+</section>
+
+<style>
+  .section {
+    background: var(--raised);
+  }
+  .cols {
+    display: grid;
+    grid-template-columns: minmax(0, 0.62fr) minmax(0, 1fr);
+    gap: clamp(2.5rem, 4vw, 4rem);
+    align-items: center;
+  }
+  .panel {
+    background: var(--bg);
+  }
+  .run {
+    margin-block: 2rem 1.5rem;
+    padding-left: 1.25rem;
+    border-left: 4px solid var(--seal);
+  }
+  .run :global(pre) {
+    font-size: 1.05rem;
+  }
+  @media (max-width: 60rem) {
+    .cols {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+</style>

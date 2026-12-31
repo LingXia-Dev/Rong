@@ -12,7 +12,7 @@ description: >-
 
 # Embedding Rong in Rust
 
-Keep host policy explicit. Select one engine, choose the smallest module
+Keep host policy explicit. Select the engine, choose the smallest module
 surface, pick a placement model deliberately, and bound untrusted or potentially
 non-yielding execution.
 
@@ -34,7 +34,8 @@ non-yielding execution.
 
 ## Core Rules
 
-- Enable exactly one of `quickjs`, `jscore`, or `jsvm` in a host binary.
+- Enable one of `quickjs`, `jscore`, or `jsvm`. Add a second only when the host
+  runs both, and pin the primary one with a `primary-*` feature.
 - Keep a raw `JSRuntime` and its contexts on their owning thread. Use Rong
   workers for host-side cross-thread scheduling.
 - Use `shared()` for independent stateless tasks and `pinned::<K, S>()` for

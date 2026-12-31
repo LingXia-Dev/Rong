@@ -1,0 +1,69 @@
+---
+title: Choose what scripts can use
+description: Install the built-in modules a script needs, and leave the rest out.
+---
+
+import { Code } from '@astrojs/starlight/components';
+import { MODULES_VERSION, MODULE_NEEDS } from '~/lib/repo.mjs';
+
+A new context has the JavaScript language and nothing else: a script cannot read a file, reach the network or set a timer. The {MODULE_NEEDS.size} [built-in modules](../../modules/) add these, and you decide which ones a script gets.
+
+1. Compile the modules you may want into the program:
+
+   <Code lang="toml" title="Cargo.toml" code={`[dependencies]
+rong_modules = { version = "${MODULES_VERSION}", features = [
+  "quickjs", "tls-aws-lc",
+  "http", "console",
+] }`} />
+
+   The engine is the one you gave `rong`. The `tls-…` feature is for HTTPS, which `http` and `s3` need.
+
+2. Install them in a context:
+
+   ```rust
+   rong_modules::init(&ctx, ["http", "console"])?;
+   ```
+
+Here is the whole of it, for a script in a file:
+
+```rust
+use rong::{JSResult, Rong, RongJS, Source};
+
+#[tokio::main]
+async fn main() -> JSResult<()> {
+    let rong = Rong::<RongJS>::builder().shared().build()?;
+    rong.call(|runtime, _receiver| async move {
+        let ctx = runtime.context();
+        rong_modules::init(&ctx, ["http", "console"])?;
+        ctx.eval_async::<()>(Source::from_path(&ctx, "main.js").await?).await
+    })
+    .await
+}
+```
+
+It uses a [pool](../threads/) with one thread, which gives `fetch` and timers the event loop they need.
+
+## Different scripts, different modules
+
+The choice belongs to the context, so a script you trust and one you do not can live in the same program:
+
+```rust
+rong_modules::init(&trusted, ["fs", "http", "console"])?;
+rong_modules::init(&plugin, ["console"])?;
+```
+
+Some modules bring others with them: `http` includes `stream` and `url`, for example. The [overview](../../modules/) lists what comes along, and `rong_modules::resolve_modules(["http"])` returns the full list.
+
+`rong_modules::init_all(&ctx)` installs every module that was compiled in. Use it for your own scripts, not for someone else's.
+
+## Hand over a connection, not a password
+
+A Redis or S3 client can be made in Rust and given to the script ready to use. The script can work with it, but cannot see the address or the keys. You can also limit it to keys that start with a prefix of your choice. See [Redis](../../modules/rong_redis/#connection) and [S3](../../modules/rong_s3/#constructor).
+
+## Allow programs to start, on your terms
+
+`command` lets a script start any program. To decide each time, leave `command` out of the list and call `rong_command::init_with_authority` with your own check. When the check says no, running programs are stopped as well. See [Commands](../../modules/rong_command/#host-process-authority).
+
+## If a name is wrong
+
+A name that is unknown, or was not compiled in, is an error, and nothing is installed. Installing a module twice does nothing the second time.

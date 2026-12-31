@@ -166,8 +166,9 @@ for await (const chunk of response.body) {
 
 ```javascript
 const response = await fetch(sourceUrl);
-const writable = file.writer();
-await response.body.pipeTo(writable);
+const handle = await Rong.file("large-file").open({ write: true, create: true, truncate: true });
+await response.body.pipeTo(handle.writable);
+await handle.close();
 ```
 
 ---

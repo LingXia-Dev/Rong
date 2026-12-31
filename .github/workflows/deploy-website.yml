@@ -1,7 +1,8 @@
 name: "Deploy Website"
 
 # Builds the Astro site in ./website and publishes it to GitHub Pages.
-# Runs on website/API-doc changes pushed to master, and is dispatched by the
+# Runs when a push to master changes the site or a file the site reads,
+# and is dispatched by the
 # Publish Packages workflow after a product release so the site version badge
 # and module API docs stay current. Requires repo Settings → Pages →
 # "Build and deployment" → Source: GitHub Actions.
@@ -12,7 +13,20 @@ on:
     paths:
       - "website/**"
       - "docs/api/**"
+      - "docs/guides/**"
+      - "docs/skills/rong-module-author/references/functions.md"
       - "modules/*/README.md"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "Cargo.toml"
+      - "rong_modules/Cargo.toml"
+      - "rong_modules/src/lib.rs"
+      - "javascriptcore/sys/webkit-artifacts.tsv"
+      - "examples/src/point.rs"
+      - "src/host_functions.md"
+      - "tests/function.rs"
+      - "tests/macro.rs"
+      - "tests/multi_engine.rs"
       - ".github/workflows/deploy-website.yml"
   workflow_dispatch:
 

@@ -1,0 +1,13 @@
+---
+import Logo from '~/components/Logo.astro';
+const { siteTitleHref } = Astro.locals.starlightRoute;
+---
+
+<a href={siteTitleHref}><Logo size={30} /></a>
+
+<style>
+  a {
+    color: var(--sl-color-white);
+    text-decoration: none;
+  }
+</style>

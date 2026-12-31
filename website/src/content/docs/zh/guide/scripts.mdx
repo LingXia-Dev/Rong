@@ -1,0 +1,81 @@
+---
+title: 编写和运行脚本
+description: 使用 rong 命令，读取参数，打包项目，在编辑器里获得类型提示，以及加快启动。
+---
+
+import Excerpt from '~/components/docs/Excerpt.astro';
+
+`rong` 命令会装好所有[模块](../../modules/)，再运行 JavaScript。可以用它试一试，也可以用来跑自己的脚本。
+
+```bash
+cargo install rong_cli
+rong hello.js Ada
+```
+
+```js
+// hello.js
+const [name = "world"] = Rong.args;
+console.log(`Hello, ${name}!`);
+
+await Rong.write("greeting.txt", `Hello, ${name}!`);
+```
+
+文件名后面输入的内容在 `Rong.args` 里。脚本最外层可以直接用 `await`。
+
+不带文件启动 `rong`，就可以一行一行地输入 JavaScript。输入 `.help` 看它还能做什么，`_` 是上一次的结果。
+
+## 脚本能用什么
+
+- 浏览器里也有的，名字一样：`fetch`、`URL`、`setTimeout`、`crypto`、流、Worker 等。
+- Rong 独有的，都在 `Rong` 下：文件、其他程序、SQLite、Redis、S3 和压缩。
+
+下面的脚本启动另一个程序，读取它的输出：
+
+<Excerpt file="docs/api/command.md" block="const result = await Rong.$" lang="js" />
+
+## 使用 npm 包
+
+Rong 只运行一个普通脚本，没有 `import`、`require` 和 `node_modules`，所以要先把项目打包成一个文件。以 esbuild 为例：
+
+```bash
+npx esbuild main.js --bundle --format=iife --outfile=app.js
+rong app.js
+```
+
+依赖 Node 自带模块（如 `node:fs`）的包不能用。
+
+## 编辑器里的类型提示
+
+```bash
+npm install --save-dev @rongjs/rong
+```
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM"],
+    "types": ["@rongjs/rong"]
+  }
+}
+```
+
+不需要导入任何东西，所有功能都是全局的。这个包里只有类型。
+
+## 用字节码加快启动
+
+脚本编译一次之后，引擎就不用再解析源码：
+
+```bash
+rong compile app.js app.rong
+rong app.rong
+```
+
+`.rong` 文件只能在编译它的引擎里运行，所以请保留 JavaScript 源文件。macOS 和 iOS 自带的 JavaScriptCore 不能生成，也不能运行这种文件。在 Rust 里请用 `ctx.compile_to_bytecode(…)`。
+
+## 换一个引擎
+
+这个命令默认用 QuickJS。想装上使用 JavaScriptCore 的版本：
+
+```bash
+cargo install rong_cli --no-default-features --features jscore,tls-aws-lc
+```

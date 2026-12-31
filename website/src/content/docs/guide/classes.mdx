@@ -1,0 +1,65 @@
+---
+title: Give scripts your Rust types
+description: Turn a Rust struct into a JavaScript class with a constructor, methods and properties.
+---
+
+import Excerpt from '~/components/docs/Excerpt.astro';
+
+A Rust struct can be a class in JavaScript. Scripts make instances with `new`, call methods and read properties, and Rust keeps the data.
+
+<Excerpt file="examples/src/point.rs" from="#[js_class(clone)]" to="}" />
+
+<Excerpt file="examples/src/point.rs" from='#[js_class(rename = "Point2D")]' to="}" />
+
+Register it once in each context:
+
+```rust
+ctx.register_class::<Point>()?;
+```
+
+Then a script uses it like any other class:
+
+```js
+const p = new Point2D(10, 20).add(new Point2D(30, 40));
+p.moveBy(5, 5);
+p.x; // 45
+```
+
+To run the whole example, clone the repository and use `cargo run -p examples --example point`.
+
+## Mark what scripts may use
+
+Only what you mark is visible to scripts.
+
+| Write | Scripts get |
+|---|---|
+| `#[js_method(constructor)]` | `new Point2D(…)` |
+| `#[js_method]` with `&self` | a method |
+| `#[js_method]` with `&mut self` | a method that changes the object |
+| `#[js_method]` without `self` | a method on the class, as in `Point2D.origin()` |
+| `#[js_method(getter)]` | a property to read |
+| `#[js_method(setter, rename = "x")]` | the same property to write |
+
+Add `rename = "moveBy"` to give anything the name JavaScript would use. Add `enumerable` to a getter to have it show up in `Object.keys()`.
+
+Methods follow the rules of [functions](../functions/): they may be `async`, and `JSResult` reports errors. A constructor may fail too, if it returns `JSResult<Self>`.
+
+## Get the Rust value back
+
+`ctx.eval` can return your type, and a function can take it as a parameter. This makes a copy, so the struct is marked `#[js_class(clone)]`.
+
+```rust
+let point: Point = ctx.eval(Source::from_bytes("new Point2D(2, 3)"))?;
+```
+
+To look at the object without a copy, take a `JSObject` and call `object.borrow::<Point>()?`.
+
+## Keep the constructor to yourself
+
+If only Rust should make instances, register the class with `register_hidden_class`. Scripts then have no `Point2D` to call, and you hand out the objects:
+
+```rust
+ctx.register_hidden_class::<Point>()?;
+let class = Class::lookup::<Point>(&ctx)?;
+ctx.global().set("start", class.instance(Point { x: 1, y: 2 }))?;
+```

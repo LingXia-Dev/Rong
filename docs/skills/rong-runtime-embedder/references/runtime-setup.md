@@ -2,13 +2,13 @@
 
 Use this reference when configuring a Rust binary that embeds Rong directly.
 
-## Select one engine
+## Select the engine
 
-Disable default features and select exactly one engine in the host crate:
+`rong` has no default engine; name it in the host crate:
 
 ```toml
 [dependencies]
-rong = { version = "0.6", default-features = false, features = ["quickjs"] }
+rong = { version = "0.9", default-features = false, features = ["quickjs"] }
 ```
 
 Engine features:
@@ -31,8 +31,9 @@ Engine features:
 - `jsvm`: HarmonyOS/OpenHarmony JSVM; interruption is cooperative-only.
 
 Select `tls-aws-lc` for the usual desktop host or `tls-ring` for HarmonyOS when
-network-capable Rong services are compiled. Do not enable multiple engine or TLS
-backends accidentally through transitive feature sets.
+network-capable Rong services are compiled; enabling both does not compile.
+Engine features are additive: with several on, the root types and the modules use
+`jscore`, else `jsvm`, else `quickjs`, unless one `primary-*` feature pins it.
 
 ## Create a raw runtime
 
@@ -63,7 +64,7 @@ host, then initialize the smallest dependency-closed set:
 
 ```toml
 [dependencies]
-rong_modules = { version = "0.6", default-features = false, features = [
+rong_modules = { version = "0.9", default-features = false, features = [
   "quickjs",
   "console",
   "timer",
