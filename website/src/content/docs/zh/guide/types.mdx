@@ -1,0 +1,81 @@
+---
+title: Rust 与 JavaScript 类型对照
+description: 每种 Rust 类型对应哪种 JavaScript 值，Rust 接受脚本传来的什么值，以及值不合适时的错误。
+---
+
+import Excerpt from '~/components/docs/Excerpt.astro';
+
+函数的参数和返回值、类的方法和属性、对象的字段，以及 `ctx.eval` 的结果，都按这里的规则转换。
+
+## 基本类型
+
+| Rust | 传给 JavaScript 后 | 从 JavaScript 接受 |
+|---|---|---|
+| `bool` | 布尔值 | 布尔值 |
+| `i8`、`i16`、`i32`、`u8`、`u16`、`u32` | 数字 | 范围内的整数 |
+| `i64`、`u64`、`isize`、`usize` | 数字，超出 ±(2⁵³ − 1) 时是 `BigInt` | 安全整数，或者放得下的 `BigInt` |
+| `f64` | 数字 | 任何数字，包括 `NaN` |
+| `String` | 字符串 | 字符串 |
+| `&str` | 字符串 | – |
+| `()` | `undefined` | 任何值，会被忽略 |
+| `Option<T>` | 值；`None` 是 `null` | 值；`null` 和 `undefined` 都是 `None` |
+| `SystemTime` | `Date` | `Date` |
+
+## 列表、对象和类
+
+| Rust | JavaScript |
+|---|---|
+| `Vec<T>` | 数组，每一项都会转换 |
+| 带 `IntoJSObject` 或 `FromJSObject` 的结构体 | [普通对象](../functions/#接收和返回对象) |
+| 带 `#[js_class]` 的结构体 | [类的实例](../classes/) |
+| 带 `#[js_union]` 的枚举 | 几种类型中的一种 |
+| 带 `#[js_numeric_enum]` 的枚举 | 数字 |
+
+`#[js_union]` 会按顺序尝试，用第一个能接受这个值的成员。`#[js_numeric_enum]` 的每个成员都要写明对应的数字：
+
+<Excerpt file="tests/strict_args.rs" from="#[js_union]" to="}" />
+
+<Excerpt file="tests/strict_args.rs" from="#[js_numeric_enum]" to="}" />
+
+## 函数和 Promise
+
+| Rust | JavaScript |
+|---|---|
+| `async fn` | 返回 Promise 的函数 |
+| `JSResult<T>` | 值；`Err` 会抛出，或者让 Promise reject |
+| `JSFunc` | 函数 |
+| `Promise` | Promise，用 `promise.into_future::<T>().await` 等它完成 |
+
+## 二进制数据
+
+| Rust | JavaScript |
+|---|---|
+| `JSArrayBuffer` | `ArrayBuffer` |
+| `JSTypedArray<u8>` | `Uint8Array`；换成 `i16`、`f32` 等就是其他几种 |
+
+`Vec<u8>` 会变成由数字组成的普通数组。要传字节，请用它创建一个 `ArrayBuffer`，引擎允许时不会复制数据：
+
+```rust
+let buffer = JSArrayBuffer::from_bytes_owned(&ctx, bytes)?;
+```
+
+## 直接使用 JavaScript 的值
+
+`JSValue` 可以接收任何值，`JSObject`、`JSArray`、`JSDate`、`JSSymbol` 各接收一种。它们不会复制，你读取和修改的就是脚本里的那个对象。
+
+## 值不合适时
+
+Rong 不会四舍五入，不会截断，也不会猜。以 `i32` 参数为例：
+
+| 脚本传入 | 得到的错误 |
+|---|---|
+| `"5"` | `TypeError`：argument 1 must be an integer, got string |
+| `1.5` | `TypeError`：argument 1 must be an integer, got 1.5 |
+| `2 ** 31` | `RangeError`：argument 1 must be an integer from -2147483648 to 2147483647, got 2147483648 |
+
+想要 JavaScript 那种宽松的转换，可以用 `Coerced<String>`，它和 `String(value)` 一样，只是不接受 Symbol；或者用 `Coerced<i32>`，它会去掉小数部分，超出范围时回绕。
+
+## 不能自动转换的类型
+
+- `f32`：请用 `f64`。
+- `HashMap`：字段固定时用结构体；不固定时接收 `JSObject`，再用 `object.entries_as::<String, T>()?` 读取。

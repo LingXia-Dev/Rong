@@ -40,7 +40,7 @@ export default defineConfig({
       locales: { root: { label: 'English', lang: 'en' }, zh: { label: '简体中文', lang: 'zh-CN' } },
       editLink: { baseUrl: `${GITHUB}/edit/master/website/` },
       sidebar: [
-        group('Embed Rong', '嵌入 Rong', ['guide/getting-started', 'guide/engines', 'guide/functions', 'guide/classes', 'guide/modules']),
+        group('Embed Rong', '嵌入 Rong', ['guide/getting-started', 'guide/engines', 'guide/functions', 'guide/types', 'guide/classes', 'guide/modules']),
         group('Run it well', '稳定运行', ['guide/threads', 'guide/deadlines']),
         group('Write JavaScript', '编写 JavaScript', ['guide/scripts', { slug: 'guide/javascript-testing', label: 'Test JavaScript', translations: { 'zh-CN': '测试 JavaScript' } }]),
         group('Modules', '模块', [

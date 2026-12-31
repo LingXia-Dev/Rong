@@ -28,6 +28,7 @@ on:
       - "tests/function.rs"
       - "tests/macro.rs"
       - "tests/multi_engine.rs"
+      - "tests/strict_args.rs"
       - ".github/workflows/deploy-website.yml"
   workflow_dispatch:
 

@@ -27,7 +27,10 @@ const { t, lang } = Astro.props;
             {t.rows.map(([rust, js]) => <tr><th scope="row"><code translate="no">{rust}</code></th><td set:html={rich(js)} /></tr>)}
           </tbody>
         </table>
-        <a class="more" href={to(lang, '/guide/functions/')}>{t.more}</a>
+        <p class="links">
+          <a class="more" href={to(lang, '/guide/types/')}>{t.types}</a>
+          <a class="more" href={to(lang, '/guide/functions/')}>{t.more}</a>
+        </p>
       </div>
     </div>
   </div>
@@ -43,6 +46,11 @@ const { t, lang } = Astro.props;
     gap: clamp(2.5rem, 5vw, 5rem);
     margin-top: 3.25rem;
     align-items: start;
+  }
+  .links {
+    display: grid;
+    justify-items: start;
+    gap: 0.5rem;
   }
   .pair {
     display: grid;
