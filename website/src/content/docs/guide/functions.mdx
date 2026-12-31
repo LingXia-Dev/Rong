@@ -29,18 +29,9 @@ fn main() -> JSResult<()> {
 
 ## What becomes what
 
-| Rust | JavaScript |
-|---|---|
-| `bool` | boolean |
-| `i32`, `u32`, `f64` and the other numbers | number |
-| `String`, `&str` | string |
-| `Vec<T>` | array |
-| `Option<T>` | the value, or `null` |
-| `SystemTime` | `Date` |
-| `()` | `undefined` |
-| `JSObject`, `JSArray`, `JSFunc`, `JSValue` | the JavaScript value itself |
+Booleans, numbers, strings and `Vec<T>` become their JavaScript counterparts, `None` becomes `null`, and `()` becomes `undefined`. [The table of types](../types/) has them all.
 
-Going into Rust, the types are strict. An `i32` parameter refuses `"5"`, `1.5` and `NaN`, and the script gets a `TypeError` that says what was expected. Take `Coerced<String>` or `Coerced<i32>` where you want JavaScript's own loose conversion.
+Going into Rust, the types are strict. An `i32` parameter refuses `"5"`, `1.5` and `NaN`, and the script gets a `TypeError` that says what was expected.
 
 ## Optional arguments
 

@@ -43,7 +43,7 @@ const en = {
       ['#[js_class] struct', 'a class, made with `new`'],
       ['JSFunc', 'a callback you can call'],
     ],
-    more: 'Call Rust from JavaScript',
+    more: 'Call Rust from JavaScript', types: 'See every type',
   },
   limits: {
     h2: 'A script that never ends does not hang your program.',
@@ -120,7 +120,7 @@ const zh: typeof en = {
       ['#[js_class] struct', '一个类，用 `new` 创建'],
       ['JSFunc', '回调函数'],
     ],
-    more: '从 JavaScript 调用 Rust',
+    more: '从 JavaScript 调用 Rust', types: '查看类型对照表',
   },
   limits: {
     h2: '脚本陷入死循环，|程序也不会卡住',

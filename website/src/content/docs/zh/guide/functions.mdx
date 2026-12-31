@@ -29,18 +29,9 @@ fn main() -> JSResult<()> {
 
 ## 类型怎样对应
 
-| Rust | JavaScript |
-|---|---|
-| `bool` | 布尔值 |
-| `i32`、`u32`、`f64` 等数字类型 | 数字 |
-| `String`、`&str` | 字符串 |
-| `Vec<T>` | 数组 |
-| `Option<T>` | 值本身，或者 `null` |
-| `SystemTime` | `Date` |
-| `()` | `undefined` |
-| `JSObject`、`JSArray`、`JSFunc`、`JSValue` | JavaScript 值本身 |
+布尔值、数字、字符串和 `Vec<T>` 会变成 JavaScript 里对应的值，`None` 变成 `null`，`()` 变成 `undefined`。完整的对应关系见[类型对照表](../types/)。
 
-传进 Rust 时，类型检查很严格。`i32` 参数不接受 `"5"`、`1.5` 和 `NaN`，脚本会收到一个 `TypeError`，里面写明应该传什么。想要 JavaScript 那种宽松的转换，请用 `Coerced<String>` 或 `Coerced<i32>`。
+传进 Rust 时，类型检查很严格。`i32` 参数不接受 `"5"`、`1.5` 和 `NaN`，脚本会收到一个 `TypeError`，里面写明应该传什么。
 
 ## 可以省略的参数
 

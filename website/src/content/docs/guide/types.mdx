@@ -1,0 +1,81 @@
+---
+title: Rust and JavaScript types
+description: Which JavaScript value each Rust type becomes, what Rust accepts from a script, and the errors for a value that does not fit.
+---
+
+import Excerpt from '~/components/docs/Excerpt.astro';
+
+These conversions apply everywhere a value crosses over: arguments and results of functions, methods and properties of classes, fields of objects, and the result of `ctx.eval`.
+
+## Basic values
+
+| Rust | Becomes in JavaScript | Accepted from JavaScript |
+|---|---|---|
+| `bool` | boolean | a boolean |
+| `i8`, `i16`, `i32`, `u8`, `u16`, `u32` | number | a whole number in range |
+| `i64`, `u64`, `isize`, `usize` | number, or `BigInt` beyond ±(2⁵³ − 1) | a safe whole number, or a `BigInt` that fits |
+| `f64` | number | any number, `NaN` included |
+| `String` | string | a string |
+| `&str` | string | – |
+| `()` | `undefined` | anything, which is ignored |
+| `Option<T>` | the value, or `null` for `None` | the value; `null` and `undefined` are `None` |
+| `SystemTime` | `Date` | a `Date` |
+
+## Lists, objects and classes
+
+| Rust | JavaScript |
+|---|---|
+| `Vec<T>` | an array; every item is converted |
+| A struct with `IntoJSObject` or `FromJSObject` | [a plain object](../functions/#take-and-return-objects) |
+| A struct with `#[js_class]` | [an instance of a class](../classes/) |
+| An enum with `#[js_union]` | one of several types |
+| An enum with `#[js_numeric_enum]` | a number |
+
+With `#[js_union]`, a value becomes the first variant that accepts it. With `#[js_numeric_enum]`, every variant has a number of its own:
+
+<Excerpt file="tests/strict_args.rs" from="#[js_union]" to="}" />
+
+<Excerpt file="tests/strict_args.rs" from="#[js_numeric_enum]" to="}" />
+
+## Functions and promises
+
+| Rust | JavaScript |
+|---|---|
+| `async fn` | a function that returns a promise |
+| `JSResult<T>` | the value; `Err` is thrown, or rejects the promise |
+| `JSFunc` | a function |
+| `Promise` | a promise; `promise.into_future::<T>().await` waits for it |
+
+## Binary data
+
+| Rust | JavaScript |
+|---|---|
+| `JSArrayBuffer` | `ArrayBuffer` |
+| `JSTypedArray<u8>` | `Uint8Array`; `i16`, `f32` and so on give the other kinds |
+
+A `Vec<u8>` becomes an ordinary array of numbers. To hand over bytes, make a buffer from it, which avoids a copy where the engine allows:
+
+```rust
+let buffer = JSArrayBuffer::from_bytes_owned(&ctx, bytes)?;
+```
+
+## Keep the JavaScript value
+
+Take `JSValue` for any value, or `JSObject`, `JSArray`, `JSDate` or `JSSymbol` for one kind. Nothing is copied: you read and change the script's own object.
+
+## When a value does not fit
+
+Nothing is rounded, cut off or guessed. For an `i32` parameter:
+
+| The script passes | It gets |
+|---|---|
+| `"5"` | `TypeError`: argument 1 must be an integer, got string |
+| `1.5` | `TypeError`: argument 1 must be an integer, got 1.5 |
+| `2 ** 31` | `RangeError`: argument 1 must be an integer from -2147483648 to 2147483647, got 2147483648 |
+
+For JavaScript's own loose conversion, take `Coerced<String>`, which accepts what `String(value)` does except symbols, or `Coerced<i32>`, which cuts off the fraction and wraps around.
+
+## Types without a conversion
+
+- `f32`: use `f64`.
+- `HashMap`: use a struct when you know the fields. Otherwise take a `JSObject` and read it with `object.entries_as::<String, T>()?`.
