@@ -12,7 +12,7 @@ const platforms = ['macOS', 'iOS', 'Linux', 'Windows', 'Android', 'HarmonyOS'];
 // How each engine gets into a program, platform by platform: javascriptcore/sys/README.md, jsvm/README.md.
 const rows: { name: string; spans: [number, string, string][] }[] = [
   { name: 'QuickJS', spans: [[6, t.everywhere, 'full']] },
-  { name: 'JavaScriptCore', spans: [[2, t.system, 'full'], [2, t.prebuilt, 'full'], [1, t.own, 'part'], [1, t.none, 'no']] },
+  { name: 'JavaScriptCore', spans: [[2, t.system, 'full'], [2, t.prebuilt, 'full'], [2, t.none, 'no']] },
   { name: 'JSVM', spans: [[5, t.none, 'no'], [1, t.jsvm, 'full']] },
 ];
 const at = (row: (typeof rows)[number], platform: number) => {
@@ -59,7 +59,7 @@ const at = (row: (typeof rows)[number], platform: number) => {
         </li>
       ))}
     </ul>
-    <p class="after">{t.both} <a class="more" href={to(lang, '/guide/engines/')}>{t.more}</a></p>
+    <p class="after"><a class="more" href={to(lang, '/guide/engines/')}>{t.more}</a></p>
   </div>
 </section>
 
@@ -117,10 +117,6 @@ const at = (row: (typeof rows)[number], platform: number) => {
     color: var(--ink);
     box-shadow: inset 0 0 0 1.5px var(--seal);
   }
-  .part {
-    border: 1.5px dashed var(--ink-2);
-    color: var(--ink-2);
-  }
   .phone {
     display: none;
   }
@@ -149,9 +145,6 @@ const at = (row: (typeof rows)[number], platform: number) => {
   }
   .after {
     margin-top: 2.75rem;
-  }
-  .after .more {
-    margin-left: 0.6em;
   }
   @media (max-width: 56rem) {
     .map {
@@ -184,10 +177,6 @@ const at = (row: (typeof rows)[number], platform: number) => {
     .three {
       grid-template-columns: minmax(0, 1fr);
       margin-top: 2.5rem;
-    }
-    .after .more {
-      display: flex;
-      margin: 0.4rem 0 0;
     }
   }
 </style>

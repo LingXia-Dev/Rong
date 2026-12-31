@@ -56,7 +56,7 @@ rong::quickjs::jit::init(&ctx, Default::default())?;
 
 <ul>{JSC_PREBUILT.map((target) => <li><code>{target}</code></li>)}</ul>
 
-其他目标需要自己构建，再用 `RONG_JSC_ROOT` 指向它，[步骤在这里](https://github.com/LingXia-Dev/Rong/blob/master/javascriptcore/sys/README.md#building-an-artifact)。想在 Mac 上也用下载的版本，请打开 `jscore-source`。
+Android 请用 QuickJS。其他桌面平台需要自己构建，再用 `RONG_JSC_ROOT` 指向它，[步骤在这里](https://github.com/LingXia-Dev/Rong/blob/master/javascriptcore/sys/README.md#building-an-artifact)。想在 Mac 上也用下载的版本，请打开 `jscore-source`。
 
 :::caution[提交 App Store 之前]
 `jscore-interrupt` 和 `jscore-rejection` 会用到 Apple 的私有 API。不打开这两个 feature，就不会用到。
