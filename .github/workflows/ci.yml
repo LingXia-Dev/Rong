@@ -76,6 +76,8 @@ jobs:
               [ -n "$file" ] || continue
 
               case "$file" in
+                .github/workflows/deploy-website.yml)
+                  ;;
                 .github/workflows/*|.github/actions/*)
                   rust=true
                   npm=true
@@ -90,7 +92,7 @@ jobs:
               esac
 
               case "$file" in
-                docs/*|packages/*|scripts/bump_version.sh|scripts/publish_npm.sh|*.md|.gitignore|.gitattributes|.github/*)
+                docs/*|website/*|packages/*|scripts/bump_version.sh|scripts/publish_npm.sh|*.md|.gitignore|.gitattributes|.github/*)
                   ;;
                 *)
                   rust=true
