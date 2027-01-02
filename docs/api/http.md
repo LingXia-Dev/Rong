@@ -209,11 +209,12 @@ Leaving `for await` early (`break`, `return`, a throw) calls the iterator's
 ### Reconnect
 
 - Retried: a failed connection, a request timeout, a dropped or idle stream,
-  and a clean server close. With `reconnect.enabled: false` a clean close ends
-  iteration; the others throw.
+  and a clean server close. Once a stream has opened, also a name that resolves
+  to an address the host's network guard refuses. With `reconnect.enabled: false`
+  a clean close ends iteration; the others throw.
 - Never retried: a status other than 2xx, a 2xx that is not
-  `text/event-stream`, or a refusal by the host's network guard — thrown at
-  once. A `204` ends iteration.
+  `text/event-stream`, or any other refusal by the host's network guard — thrown
+  at once. A `204` ends iteration.
 - The delay starts at `baseDelayMs` and doubles up to `maxDelayMs`. A server
   `retry:` field sets the next delay (clamped to `maxDelayMs`) and is kept for
   later reconnects. The retry count resets once a stream opens; `maxRetries`
@@ -232,7 +233,7 @@ Thrown errors carry `code` and a stable `reason`:
 | `stream_failed` | `E_NETWORK` | An open stream broke (after the retries) |
 | `request_timeout` | `E_TIMEOUT` | No response head within `requestTimeoutMs` |
 | `idle_timeout` | `E_TIMEOUT` | No bytes within `idleTimeoutMs` |
-| `access_denied` | `E_PERMISSION_DENIED` | The host's network guard refused the URL or the address it resolves to |
+| `access_denied` | `E_PERMISSION_DENIED` | The host's network guard refused the URL, or the address it resolves to (after the retries, once a stream has opened) |
 
 For `http_status` and `content_type`, `error.data` is
 `{ status, statusText, headers, body, bodyTruncated }`: header names are

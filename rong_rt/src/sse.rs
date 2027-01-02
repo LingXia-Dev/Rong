@@ -36,7 +36,8 @@ type SseConnectionPartsWithOpen = (
 pub enum SseErrorKind {
     /// The request could not be built (bad method, header or URL).
     InvalidRequest,
-    /// The network access guard refused the request.
+    /// The network access guard refused the request. Retried only when a name that had led to
+    /// an open stream resolves to a refused address.
     AccessDenied,
     /// The server answered with a status other than 2xx. Never retried.
     HttpStatus,
@@ -159,8 +160,9 @@ impl SseDestination {
 
 /// Reconnect behavior for SSE connections.
 ///
-/// Only a failed connection or a dropped (or cleanly closed) stream is retried;
-/// a refused response never is. The first delay is `base_delay` (or the
+/// Only a failed connection, a dropped (or cleanly closed) stream and, once a
+/// stream has opened, a refused address are retried; a refused response never
+/// is. The first delay is `base_delay` (or the
 /// server's last `retry:` value), doubling up to `max_delay`; the retry count
 /// resets once a stream opens. Defaults: enabled, 1000 ms base, 30000 ms max,
 /// unlimited retries.
@@ -552,16 +554,15 @@ async fn run_sse_worker(
         let response = match sent {
             Ok(response) => response,
             Err(e) => {
-                // A refusal is the host's answer, like one before the request: never retried.
-                if e.kind() == HttpErrorKind::AccessDenied {
-                    let err = SseError::new(
+                // The URL was judged above, so this refuses an address. A name that led to an
+                // open stream may resolve badly for a while: that is retried.
+                let denied = e.kind() == HttpErrorKind::AccessDenied;
+                let err = if denied {
+                    SseError::new(
                         SseErrorKind::AccessDenied,
                         format!("sse request failed: {}", e),
-                    );
-                    fail(&mut opened_tx, &events_tx, err).await;
-                    return;
-                }
-                let err = if e.message() == client::REQUEST_TIMEOUT_ERROR {
+                    )
+                } else if e.message() == client::REQUEST_TIMEOUT_ERROR {
                     let timeout = options
                         .request_timeout
                         .unwrap_or(client::DEFAULT_REQUEST_TIMEOUT);
@@ -578,6 +579,11 @@ async fn run_sse_worker(
                         format!("sse request failed: {}", e),
                     )
                 };
+                let never_opened = opened_tx.is_some();
+                if denied && never_opened {
+                    fail(&mut opened_tx, &events_tx, err).await;
+                    return;
+                }
                 match retry.next_delay() {
                     Some(delay_ms) => {
                         if wait_reconnect_delay(&mut stop_rx, delay_ms).await {
