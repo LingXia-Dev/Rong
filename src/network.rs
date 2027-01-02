@@ -65,6 +65,10 @@ impl NetworkAccessGuard for NoNetwork {
 
 /// Set a custom network access guard for the current thread.
 ///
+/// Asked by `rong_http` 0.9.3, `rong_redis` 0.9.1, `rong_s3` 0.9.2 and `rong_worker` 0.9.1, or
+/// later. Older versions compile with this crate but do not ask it. `rong_modules` 0.9.2
+/// requires those whose features are enabled.
+///
 /// # Example
 /// ```rust
 /// use rong::JSResult;

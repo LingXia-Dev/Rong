@@ -6,6 +6,33 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.10] - 2027-01-02
+
+Rong 0.9.10 makes a host's network guard cover everything a script can connect
+with: the addresses a name resolves to, S3, Redis and workers. Hosts without a
+guard need no change. **A host with a guard must implement `worker_guard` to keep
+network access in its workers**, and `runtime_guard` to have `fetch`, `Rong.SSE`,
+S3 and Redis judge addresses. The S3 and Redis servers that scripts use must now
+pass the guard's `check_access`.
+
+### Package versions
+
+| Package | Version | Notes |
+|---|---|---|
+| `rong_rt` | 0.7.2 | The guard judges resolved addresses again; `resolve_guarded` |
+| `rong` | 0.9.1 | `rong::network`, with `runtime_guard` and `worker_guard` |
+| `rong_http` | 0.9.3 | `fetch` and `Rong.SSE` ask the runtime guard |
+| `rong_redis` | 0.9.1 | Asks the guard |
+| `rong_s3` | 0.9.2 | Asks the guard; a host-made client keeps its endpoint |
+| `rong_worker` | 0.9.1 | Workers run under `worker_guard` |
+| `rong_modules` | 0.9.2 | Requires the modules above |
+
+Every other package keeps its 0.9.9-release version. **Update all seven
+together**, as `cargo update` does: an older `rong_http`, `rong_redis`, `rong_s3`
+or `rong_worker` still compiles with `rong` 0.9.1, but does not ask the guard set
+through `rong::network`. `rong_modules` 0.9.2 requires those whose features are
+enabled.
+
 ### Added
 
 - `NetworkAccessGuard::runtime_guard`: the part of a host's policy that judges
@@ -21,6 +48,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 - Under a guard, workers have no network access until the guard's `worker_guard`
   or the worker initializer gives them some. They had all of it.
+- Under a `runtime_guard`, `Rong.SSE` and S3 requests do not use the process-wide
+  proxy.
 
 ### Fixed
 
@@ -36,9 +65,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - An address in a URL, such as `http://127.0.0.1/`, meets
   `check_resolved_address` too, and an IPv4 address mapped into IPv6 is judged
   as IPv4.
-- A refused address fails as `HttpErrorKind::AccessDenied` with the guard's
-  message, whatever error the guard returned. It ends an SSE connection instead
-  of being retried, and the network observer reports it as `Blocked`.
+- A request to a refused address fails as `HttpErrorKind::AccessDenied` with the
+  guard's message, whatever error the guard returned; downloads and uploads
+  report the message alone. It ends an SSE connection instead of being retried,
+  and the network observer reports it as `Blocked`.
 - `fetch` rejects with `E_PERMISSION_DENIED` when the guard refuses the request
   after it was sent off; it was a `TypeError` with `E_IO`.
 
