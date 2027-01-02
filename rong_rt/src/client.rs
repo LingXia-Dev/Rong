@@ -17,11 +17,12 @@ use std::io::Error;
 use std::net::SocketAddr;
 #[cfg(any(feature = "tls-aws-lc", feature = "tls-ring", test))]
 use std::sync::Mutex;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, Instant, timeout};
 use tower_service::Service;
 
+use crate::http::{HttpError, HttpErrorKind, NetworkAccessGuard, check_address};
 use crate::observer::Recorder;
 
 pub const DEFAULT_BLOCKING_BODY_LIMIT: usize = 512 * 1024;
@@ -235,15 +236,19 @@ where
     }
 }
 
-#[derive(Clone, Debug)]
+/// Holds its guard: connecting runs on the executor, outside the caller's scope.
+#[derive(Clone)]
 struct GuardedResolver {
     inner: GaiResolver,
+    guard: Option<Arc<dyn NetworkAccessGuard>>,
 }
 
-impl Default for GuardedResolver {
-    fn default() -> Self {
+#[cfg(any(feature = "tls-aws-lc", feature = "tls-ring", test))]
+impl GuardedResolver {
+    fn new(guard: Option<Arc<dyn NetworkAccessGuard>>) -> Self {
         Self {
             inner: GaiResolver::new(),
+            guard,
         }
     }
 }
@@ -262,7 +267,7 @@ impl Service<Name> for GuardedResolver {
 
     fn call(&mut self, name: Name) -> Self::Future {
         let host = name.as_str().to_string();
-        let guard = crate::http::current_network_access_guard();
+        let guard = self.guard.clone();
         #[cfg(feature = "network-observer")]
         let timings = crate::observer::current_connect_timings();
         #[cfg(feature = "network-observer")]
@@ -276,11 +281,9 @@ impl Service<Name> for GuardedResolver {
             }
             if let Some(guard) = guard {
                 for address in &addresses {
-                    guard
-                        .check_resolved_address(&host, address.ip())
-                        .map_err(|error| {
-                            std::io::Error::new(std::io::ErrorKind::PermissionDenied, error)
-                        })?;
+                    check_address(guard.as_ref(), &host, address.ip()).map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, error)
+                    })?;
                 }
             }
             Ok(addresses.into_iter())
@@ -349,9 +352,24 @@ fn chain(error: &dyn std::error::Error) -> String {
     message
 }
 
-fn fail(mut recorder: Recorder, message: String) -> String {
-    recorder.fail(&message);
-    message
+/// The guard's refusal of a resolved address, among the causes of a failed connect.
+fn access_denied<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a HttpError> {
+    if let Some(error) = error.downcast_ref::<HttpError>() {
+        return (error.kind() == HttpErrorKind::AccessDenied).then_some(error);
+    }
+    // An `io::Error`'s source skips the error it wraps.
+    match error
+        .downcast_ref::<std::io::Error>()
+        .and_then(|error| error.get_ref())
+    {
+        Some(wrapped) => access_denied(wrapped),
+        None => error.source().and_then(access_denied),
+    }
+}
+
+fn fail(mut recorder: Recorder, error: String) -> HttpError {
+    recorder.fail(&error);
+    error.into()
 }
 
 async fn forward_or_buffer_chunk(
@@ -466,12 +484,16 @@ fn tls_provider() -> rustls::crypto::CryptoProvider {
 }
 
 #[cfg(any(feature = "tls-aws-lc", feature = "tls-ring"))]
-fn build_client(proxy: Option<ProxyConfig>, connect_timeout: Option<Duration>) -> HttpClient {
+fn build_client(
+    proxy: Option<ProxyConfig>,
+    connect_timeout: Option<Duration>,
+    guard: Option<Arc<dyn NetworkAccessGuard>>,
+) -> HttpClient {
     let provider = tls_provider();
 
     let _ = provider.clone().install_default();
 
-    let mut connector = HttpConnector::new_with_resolver(GuardedResolver::default());
+    let mut connector = HttpConnector::new_with_resolver(GuardedResolver::new(guard));
     // Required when using wrap_connector and https URIs.
     connector.enforce_http(false);
     connector.set_connect_timeout(connect_timeout);
@@ -514,16 +536,15 @@ fn build_proxy(proxy_config: ProxyConfig) -> Proxy {
 
 #[cfg(any(feature = "tls-aws-lc", feature = "tls-ring"))]
 fn client(timeouts: RequestTimeouts) -> Result<HttpClient, String> {
-    let guarded = crate::http::current_network_access_guard().is_some();
-    let proxy = if guarded { None } else { current_proxy() };
     let connect_timeout = timeouts.connect_timeout;
 
     // A guarded request gets a fresh pool so it cannot reuse a connection
     // established outside the guard, and bypasses proxies whose resolver and
     // destination connection are outside this process's address policy.
-    if guarded {
-        return Ok(build_client(None, connect_timeout));
+    if let Some(guard) = crate::http::current_network_access_guard() {
+        return Ok(build_client(None, connect_timeout, Some(guard)));
     }
+    let proxy = current_proxy();
 
     if let Ok(slot) = client_cache().lock()
         && let Some(cached) = slot.as_ref()
@@ -533,7 +554,7 @@ fn client(timeouts: RequestTimeouts) -> Result<HttpClient, String> {
         return Ok(cached.client.clone());
     }
 
-    let built = build_client(proxy.clone(), connect_timeout);
+    let built = build_client(proxy.clone(), connect_timeout, None);
     if connect_timeout.is_some() {
         return Ok(built);
     }
@@ -577,7 +598,7 @@ pub async fn send_request_with_timeout(
     small_threshold: usize,
     abort_rx: Option<oneshot::Receiver<()>>,
     timeouts: RequestTimeouts,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, HttpError> {
     send_request_with_shared_abort(
         request,
         small_threshold,
@@ -594,7 +615,7 @@ pub async fn send_request_with_coalesce(
     abort_rx: Option<oneshot::Receiver<()>>,
     stream_coalesce_target: usize,
     timeouts: RequestTimeouts,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, HttpError> {
     send_request_with_shared_abort(
         request,
         small_threshold,
@@ -611,7 +632,7 @@ pub(crate) async fn send_request_with_shared_abort(
     abort_signal: Option<AbortSignal>,
     stream_coalesce_target: usize,
     timeouts: RequestTimeouts,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, HttpError> {
     let client = client(timeouts)?;
     let recorder = Recorder::start(&mut request);
     let join = crate::RongExecutor::global().spawn(async move {
@@ -639,7 +660,7 @@ async fn process_request(
     abort_signal: Option<AbortSignal>,
     timeouts: RequestTimeouts,
     mut recorder: Recorder,
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, HttpError> {
     let request_timeout = timeouts.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
     let unbounded_body = timeouts.unbounded_body;
     const READ_FRAME_TIMEOUT: Duration = Duration::from_secs(120);
@@ -656,11 +677,17 @@ async fn process_request(
     };
     let resp = match sent {
         Some(Ok(Ok(r))) => r,
-        Some(Ok(Err(e))) => return Err(fail(recorder, format!("request failed: {}", chain(&e)))),
+        Some(Ok(Err(e))) => {
+            let Some(denied) = access_denied(&e) else {
+                return Err(fail(recorder, format!("request failed: {}", chain(&e))));
+            };
+            recorder.block(denied.message());
+            return Err(denied.clone());
+        }
         Some(Err(_)) => return Err(fail(recorder, REQUEST_TIMEOUT_ERROR.to_string())),
         None => {
             recorder.abort();
-            return Err("aborted".to_string());
+            return Err("aborted".to_string().into());
         }
     };
     let (parts, mut body) = resp.into_parts();
@@ -709,7 +736,7 @@ async fn process_request(
                 Some(Err(_)) => return Err(fail(recorder, "read timeout".to_string())),
                 None => {
                     recorder.abort();
-                    return Err("aborted".to_string());
+                    return Err("aborted".to_string().into());
                 }
             }
         }
@@ -956,16 +983,33 @@ mod tests {
 
     #[tokio::test]
     async fn guarded_resolver_checks_addresses_used_for_connect() {
-        let result =
-            crate::http::scope_network_access_guard(std::sync::Arc::new(RejectLoopback), async {
-                let mut resolver = GuardedResolver::default();
-                resolver.call("localhost".parse().unwrap()).await
-            })
-            .await;
-
-        let error = result.expect_err("loopback resolution must be blocked");
+        let mut resolver = GuardedResolver::new(Some(Arc::new(RejectLoopback)));
+        let error = resolver
+            .call("localhost".parse().unwrap())
+            .await
+            .expect_err("loopback resolution must be blocked");
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("loopback blocked"));
+
+        let mut resolver = GuardedResolver::new(None);
+        let addresses = resolver.call("localhost".parse().unwrap()).await;
+        assert!(addresses.expect("unguarded").next().is_some());
+    }
+
+    #[test]
+    fn a_refusal_is_found_however_the_connectors_wrap_it() {
+        use std::io::{Error, ErrorKind};
+        let denied = || Error::new(ErrorKind::PermissionDenied, HttpError::access_denied("no"));
+        for error in [denied(), Error::other(denied())] {
+            assert_eq!(access_denied(&error).expect("refusal").message(), "no");
+        }
+        // The system's own refusal, and a transport failure, are not the guard's.
+        for error in [
+            Error::from(ErrorKind::PermissionDenied),
+            Error::other(HttpError::from("broken".to_string())),
+        ] {
+            assert!(access_denied(&error).is_none());
+        }
     }
 
     #[test]

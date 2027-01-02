@@ -878,6 +878,54 @@ impl crate::http::NetworkAccessGuard for DenyAll {
     }
 }
 
+struct DenyLoopback;
+
+impl crate::http::NetworkAccessGuard for DenyLoopback {
+    fn check_access(&self, _uri: &Uri) -> Result<(), crate::http::HttpError> {
+        Ok(())
+    }
+
+    fn check_resolved_address(
+        &self,
+        _host: &str,
+        address: std::net::IpAddr,
+    ) -> Result<(), crate::http::HttpError> {
+        assert!(address.is_loopback());
+        Err(crate::http::HttpError::access_denied("denied by address"))
+    }
+}
+
+/// Found while connecting, after the request was reported as started.
+#[test]
+fn a_denied_address_reports_blocked() {
+    let installed = Installed::new();
+    run(async {
+        let addr = spawn_server().await;
+        scope_network_owner(owner("blocked-address"), async {
+            let err = send(
+                get_request(&format!("http://localhost:{}/small", addr.port())),
+                RequestOptions::new().with_network_access_guard(Arc::new(DenyLoopback)),
+            )
+            .await
+            .err()
+            .expect("guard must deny");
+            assert_eq!(err.kind(), crate::http::HttpErrorKind::AccessDenied);
+        })
+        .await;
+
+        let traces = installed
+            .recording
+            .ended(1, |r| r.for_owner("blocked-address"))
+            .await;
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].order, ["start", "end"]);
+        assert_eq!(
+            traces[0].end.as_ref().unwrap().outcome,
+            NetworkOutcome::Blocked("denied by address".to_string())
+        );
+    });
+}
+
 #[test]
 fn guard_denied_requests_report_blocked() {
     let installed = Installed::new();

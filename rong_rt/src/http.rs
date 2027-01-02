@@ -89,12 +89,15 @@ impl std::error::Error for HttpError {}
 /// Per-request network access policy.
 ///
 /// The runtime owns only the hook point. Embedders define the actual policy,
-/// such as an app-specific domain allowlist.
+/// such as an app-specific domain allowlist. A refusal from either check is
+/// [`HttpErrorKind::AccessDenied`] with the guard's message.
 pub trait NetworkAccessGuard: Send + Sync {
     fn check_access(&self, uri: &Uri) -> Result<(), HttpError>;
 
-    /// Validate an address returned by the connector's resolver before it is
-    /// eligible for a socket connection.
+    /// Validate an address before it is eligible for a socket connection: each
+    /// one `host` resolves to, on the runtime's threads, or the one the URL
+    /// names, `host` then being without brackets. Refusing one refuses the
+    /// request. An IPv4 address mapped into IPv6 is given as IPv4.
     fn check_resolved_address(&self, _host: &str, _address: IpAddr) -> Result<(), HttpError> {
         Ok(())
     }
@@ -105,6 +108,15 @@ where
     F: Future<Output = T>,
 {
     NETWORK_ACCESS_GUARD.scope(guard, future).await
+}
+
+/// [`scope_network_access_guard`] for a call that starts its work before it returns, such as
+/// [`crate::sse::connect_sse`].
+pub fn sync_scope_network_access_guard<T>(
+    guard: Arc<dyn NetworkAccessGuard>,
+    f: impl FnOnce() -> T,
+) -> T {
+    NETWORK_ACCESS_GUARD.sync_scope(guard, f)
 }
 
 pub(crate) fn current_network_access_guard() -> Option<Arc<dyn NetworkAccessGuard>> {
@@ -199,12 +211,37 @@ impl RequestOptions {
     }
 }
 
+fn refusal(error: HttpError) -> HttpError {
+    HttpError::access_denied(error.message)
+}
+
+pub(crate) fn check_address(
+    guard: &dyn NetworkAccessGuard,
+    host: &str,
+    address: IpAddr,
+) -> Result<(), HttpError> {
+    guard
+        .check_resolved_address(host, address.to_canonical())
+        .map_err(refusal)
+}
+
+fn check_url(guard: &dyn NetworkAccessGuard, uri: &Uri) -> Result<(), HttpError> {
+    guard.check_access(uri).map_err(refusal)?;
+    // The connector does not resolve an IP literal.
+    let host = uri.host().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse() {
+        Ok(address) => check_address(guard, host, address),
+        Err(_) => Ok(()),
+    }
+}
+
 fn check_network_access(
     request: &HttpRequest<BoxBody<Bytes, Error>>,
     guard: Option<&dyn NetworkAccessGuard>,
 ) -> Result<(), HttpError> {
     if let Some(guard) = guard
-        && let Err(err) = guard.check_access(request.uri())
+        && let Err(err) = check_url(guard, request.uri())
     {
         crate::observer::blocked(request, err.message());
         return Err(err);
@@ -268,7 +305,6 @@ pub async fn send(
         ),
     )
     .await
-    .map_err(Into::into)
 }
 
 #[doc(hidden)]
@@ -285,7 +321,6 @@ pub async fn send_with_small_body_limit(
         client::send_request_with_timeout(request, small_body_limit, abort_rx, timeouts),
     )
     .await
-    .map_err(Into::into)
 }
 
 /// Send a request while forcing response delivery through the streaming body path.
@@ -301,7 +336,6 @@ pub async fn send_stream(
         client::send_request_with_coalesce(request, 0, abort_rx, 0, timeouts),
     )
     .await
-    .map_err(Into::into)
 }
 
 /// Collect an `HttpBody` into a single `Bytes` buffer.

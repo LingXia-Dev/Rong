@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::client::{self, HttpBody, HttpResponse, RequestTimeouts};
+use crate::http::HttpErrorKind;
 use crate::observer::{HopId, NetworkRequestKind, OwnerCapture, tag_request};
 
 // SSE is latency-sensitive; forward frames immediately instead of waiting for body coalescing.
@@ -551,7 +552,16 @@ async fn run_sse_worker(
         let response = match sent {
             Ok(response) => response,
             Err(e) => {
-                let err = if e == client::REQUEST_TIMEOUT_ERROR {
+                // A refusal is the host's answer, like one before the request: never retried.
+                if e.kind() == HttpErrorKind::AccessDenied {
+                    let err = SseError::new(
+                        SseErrorKind::AccessDenied,
+                        format!("sse request failed: {}", e),
+                    );
+                    fail(&mut opened_tx, &events_tx, err).await;
+                    return;
+                }
+                let err = if e.message() == client::REQUEST_TIMEOUT_ERROR {
                     let timeout = options
                         .request_timeout
                         .unwrap_or(client::DEFAULT_REQUEST_TIMEOUT);
