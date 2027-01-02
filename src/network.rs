@@ -23,8 +23,10 @@ pub trait NetworkAccessGuard {
     ///
     /// Asked for once per request, `Rong.SSE` or Redis connection, then called for every URL,
     /// redirects and reconnects included, and every address, from any thread. A refusal
-    /// rejects with `E_PERMISSION_DENIED`. A guarded request does not use the process-wide
-    /// proxy. `None` leaves [`Self::check_access`] as the whole policy.
+    /// rejects with `E_PERMISSION_DENIED`, except that a `Rong.SSE` stream that has opened
+    /// retries a refused address; to end it at its next reconnect, refuse its URL in the
+    /// returned guard's `check_access`. A guarded request does not use the process-wide proxy.
+    /// `None` leaves [`Self::check_access`] as the whole policy.
     fn runtime_guard(&self) -> Option<Arc<dyn rong_rt::http::NetworkAccessGuard>> {
         None
     }

@@ -6,6 +6,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Fixed
+
+- An SSE stream that had opened no longer ends for good when its name resolves to
+  a refused address while it reconnects, as behind a captive portal. It retries
+  with the usual back-off and never connects to that address. A refused URL still
+  ends it at once.
+
 ## [0.9.10] - 2027-01-02
 
 Rong 0.9.10 makes a host's network guard cover everything a script can connect

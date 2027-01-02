@@ -341,47 +341,115 @@ fn a_refused_sse_connection_is_final() {
     });
 }
 
-/// Refuses every address from the second connection on, as a name that turned local.
-#[derive(Default)]
-struct Rebound(AtomicUsize);
+#[test]
+fn a_refused_address_is_final_until_a_stream_has_opened() {
+    block_on(async {
+        let guard = Arc::new(Attempts {
+            made: AtomicUsize::new(0),
+            refuses_url: |_| false,
+            refuses_address: |attempt| attempt > 1,
+        });
+        // Nobody listens there, so the first attempt fails and is retried.
+        let options = SseConnectOptions::new("http://localhost:1/events")
+            .unwrap()
+            .with_reconnect(SseReconnectOptions {
+                base_delay: Duration::from_millis(10),
+                ..Default::default()
+            });
+        let mut connection =
+            sync_scope_network_access_guard(guard.clone(), || connect_sse(options, None)).unwrap();
+        let error = connection.opened().await.unwrap_err();
+        assert_eq!(error.kind, SseErrorKind::AccessDenied);
+        assert_eq!(guard.made.load(Ordering::SeqCst), 2);
+    });
+}
 
-impl NetworkAccessGuard for Rebound {
+/// Counts the attempts to connect, and refuses the URL or the address of those it is told to.
+struct Attempts {
+    made: AtomicUsize,
+    refuses_url: fn(usize) -> bool,
+    refuses_address: fn(usize) -> bool,
+}
+
+impl NetworkAccessGuard for Attempts {
     fn check_access(&self, _uri: &Uri) -> Result<(), HttpError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        let attempt = self.made.fetch_add(1, Ordering::SeqCst) + 1;
+        if (self.refuses_url)(attempt) {
+            return Err(HttpError::access_denied("the grant ended"));
+        }
         Ok(())
     }
 
     fn check_resolved_address(&self, _host: &str, _address: IpAddr) -> Result<(), HttpError> {
-        if self.0.load(Ordering::SeqCst) > 1 {
+        if (self.refuses_address)(self.made.load(Ordering::SeqCst)) {
             return Err(HttpError::access_denied("the name moved"));
         }
         Ok(())
     }
 }
 
-#[test]
-fn an_sse_reconnection_is_judged_again() {
+/// What the stream gives in order, `events` of them at most, then the attempts and connections made.
+fn sse_outcome(
+    refuses_url: fn(usize) -> bool,
+    refuses_address: fn(usize) -> bool,
+    max_retries: Option<u32>,
+    events: usize,
+) -> (Vec<Result<String, String>>, usize, usize) {
     block_on(async {
         let server = Server::start().await;
+        let guard = Arc::new(Attempts {
+            made: AtomicUsize::new(0),
+            refuses_url,
+            refuses_address,
+        });
         let options = SseConnectOptions::new(server.by_name("/events"))
             .unwrap()
             .with_reconnect(SseReconnectOptions {
                 base_delay: Duration::from_millis(10),
+                max_retries,
                 ..Default::default()
             });
-        let mut connection = sync_scope_network_access_guard(Arc::new(Rebound::default()), || {
-            connect_sse(options, None)
-        })
-        .unwrap();
-
+        let mut connection =
+            sync_scope_network_access_guard(guard.clone(), || connect_sse(options, None)).unwrap();
         connection.opened().await.unwrap();
-        let event = connection.events.recv().await.unwrap().unwrap();
-        assert_eq!(event.data, "hi");
-        let error = connection.events.recv().await.unwrap().unwrap_err();
-        assert_eq!(error.kind, SseErrorKind::AccessDenied);
-        assert_eq!(connection.events.recv().await, None);
-        assert_eq!(server.accepted(), 1);
-    });
+        let mut got = Vec::new();
+        while got.len() < events
+            && let Some(event) = connection.events.recv().await
+        {
+            got.push(event.map(|event| event.data).map_err(|error| {
+                assert_eq!(error.kind, SseErrorKind::AccessDenied);
+                error.message
+            }));
+        }
+        // In this order, since an attempt is counted before it connects.
+        let connections = server.accepted();
+        (got, guard.made.load(Ordering::SeqCst), connections)
+    })
+}
+
+#[test]
+fn an_sse_stream_outlives_a_name_that_resolves_badly_for_a_while() {
+    let (got, attempts, connections) =
+        sse_outcome(|_| false, |attempt| matches!(attempt, 2 | 3), None, 2);
+    assert_eq!(got, [Ok("hi".to_string()), Ok("hi".to_string())]);
+    assert!(attempts >= 4, "{attempts}");
+    assert!(connections <= attempts - 2, "a refused address connected");
+}
+
+#[test]
+fn an_sse_reconnection_never_connects_to_a_refused_address() {
+    let (got, attempts, connections) = sse_outcome(|_| false, |attempt| attempt > 1, Some(2), 9);
+    let refusal = "sse request failed: the name moved".to_string();
+    assert_eq!(got, [Ok("hi".to_string()), Err(refusal)]);
+    assert_eq!((attempts, connections), (3, 1));
+}
+
+#[test]
+fn an_sse_reconnection_to_a_refused_url_is_final() {
+    let (got, attempts, connections) = sse_outcome(|attempt| attempt > 1, |_| false, None, 9);
+    let refusal = "sse request failed: the grant ended".to_string();
+    assert_eq!(got, [Ok("hi".to_string()), Err(refusal)]);
+    assert_eq!((attempts, connections), (2, 1));
 }
 
 /// For clients that open their own connections.
