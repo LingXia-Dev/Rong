@@ -6,6 +6,24 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [0.9.11] - 2027-01-02
+
+Rong 0.9.11 keeps an open `Rong.SSE` stream alive when its name briefly resolves
+to an address the host's network guard refuses. Hosts without a guard need no
+change. **A host that refuses an address to stop a stream from reconnecting must
+refuse its URL instead**, in the `check_access` of the guard `runtime_guard`
+returns. An open stream is judged only when it reconnects.
+
+### Package versions
+
+| Package | Version | Notes |
+|---|---|---|
+| `rong_rt` | 0.7.3 | The fix below |
+| `rong` | 0.9.2 | Requires `rong_rt` 0.7.3; documents the rule above on `runtime_guard` |
+
+Every other package keeps its 0.9.10-release version. `cargo update` brings both
+in.
+
 ### Fixed
 
 - An SSE stream that had opened no longer ends for good when its name resolves to
