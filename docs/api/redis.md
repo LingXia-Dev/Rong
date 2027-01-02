@@ -28,6 +28,10 @@ client.close();
 client.connected; // false
 ```
 
+Under a host's network guard, a server it refuses, for its name or for the
+address it resolves to, rejects with `code` `E_PERMISSION_DENIED`. A Unix socket
+counts as `localhost`. A client the host injected is not judged.
+
 Hosts that inject managed clients can construct `RedisClient` from Rust without
 exposing the URL to JavaScript. `RedisClient::new(url)` creates an unnamespaced
 client. Chain `.with_namespace(prefix)` for a fixed namespace or

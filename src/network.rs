@@ -1,4 +1,7 @@
-use rong::*;
+//! The host's say in where scripts connect: one policy per JS thread, asked by every module that
+//! opens connections for a script.
+
+use crate::{HostError, JSResult, error};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -6,6 +9,9 @@ thread_local! {
     static NETWORK_ACCESS_GUARD: RefCell<Box<dyn NetworkAccessGuard>> = RefCell::new(Box::new(DefaultNetworkAccessGuard));
 }
 
+/// Judges the connections scripts ask for: `fetch`, `Rong.SSE`, and the `Rong.S3Client` and
+/// `Rong.RedisClient` they construct. A client the host made and injected is not asked about:
+/// the host chose where it connects.
 pub trait NetworkAccessGuard {
     /// Check if access to the given domain is allowed
     /// Returns Ok(()) if access is granted, Err with error message if denied
@@ -15,11 +21,18 @@ pub trait NetworkAccessGuard {
     /// resolve into the local network, so a host that forbids that refuses the address in
     /// [`rong_rt::http::NetworkAccessGuard::check_resolved_address`], before anything connects.
     ///
-    /// Asked for once per `fetch` hop and once per `Rong.SSE`, then called for every URL,
+    /// Asked for once per request, `Rong.SSE` or Redis connection, then called for every URL,
     /// redirects and reconnects included, and every address, from any thread. A refusal
     /// rejects with `E_PERMISSION_DENIED`. A guarded request does not use the process-wide
     /// proxy. `None` leaves [`Self::check_access`] as the whole policy.
     fn runtime_guard(&self) -> Option<Arc<dyn rong_rt::http::NetworkAccessGuard>> {
+        None
+    }
+
+    /// The guard of each `Worker` this thread's scripts start, which runs on a thread of its
+    /// own. `None` refuses the worker every connection, unless the worker initializer sets a
+    /// guard.
+    fn worker_guard(&self) -> Option<Box<dyn NetworkAccessGuard + Send>> {
         None
     }
 }
@@ -31,18 +44,31 @@ impl NetworkAccessGuard for DefaultNetworkAccessGuard {
     fn check_access(&self, _domain: &str) -> JSResult<()> {
         Ok(()) // Allow all domains by default
     }
+
+    fn worker_guard(&self) -> Option<Box<dyn NetworkAccessGuard + Send>> {
+        Some(Box::new(Self))
+    }
+}
+
+/// For the workers of a guard that gives them none.
+struct NoNetwork;
+
+impl NetworkAccessGuard for NoNetwork {
+    fn check_access(&self, _domain: &str) -> JSResult<()> {
+        Err(HostError::new(
+            error::E_PERMISSION_DENIED,
+            "the host gives workers no network access",
+        )
+        .into())
+    }
 }
 
 /// Set a custom network access guard for the current thread.
 ///
-/// The fetch module forwards this policy into `rong_rt::http::RequestOptions`,
-/// so the same guard is enforced by the underlying runtime request path.
-/// This allows applications to implement custom network access control policies
-///
 /// # Example
 /// ```rust
-/// use rong_http::{set_network_access_guard, NetworkAccessGuard};
 /// use rong::JSResult;
+/// use rong::network::{NetworkAccessGuard, set_network_access_guard};
 /// use rong_rt::http::{HttpError, Uri};
 /// use std::{net::IpAddr, sync::Arc};
 ///
@@ -74,6 +100,10 @@ impl NetworkAccessGuard for DefaultNetworkAccessGuard {
 ///
 ///     fn runtime_guard(&self) -> Option<Arc<dyn rong_rt::http::NetworkAccessGuard>> {
 ///         Some(Arc::new(NoLoopback))
+///     }
+///
+///     fn worker_guard(&self) -> Option<Box<dyn NetworkAccessGuard + Send>> {
+///         Some(Box::new(RestrictedNetworkGuard))
 ///     }
 /// }
 ///
@@ -108,12 +138,20 @@ impl Drop for NetworkAccessGuardScope {
     }
 }
 
-/// Grant network access for a specific domain
-/// This function checks if the current network access guard allows access to the given domain
-pub fn grant_network_access(domain: &str) -> JSResult<()> {
+/// For a module that connects for a script: whether this thread's guard allows `domain`. Ask it
+/// first, then [`runtime_guard`] about the URL and its addresses.
+pub fn check_access(domain: &str) -> JSResult<()> {
     NETWORK_ACCESS_GUARD.with(|guard| guard.borrow().check_access(domain))
 }
 
-pub(crate) fn runtime_guard() -> Option<Arc<dyn rong_rt::http::NetworkAccessGuard>> {
+/// [`NetworkAccessGuard::runtime_guard`] of this thread's guard.
+pub fn runtime_guard() -> Option<Arc<dyn rong_rt::http::NetworkAccessGuard>> {
     NETWORK_ACCESS_GUARD.with(|guard| guard.borrow().runtime_guard())
+}
+
+/// The guard to set on the thread of a worker started from this one.
+pub fn guard_for_worker() -> Box<dyn NetworkAccessGuard + Send> {
+    NETWORK_ACCESS_GUARD
+        .with(|guard| guard.borrow().worker_guard())
+        .unwrap_or_else(|| Box::new(NoNetwork))
 }

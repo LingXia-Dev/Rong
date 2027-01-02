@@ -1,4 +1,4 @@
-use crate::config::S3Config;
+use crate::config::{EndpointOwner, S3Config};
 use crate::namespace::S3Namespace;
 use crate::sigv4::{SignedRequest, build_signed_request, presign_object_url, s3_error};
 use crate::types::{S3ListEntry, S3ListResult};
@@ -6,7 +6,7 @@ use crate::xml::{parse_list_bucket_result, parse_s3_error};
 use bytes::Bytes;
 use chrono::Utc;
 use http::{HeaderMap, Method, StatusCode, header};
-use rong::{JSResult, RongJSError};
+use rong::{HostError, JSResult, RongJSError};
 use rong_rt::http::{BytesResponse, HttpErrorKind, RequestOptions, send_bytes};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -20,24 +20,55 @@ fn is_retryable_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 500 | 502 | 503 | 504)
 }
 
+/// The options of one request, once this thread's guard allows its host.
+fn guarded_options(owner: EndpointOwner, request: &SignedRequest) -> JSResult<RequestOptions> {
+    let options = RequestOptions::new();
+    if owner == EndpointOwner::Host {
+        return Ok(options);
+    }
+    let host = request.uri().host().unwrap_or_default();
+    let allowed = rong::network::check_access(host);
+    #[cfg(feature = "network-observer")]
+    if let Err(error) = &allowed {
+        rong_rt::http::notify_network_blocked(request, &error.to_string());
+    }
+    allowed?;
+    Ok(match rong::network::runtime_guard() {
+        Some(guard) => options.with_network_access_guard(guard),
+        None => options,
+    })
+}
+
 /// Sign and send a request, retrying transport failures and transient 5xx responses.
 ///
 /// Every operation here (PUT of a whole object, GET, HEAD, DELETE, LIST) is idempotent, so a
 /// retry cannot apply a change twice. `build` signs afresh for each attempt, so a retry
 /// carries a current `x-amz-date`.
-async fn send_signed<F>(op: &str, target: &str, mut build: F) -> JSResult<BytesResponse>
+async fn send_signed<F>(
+    owner: EndpointOwner,
+    op: &str,
+    target: &str,
+    mut build: F,
+) -> JSResult<BytesResponse>
 where
     F: FnMut() -> JSResult<SignedRequest>,
 {
     let mut attempt = 1;
     loop {
-        let result = send_bytes(build()?, RequestOptions::new()).await;
+        let request = build()?;
+        let options = guarded_options(owner, &request)?;
+        let result = send_bytes(request, options).await;
         let retry = match &result {
             Ok(response) => is_retryable_status(response.status),
             Err(e) => e.kind() == HttpErrorKind::Transport,
         };
         if !retry || attempt >= MAX_ATTEMPTS {
-            return result.map_err(|e| s3_error(format!("{op} {target}: {e}")));
+            return result.map_err(|e| match e.kind() {
+                HttpErrorKind::AccessDenied => {
+                    HostError::new(rong::error::E_PERMISSION_DENIED, e.message()).into()
+                }
+                _ => s3_error(format!("{op} {target}: {e}")),
+            });
         }
         tokio::time::sleep(RETRY_BASE_DELAY * 2u32.pow(attempt - 1)).await;
         attempt += 1;
@@ -84,6 +115,7 @@ fn format_http_failure(op: &str, target: &str, status: StatusCode, body: &[u8]) 
 
 pub(crate) async fn put_object(
     config: &S3Config,
+    owner: EndpointOwner,
     key: &str,
     body: Bytes,
     content_type: &str,
@@ -98,7 +130,7 @@ pub(crate) async fn put_object(
         extra_headers.push(("x-amz-acl", acl));
     }
 
-    let response = send_signed("PUT", key, || {
+    let response = send_signed(owner, "PUT", key, || {
         build_signed_request(
             Method::PUT,
             config,
@@ -124,6 +156,7 @@ pub(crate) async fn put_object(
 
 pub(crate) async fn get_object(
     config: &S3Config,
+    owner: EndpointOwner,
     key: &str,
     range: Option<(u64, Option<u64>)>,
 ) -> JSResult<Bytes> {
@@ -131,7 +164,7 @@ pub(crate) async fn get_object(
         && start >= end
     {
         // Verify credentials and object existence without transferring body bytes.
-        let head = head_object(config, key).await?;
+        let head = head_object(config, owner, key).await?;
         if head.is_none() {
             return Err(s3_error(format!("GET {key}: HTTP 404 (NoSuchKey)")));
         }
@@ -147,7 +180,7 @@ pub(crate) async fn get_object(
         extra_headers.push(("range", rh.as_str()));
     }
 
-    let response = send_signed("GET", key, || {
+    let response = send_signed(owner, "GET", key, || {
         build_signed_request(
             Method::GET,
             config,
@@ -188,8 +221,12 @@ pub(crate) async fn get_object(
     ))
 }
 
-pub(crate) async fn delete_object(config: &S3Config, key: &str) -> JSResult<()> {
-    let response = send_signed("DELETE", key, || {
+pub(crate) async fn delete_object(
+    config: &S3Config,
+    owner: EndpointOwner,
+    key: &str,
+) -> JSResult<()> {
+    let response = send_signed(owner, "DELETE", key, || {
         build_signed_request(
             Method::DELETE,
             config,
@@ -213,8 +250,12 @@ pub(crate) async fn delete_object(config: &S3Config, key: &str) -> JSResult<()> 
     Ok(())
 }
 
-pub(crate) async fn head_object(config: &S3Config, key: &str) -> JSResult<Option<HeadMetadata>> {
-    let response = send_signed("HEAD", key, || {
+pub(crate) async fn head_object(
+    config: &S3Config,
+    owner: EndpointOwner,
+    key: &str,
+) -> JSResult<Option<HeadMetadata>> {
+    let response = send_signed(owner, "HEAD", key, || {
         build_signed_request(
             Method::HEAD,
             config,
@@ -264,6 +305,7 @@ const MAX_EMPTY_TRUNCATED_PAGES: u32 = 16;
 
 pub(crate) async fn list_objects(
     config: &S3Config,
+    owner: EndpointOwner,
     namespace: Option<&str>,
     prefix: &str,
     start_after: Option<&str>,
@@ -299,7 +341,7 @@ pub(crate) async fn list_objects(
             query.push(("continuation-token", token.as_str()));
         }
 
-        let response = send_signed("LIST", &config.bucket, || {
+        let response = send_signed(owner, "LIST", &config.bucket, || {
             build_signed_request(
                 Method::GET,
                 config,

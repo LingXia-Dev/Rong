@@ -1,4 +1,4 @@
-use crate::config::S3Config;
+use crate::config::{EndpointOwner, S3Config, S3ConfigOverlay};
 use crate::file::{S3File, resolve_body};
 use crate::namespace::S3Namespace;
 use crate::protocol;
@@ -17,7 +17,7 @@ use std::rc::Rc;
 pub struct S3Client {
     pub(crate) config: Rc<S3Config>,
     namespace: S3Namespace,
-    config_locked: bool,
+    endpoint_owner: EndpointOwner,
 }
 
 impl S3Client {
@@ -26,7 +26,7 @@ impl S3Client {
         Self {
             config: config.into_rc(),
             namespace: S3Namespace::None,
-            config_locked: true,
+            endpoint_owner: EndpointOwner::Host,
         }
     }
 
@@ -57,12 +57,23 @@ impl S3Client {
         self.namespace.resolve(ctx)
     }
 
+    /// The config of one call. A host's client takes none of the script's, even if an accessor or
+    /// a proxy got it past [`Self::reject_config_override`].
+    fn config_for<T: S3ConfigOverlay>(&self, options: Option<&T>) -> Rc<S3Config> {
+        match options {
+            Some(options) if self.endpoint_owner == EndpointOwner::Script => {
+                self.config.merge_options(Some(options)).into_rc()
+            }
+            _ => self.config.clone(),
+        }
+    }
+
     fn reject_config_override(
         &self,
         options: &Optional<JSObject>,
         allowed_non_config_keys: &[&str],
     ) -> JSResult<()> {
-        if !self.config_locked {
+        if self.endpoint_owner == EndpointOwner::Script {
             return Ok(());
         }
 
@@ -129,7 +140,7 @@ impl S3Client {
         Ok(Self {
             config: config.into_rc(),
             namespace: S3Namespace::None,
-            config_locked: false,
+            endpoint_owner: EndpointOwner::Script,
         })
     }
 
@@ -146,12 +157,8 @@ impl S3Client {
     ) -> JSResult<JSObject> {
         self.reject_config_override(&options, &[])?;
         let options = typed_options::<S3ClientOptions>(&options)?;
-        let config = if let Some(ref options) = options {
-            self.config.merge_options(Some(options)).into_rc()
-        } else {
-            self.config.clone()
-        };
-        let file = S3File::create(config, self.namespace.clone(), path);
+        let config = self.config_for(options.as_ref());
+        let file = S3File::create(config, self.endpoint_owner, self.namespace.clone(), path);
         Ok(Class::lookup::<S3File>(&ctx)?.instance(file))
     }
 
@@ -170,13 +177,7 @@ impl S3Client {
         let options = typed_options::<S3ClientWriteOptions>(&options)?;
         let namespace = self.resolved_namespace(&ctx)?;
         let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
-        let merged;
-        let config: &S3Config = if let Some(ref options) = options {
-            merged = self.config.merge_options(Some(options));
-            &merged
-        } else {
-            &self.config
-        };
+        let config = self.config_for(options.as_ref());
         config.validate_credentials()?;
         let (content_bytes, content_type) = resolve_body(&data)?;
         let len = content_bytes.len();
@@ -187,7 +188,7 @@ impl S3Client {
         };
         let ct_str = ct.unwrap_or("application/octet-stream");
 
-        protocol::put_object(config, &path, content_bytes, ct_str).await?;
+        protocol::put_object(&config, self.endpoint_owner, &path, content_bytes, ct_str).await?;
         Ok(len as f64)
     }
 
@@ -196,7 +197,7 @@ impl S3Client {
     async fn delete(&self, ctx: JSContext, path: String) -> JSResult<()> {
         let namespace = self.resolved_namespace(&ctx)?;
         let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
-        protocol::delete_object(&self.config, &path).await
+        protocol::delete_object(&self.config, self.endpoint_owner, &path).await
     }
 
     /// Delete an object (alias of `delete`).
@@ -210,7 +211,11 @@ impl S3Client {
     async fn exists(&self, ctx: JSContext, path: String) -> JSResult<bool> {
         let namespace = self.resolved_namespace(&ctx)?;
         let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
-        Ok(protocol::head_object(&self.config, &path).await?.is_some())
+        Ok(
+            protocol::head_object(&self.config, self.endpoint_owner, &path)
+                .await?
+                .is_some(),
+        )
     }
 
     /// Return an object's size in bytes.
@@ -218,7 +223,7 @@ impl S3Client {
     async fn size(&self, ctx: JSContext, path: String) -> JSResult<f64> {
         let namespace = self.resolved_namespace(&ctx)?;
         let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
-        let head = protocol::head_object(&self.config, &path)
+        let head = protocol::head_object(&self.config, self.endpoint_owner, &path)
             .await?
             .ok_or_else(|| s3_error(format!("HEAD {path}: HTTP 404 (Not Found)")))?;
         Ok(head.content_length as f64)
@@ -229,7 +234,7 @@ impl S3Client {
     async fn stat(&self, ctx: JSContext, path: String) -> JSResult<S3StatResult> {
         let namespace = self.resolved_namespace(&ctx)?;
         let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
-        let head = protocol::head_object(&self.config, &path)
+        let head = protocol::head_object(&self.config, self.endpoint_owner, &path)
             .await?
             .ok_or_else(|| s3_error(format!("HEAD {path}: HTTP 404 (Not Found)")))?;
 
@@ -253,13 +258,7 @@ impl S3Client {
         let options = typed_options::<S3ClientPresignOptions>(&options)?;
         let namespace = self.resolved_namespace(&ctx)?;
         let path = S3Namespace::apply_key(namespace.as_deref(), &path)?;
-        let merged;
-        let config: &S3Config = if let Some(ref options) = options {
-            merged = self.config.merge_options(Some(options));
-            &merged
-        } else {
-            &self.config
-        };
+        let config = self.config_for(options.as_ref());
 
         let expires_in = presign_expiration(options.as_ref().and_then(|o| o.expires_in))?;
         let method = options
@@ -267,7 +266,7 @@ impl S3Client {
             .and_then(|o| o.method.as_deref())
             .unwrap_or("GET");
 
-        protocol::presign(config, &path, method, expires_in)
+        protocol::presign(&config, &path, method, expires_in)
     }
 
     /// List objects in the configured bucket.
@@ -276,13 +275,7 @@ impl S3Client {
         self.reject_config_override(&options, &["prefix", "maxKeys", "startAfter"])?;
         let options = typed_options::<S3ClientListOptions>(&options)?;
         let namespace = self.resolved_namespace(&ctx)?;
-        let merged;
-        let config: &S3Config = if let Some(ref options) = options {
-            merged = self.config.merge_options(Some(options));
-            &merged
-        } else {
-            &self.config
-        };
+        let config = self.config_for(options.as_ref());
 
         let user_prefix = options
             .as_ref()
@@ -296,7 +289,8 @@ impl S3Client {
             .map(|s| S3Namespace::apply(namespace.as_deref(), s));
 
         protocol::list_objects(
-            config,
+            &config,
+            self.endpoint_owner,
             namespace.as_deref(),
             &prefix,
             start_after.as_deref(),

@@ -6,8 +6,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::security::grant_network_access;
-
 fn type_error(message: impl Into<String>) -> RongJSError {
     HostError::new(rong::error::E_TYPE, message)
         .with_name("TypeError")
@@ -105,7 +103,7 @@ impl SSE {
         let host = parsed
             .host_str()
             .ok_or_else(|| type_error("url must contain a valid host"))?;
-        if let Err(e) = grant_network_access(host) {
+        if let Err(e) = rong::network::check_access(host) {
             crate::observer::sse_blocked(&ctx, &url, &e.to_string());
             return Err(e);
         }
@@ -237,7 +235,7 @@ impl SSE {
 
         let rt_conn = crate::observer::with_context_owner(&ctx, || {
             let connect = || rong_rt::sse::connect_sse(rt_options, merged_abort_rx);
-            match crate::security::runtime_guard() {
+            match rong::network::runtime_guard() {
                 Some(guard) => rong_rt::http::sync_scope_network_access_guard(guard, connect),
                 None => connect(),
             }

@@ -9,7 +9,8 @@ use rong_rt::RongExecutor;
 use rong_rt::download::{DownloadOptions, download, spawn_download};
 use rong_rt::http::{
     HttpError, HttpErrorKind, NetworkAccessGuard, RequestOptions, Uri, collect_body,
-    scope_network_access_guard, send, send_bytes, send_stream, sync_scope_network_access_guard,
+    resolve_guarded, scope_network_access_guard, send, send_bytes, send_stream,
+    sync_scope_network_access_guard,
 };
 use rong_rt::sse::{SseConnectOptions, SseErrorKind, SseReconnectOptions, connect_sse};
 use rong_rt::upload::{UploadOptions, upload};
@@ -381,4 +382,45 @@ fn an_sse_reconnection_is_judged_again() {
         assert_eq!(connection.events.recv().await, None);
         assert_eq!(server.accepted(), 1);
     });
+}
+
+/// For clients that open their own connections.
+#[tokio::test]
+async fn resolving_judges_every_address() {
+    let resolve = async |guard: &Addresses, uri: &str| {
+        resolve_guarded(guard, &uri.parse::<Uri>().unwrap()).await
+    };
+
+    let error = resolve(&Addresses::refusing(), "redis://localhost:6379/")
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), HttpErrorKind::AccessDenied);
+    assert_eq!(error.message(), REFUSAL);
+
+    let guard = Addresses::allowing();
+    let addresses = resolve(&guard, "redis://localhost:6379/").await.unwrap();
+    assert!(!addresses.is_empty());
+    assert!(addresses.iter().all(IpAddr::is_loopback));
+    let seen: Vec<IpAddr> = guard
+        .seen()
+        .into_iter()
+        .map(|(_, address)| address)
+        .collect();
+    assert_eq!(seen, addresses);
+
+    let guard = Addresses::allowing();
+    resolve(&guard, "redis://[::ffff:127.0.0.1]:6379/")
+        .await
+        .unwrap();
+    assert!(
+        guard
+            .seen()
+            .iter()
+            .all(|(_, address)| *address == IpAddr::from([127, 0, 0, 1]))
+    );
+
+    let error = resolve(&Addresses::allowing(), "redis://name.invalid:6379/")
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), HttpErrorKind::Transport);
 }

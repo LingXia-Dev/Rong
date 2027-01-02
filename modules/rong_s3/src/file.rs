@@ -1,4 +1,4 @@
-use crate::config::S3Config;
+use crate::config::{EndpointOwner, S3Config};
 use crate::namespace::S3Namespace;
 use crate::protocol;
 use crate::sigv4::s3_error;
@@ -28,6 +28,7 @@ fn sanitize_offset(val: f64) -> u64 {
 #[js_class]
 pub struct S3File {
     config: Rc<S3Config>,
+    endpoint_owner: EndpointOwner,
     namespace: S3Namespace,
     path: String,
     display_name: String,
@@ -45,9 +46,15 @@ impl S3File {
         )
     }
 
-    pub(crate) fn create(config: Rc<S3Config>, namespace: S3Namespace, path: String) -> Self {
+    pub(crate) fn create(
+        config: Rc<S3Config>,
+        endpoint_owner: EndpointOwner,
+        namespace: S3Namespace,
+        path: String,
+    ) -> Self {
         Self {
             config,
+            endpoint_owner,
             namespace,
             display_name: path.clone(),
             path,
@@ -84,7 +91,9 @@ impl S3File {
     #[js_method]
     async fn text(&self, ctx: JSContext) -> JSResult<String> {
         let key = self.resolved_key(&ctx)?;
-        let bytes = protocol::get_object(&self.config, &key, self.byte_range()).await?;
+        let bytes =
+            protocol::get_object(&self.config, self.endpoint_owner, &key, self.byte_range())
+                .await?;
         String::from_utf8(bytes.to_vec()).map_err(|e| s3_error(format!("invalid UTF-8: {e}")))
     }
 
@@ -100,7 +109,8 @@ impl S3File {
     #[js_method(ts_return = "ArrayBuffer")]
     async fn bytes(&self, ctx: JSContext) -> JSResult<JSValue> {
         let key = self.resolved_key(&ctx)?;
-        let data = protocol::get_object(&self.config, &key, self.byte_range()).await?;
+        let data = protocol::get_object(&self.config, self.endpoint_owner, &key, self.byte_range())
+            .await?;
         let ab = JSArrayBuffer::from_bytes(&ctx, &data)
             .map_err(|e| s3_error(format!("ArrayBuffer: {e}")))?;
         Ok(JSValue::from_rust(&ctx, ab))
@@ -131,7 +141,14 @@ impl S3File {
         };
         let ct_str = ct.unwrap_or("application/octet-stream");
 
-        protocol::put_object(&self.config, &key, content_bytes, ct_str).await?;
+        protocol::put_object(
+            &self.config,
+            self.endpoint_owner,
+            &key,
+            content_bytes,
+            ct_str,
+        )
+        .await?;
         Ok(len as f64)
     }
 
@@ -139,7 +156,7 @@ impl S3File {
     #[js_method]
     async fn delete(&self, ctx: JSContext) -> JSResult<()> {
         let key = self.resolved_key(&ctx)?;
-        protocol::delete_object(&self.config, &key).await
+        protocol::delete_object(&self.config, self.endpoint_owner, &key).await
     }
 
     /// Delete this object (alias of `delete`).
@@ -152,14 +169,18 @@ impl S3File {
     #[js_method]
     async fn exists(&self, ctx: JSContext) -> JSResult<bool> {
         let key = self.resolved_key(&ctx)?;
-        Ok(protocol::head_object(&self.config, &key).await?.is_some())
+        Ok(
+            protocol::head_object(&self.config, self.endpoint_owner, &key)
+                .await?
+                .is_some(),
+        )
     }
 
     /// Read object metadata without downloading its body.
     #[js_method]
     async fn stat(&self, ctx: JSContext) -> JSResult<S3StatResult> {
         let key = self.resolved_key(&ctx)?;
-        let head = protocol::head_object(&self.config, &key)
+        let head = protocol::head_object(&self.config, self.endpoint_owner, &key)
             .await?
             .ok_or_else(|| s3_error(format!("HEAD {key}: HTTP 404 (Not Found)")))?;
 
@@ -211,6 +232,7 @@ impl S3File {
 
         let file = S3File {
             config: self.config.clone(),
+            endpoint_owner: self.endpoint_owner,
             namespace: self.namespace.clone(),
             path: self.path.clone(),
             display_name: self.display_name.clone(),
@@ -260,6 +282,7 @@ mod tests {
     fn reversed_range_produces_empty_bounds() {
         let file = S3File {
             config: Rc::new(S3Config::default()),
+            endpoint_owner: EndpointOwner::Script,
             namespace: S3Namespace::None,
             path: "object".to_string(),
             display_name: "object".to_string(),

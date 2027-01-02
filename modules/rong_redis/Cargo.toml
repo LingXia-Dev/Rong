@@ -18,6 +18,7 @@ features = ["quickjs"]
 
 [dependencies]
 rong = { workspace = true }
+rong_rt = { workspace = true, default-features = false }
 rong_abort = { workspace = true }
 tokio = { workspace = true }
 redis = { workspace = true }

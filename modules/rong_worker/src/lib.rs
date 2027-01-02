@@ -64,6 +64,9 @@ pub fn termination_stats() -> WorkerTerminationStats {
 ///
 /// Called once when each worker context is created. If not set, workers
 /// only get `console` by default. Must be called before any workers are created.
+///
+/// A worker starts with [`rong::network::NetworkAccessGuard::worker_guard`] of the thread that
+/// made it; the initializer may set another guard.
 pub fn set_initializer<F>(f: F)
 where
     F: Fn(&JSContext) -> JSResult<()> + Send + Sync + 'static,
@@ -381,6 +384,7 @@ impl Worker {
         let thread_detached = Arc::new(AtomicBool::new(false));
         let thread_detached_worker = thread_detached.clone();
         let (thread_exit_tx, thread_exit) = watch::channel(false);
+        let network_guard = rong::network::guard_for_worker();
 
         // Spawn a dedicated OS thread with its own tokio runtime + JS runtime.
         let mut thread_builder = std::thread::Builder::new();
@@ -394,6 +398,7 @@ impl Worker {
                     detached: thread_detached_worker,
                     exit_tx: thread_exit_tx,
                 };
+                rong::network::set_network_access_guard(network_guard);
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
