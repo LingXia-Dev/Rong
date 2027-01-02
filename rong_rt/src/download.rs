@@ -229,7 +229,7 @@ async fn download_resource(
         .await
         {
             Ok(r) => r,
-            Err(e) => return finalize_sink(sink_opt, Err(e)),
+            Err(e) => return finalize_sink(sink_opt, Err(e.to_string())),
         };
 
         if !is_download_redirect(resp.status) {

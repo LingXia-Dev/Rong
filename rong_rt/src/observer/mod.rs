@@ -719,6 +719,10 @@ mod enabled {
             self.end(NetworkOutcome::Failed(message.to_string()));
         }
 
+        pub(crate) fn block(&mut self, reason: &str) {
+            self.end(NetworkOutcome::Blocked(reason.to_string()));
+        }
+
         pub(crate) fn abort(&mut self) {
             self.end(NetworkOutcome::Aborted);
         }
@@ -877,6 +881,8 @@ mod disabled {
         pub(crate) fn complete(&mut self) {}
         #[inline(always)]
         pub(crate) fn fail(&mut self, _message: &str) {}
+        #[inline(always)]
+        pub(crate) fn block(&mut self, _reason: &str) {}
         #[inline(always)]
         pub(crate) fn abort(&mut self) {}
     }

@@ -236,7 +236,11 @@ impl SSE {
         };
 
         let rt_conn = crate::observer::with_context_owner(&ctx, || {
-            rong_rt::sse::connect_sse(rt_options, merged_abort_rx)
+            let connect = || rong_rt::sse::connect_sse(rt_options, merged_abort_rx);
+            match crate::security::runtime_guard() {
+                Some(guard) => rong_rt::http::sync_scope_network_access_guard(guard, connect),
+                None => connect(),
+            }
         })
         .map_err(|e| {
             HostError::new(rong::error::E_IO, format!("failed to connect SSE: {}", e))

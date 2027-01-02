@@ -6,6 +6,27 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Added
+
+- `rong_http::NetworkAccessGuard::runtime_guard`: the part of a host's policy
+  that judges URLs and the addresses an allowed domain resolves to, for `fetch`
+  and `Rong.SSE`. Until a host implements it, both check domains only.
+- `rong_rt::http::sync_scope_network_access_guard`, for `sse::connect_sse`.
+
+### Fixed
+
+- `NetworkAccessGuard::check_resolved_address` is asked again. The request had
+  moved to another task, away from the guard, so a name that resolved into the
+  local network was connected to, by requests, downloads, uploads and SSE.
+- An address in a URL, such as `http://127.0.0.1/`, meets
+  `check_resolved_address` too, and an IPv4 address mapped into IPv6 is judged
+  as IPv4.
+- A refused address fails as `HttpErrorKind::AccessDenied` with the guard's
+  message, whatever error the guard returned. It ends an SSE connection instead
+  of being retried, and the network observer reports it as `Blocked`.
+- `fetch` rejects with `E_PERMISSION_DENIED` when the guard refuses the request
+  after it was sent off; it was a `TypeError` with `E_IO`.
+
 ## [0.9.9] - 2026-12-31
 
 Rong 0.9.9 fixes bytecode on HarmonyOS: compiling it leaked memory, and running

@@ -197,18 +197,10 @@ pub async fn fetch(
                 reason = early_abort.recv(&ctx) => {
                     return Err(RongJSError::from_thrown_value(reason));
                 }
-                res = net_fut => res.map_err(|e| {
-                    HostError::new(rong::error::E_IO, "fetch failed")
-                        .with_name("TypeError")
-                        .with_data(rong::err_data!({ detail: (e.to_string()) }))
-                })?,
+                res = net_fut => res.map_err(send_error)?,
             }
         } else {
-            net_fut.await.map_err(|e| {
-                HostError::new(rong::error::E_IO, "fetch failed")
-                    .with_name("TypeError")
-                    .with_data(rong::err_data!({ detail: (e.to_string()) }))
-            })?
+            net_fut.await.map_err(send_error)?
         };
 
         // Handle Redirects
@@ -423,6 +415,16 @@ pub(crate) fn init(ctx: &JSContext) -> JSResult<()> {
     let fetch_fn = JSFunc::new(ctx, fetch)?;
     ctx.global().set("fetch", fetch_fn)?;
     Ok(())
+}
+
+/// A request the guard refused says so; any other failure is the standard `TypeError`.
+fn send_error(error: client::HttpError) -> HostError {
+    if error.kind() == client::HttpErrorKind::AccessDenied {
+        return HostError::new(rong::error::E_PERMISSION_DENIED, error.message());
+    }
+    HostError::new(rong::error::E_IO, "fetch failed")
+        .with_name("TypeError")
+        .with_data(rong::err_data!({ detail: (error.to_string()) }))
 }
 
 #[cfg(test)]
