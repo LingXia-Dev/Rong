@@ -14,7 +14,6 @@ use crate::formdata::FormData;
 use crate::observer::FetchOwner;
 use crate::request::{Request, RequestInit};
 use crate::response::Response;
-use crate::security::grant_network_access;
 use rong_stream::ReadableStream;
 
 // Convert Request to hyper::Request without cloning the whole Request value.
@@ -127,7 +126,7 @@ pub async fn fetch(
 
     // Domain check for initial URL
     let domain = request.domain()?;
-    if let Err(e) = grant_network_access(&domain) {
+    if let Err(e) = rong::network::check_access(&domain) {
         observed.blocked(
             &request.method,
             &request.url,
@@ -316,7 +315,7 @@ pub async fn fetch(
                                 .into());
                             }
                         };
-                        if let Err(e) = grant_network_access(host) {
+                        if let Err(e) = rong::network::check_access(host) {
                             if let Some(stop) = abort_bridge_stop.as_ref() {
                                 stop.notify_one();
                             }
@@ -1230,12 +1229,10 @@ mod tests {
 
     #[test]
     fn test_network_access_guard() {
-        use crate::security::{
-            NetworkAccessGuard, grant_network_access, set_network_access_guard_scoped,
-        };
+        use rong::network::{NetworkAccessGuard, check_access, set_network_access_guard_scoped};
 
         // Test default guard allows all domains
-        let result = grant_network_access("httpbin.org");
+        let result = check_access("httpbin.org");
         assert!(result.is_ok());
 
         // Define restricted network guard
@@ -1258,11 +1255,11 @@ mod tests {
         let _scope = set_network_access_guard_scoped(Box::new(RestrictedNetworkGuard));
 
         // Test allowed domain - should succeed
-        let allowed_result = grant_network_access("allowed.example.com");
+        let allowed_result = check_access("allowed.example.com");
         assert!(allowed_result.is_ok());
 
         // Test denied domain - should fail
-        let denied_result = grant_network_access("denied.example.com");
+        let denied_result = check_access("denied.example.com");
         assert!(denied_result.is_err());
         if let Err(err) = denied_result {
             assert!(err.to_string().contains("Network access denied"));

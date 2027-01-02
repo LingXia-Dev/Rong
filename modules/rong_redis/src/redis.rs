@@ -1,10 +1,12 @@
 use futures::StreamExt;
-use redis::{AsyncCommands, Client, Value as RedisValue};
+use futures::future::{FutureExt, LocalBoxFuture, select_ok};
+use redis::{AsyncCommands, Client, ConnectionAddr, RedisResult, Value as RedisValue};
 use rong::{
     HostError, IntoJSValue, JSArray, JSContext, JSObject, JSResult, JSValue, function::Optional,
     js_class, js_method,
 };
 use rong_abort::AbortSignal;
+use rong_rt::http::{HttpErrorKind, Uri, resolve_guarded};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -128,6 +130,8 @@ impl RedisSubscription {
 #[js_class]
 pub struct RedisClient {
     url: String,
+    /// The script chose the URL, so the host's network guard is asked about it.
+    from_script: bool,
     conn: Rc<RefCell<Option<redis::aio::MultiplexedConnection>>>,
     namespace: RedisNamespace,
     /// Active subscriptions tracked so `client.close()` can tear them down.
@@ -178,6 +182,7 @@ impl RedisClient {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            from_script: false,
             conn: Rc::new(RefCell::new(None)),
             namespace: RedisNamespace::None,
             subs: Rc::new(RefCell::new(HashMap::new())),
@@ -224,19 +229,92 @@ impl RedisClient {
             }
         }
 
-        let client = Client::open(self.url.as_str()).map_err(|e| {
-            HostError::new("E_INVALID_ARG", format!("Invalid Redis URL: {}", e))
-                .with_name("TypeError")
-        })?;
-
-        let conn = client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(|e| HostError::new("E_IO", format!("Failed to connect to Redis: {}", e)))?;
+        let conn = self
+            .open("Failed to connect to Redis", |client| {
+                client.get_multiplexed_async_connection().boxed_local()
+            })
+            .await?;
 
         *self.conn.borrow_mut() = Some(conn.clone());
         Ok(conn)
     }
+
+    /// Opens a connection to whichever address is ready first.
+    async fn open<T: 'static>(
+        &self,
+        failure: &str,
+        connect: impl for<'a> Fn(&'a Client) -> LocalBoxFuture<'a, RedisResult<T>>,
+    ) -> JSResult<T> {
+        let clients = self.clients().await?;
+        let (connection, _) = select_ok(clients.iter().map(connect))
+            .await
+            .map_err(|e| HostError::new("E_IO", format!("{failure}: {e}")))?;
+        Ok(connection)
+    }
+
+    /// One client, or one per address when the host judges addresses: the name is not resolved
+    /// again after its check.
+    async fn clients(&self) -> JSResult<Vec<Client>> {
+        let client = Client::open(self.url.as_str()).map_err(invalid_url)?;
+        if !self.from_script {
+            return Ok(vec![client]);
+        }
+
+        let info = client.get_connection_info().clone();
+        let host = match info.addr() {
+            ConnectionAddr::Tcp(host, _) | ConnectionAddr::TcpTls { host, .. } => {
+                host.to_ascii_lowercase()
+            }
+            // A Unix socket is on this device.
+            _ => "localhost".to_owned(),
+        };
+        let port = match info.addr() {
+            ConnectionAddr::Tcp(_, port) | ConnectionAddr::TcpTls { port, .. } => *port,
+            _ => 0,
+        };
+        let authority = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        let uri: Uri = format!("redis://{authority}:{port}/")
+            .parse()
+            .map_err(invalid_url)?;
+        rong::network::check_access(&authority)?;
+        let Some(guard) = rong::network::runtime_guard() else {
+            return Ok(vec![client]);
+        };
+
+        let addresses =
+            resolve_guarded(guard.as_ref(), &uri)
+                .await
+                .map_err(|e| match e.kind() {
+                    HttpErrorKind::AccessDenied => {
+                        HostError::new(rong::error::E_PERMISSION_DENIED, e.message())
+                    }
+                    _ => HostError::new("E_IO", format!("Failed to connect to Redis: {e}")),
+                })?;
+        match info.addr() {
+            ConnectionAddr::Tcp(..) => addresses
+                .into_iter()
+                .map(|address| {
+                    let pinned = ConnectionAddr::Tcp(address.to_string(), port);
+                    Client::open(info.clone().set_addr(pinned)).map_err(|e| invalid_url(e).into())
+                })
+                .collect(),
+            ConnectionAddr::Unix(_) => Ok(vec![client]),
+            // TLS needs the name to check the certificate, and redis would resolve it again.
+            _ => Err(HostError::new(
+                rong::error::E_NOT_SUPPORTED,
+                "Redis over TLS is not available under this host's network guard",
+            )
+            .into()),
+        }
+    }
+}
+
+fn invalid_url(error: impl std::fmt::Display) -> HostError {
+    HostError::new("E_INVALID_ARG", format!("Invalid Redis URL: {error}")).with_name("TypeError")
 }
 
 #[js_class]
@@ -250,7 +328,10 @@ impl RedisClient {
             )
             .with_name("TypeError")
         })?;
-        Ok(Self::new(url))
+        Ok(Self {
+            from_script: true,
+            ..Self::new(url)
+        })
     }
 
     /// Explicitly connect to the Redis server.
@@ -606,14 +687,11 @@ impl RedisClient {
         let logical_channel = channel;
         let channel = self.prefixed_name(&ctx, &logical_channel)?;
 
-        let client = Client::open(self.url.as_str()).map_err(|e| {
-            HostError::new("E_INVALID_ARG", format!("Invalid Redis URL: {}", e))
-                .with_name("TypeError")
-        })?;
-
-        let mut pubsub = client.get_async_pubsub().await.map_err(|e| {
-            HostError::new("E_IO", format!("Failed to open PubSub connection: {}", e))
-        })?;
+        let mut pubsub = self
+            .open("Failed to open PubSub connection", |client| {
+                client.get_async_pubsub().boxed_local()
+            })
+            .await?;
 
         pubsub
             .subscribe(&channel)

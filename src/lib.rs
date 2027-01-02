@@ -1,3 +1,5 @@
+pub mod network;
+
 #[doc(hidden)]
 pub use rong_core::calls_after_close;
 pub use rong_core::err_data;

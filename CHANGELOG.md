@@ -8,13 +8,28 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Added
 
-- `rong_http::NetworkAccessGuard::runtime_guard`: the part of a host's policy
-  that judges URLs and the addresses an allowed domain resolves to, for `fetch`
-  and `Rong.SSE`. Until a host implements it, both check domains only.
+- `NetworkAccessGuard::runtime_guard`: the part of a host's policy that judges
+  URLs and the addresses an allowed domain resolves to. Until a host implements
+  it, domains alone are checked.
+- `rong::network` holds the guard of a JS thread, for every module that connects
+  for a script. `rong_http` still exports the same names.
+- `NetworkAccessGuard::worker_guard`: the guard of the workers a script starts.
+- `rong_rt::http::resolve_guarded`, for clients that open their own connections.
 - `rong_rt::http::sync_scope_network_access_guard`, for `sse::connect_sse`.
+
+### Changed
+
+- Under a guard, workers have no network access until the guard's `worker_guard`
+  or the worker initializer gives them some. They had all of it.
 
 ### Fixed
 
+- `Rong.S3Client` and `Rong.RedisClient` never asked the host's guard, so a
+  script could connect anywhere through them. A client the host made and
+  injected stays unjudged.
+- A script could point a host-made `S3Client` at another server, and have it
+  send requests signed with the host's credentials, by passing options with an
+  accessor or a proxy.
 - `NetworkAccessGuard::check_resolved_address` is asked again. The request had
   moved to another task, away from the guard, so a name that resolved into the
   local network was connected to, by requests, downloads, uploads and SSE.

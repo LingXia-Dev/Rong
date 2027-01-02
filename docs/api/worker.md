@@ -88,4 +88,5 @@ Global APIs available inside worker scripts:
 - Each worker runs in a **dedicated OS thread** with its own JS engine instance
 - Messages are JSON-serialized — **no shared memory**
 - Workers have `console` by default; other modules can be configured via `rong_worker::set_initializer`
+- Under a host's network guard, a worker has the network access the host gives its workers, or none
 - After `terminate()`, the worker stops processing new messages and cannot be reused

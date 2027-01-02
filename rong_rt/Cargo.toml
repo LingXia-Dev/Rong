@@ -14,7 +14,7 @@ documentation = "https://docs.rs/rong_rt"
 readme = "README.md"
 
 [dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
 http = { workspace = true }
 bytes = { workspace = true }
 http-body-util = { workspace = true }
@@ -34,7 +34,6 @@ tower-service = "0.3"
 
 [dev-dependencies]
 axum = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
 tempfile = "3"
 flate2 = { workspace = true }
 

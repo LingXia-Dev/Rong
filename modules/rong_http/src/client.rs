@@ -19,7 +19,7 @@ impl NetworkAccessGuard for FetchNetworkAccessGuard {
         let host = uri
             .host()
             .ok_or_else(|| HttpError::access_denied("Network access denied: URL has no host"))?;
-        crate::security::grant_network_access(host)
+        rong::network::check_access(host)
             .map_err(|err| HttpError::access_denied(err.to_string()))?;
         match &self.runtime {
             Some(guard) => guard.check_access(uri),
@@ -46,7 +46,7 @@ pub(crate) async fn send_fetch_request(
         RequestOptions::new()
             .with_abort_opt(abort_rx)
             .with_network_access_guard(Arc::new(FetchNetworkAccessGuard {
-                runtime: crate::security::runtime_guard(),
+                runtime: rong::network::runtime_guard(),
             })),
     )
     .await

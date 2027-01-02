@@ -6,6 +6,14 @@ pub(crate) trait S3ConfigOverlay {
     fn apply_to_config(&self, config: &mut S3Config);
 }
 
+/// Who chose where a client connects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndpointOwner {
+    /// The host's network guard is asked before each request.
+    Script,
+    Host,
+}
+
 /// S3 configuration: credentials + bucket + endpoint.
 #[derive(Clone, Debug)]
 pub struct S3Config {

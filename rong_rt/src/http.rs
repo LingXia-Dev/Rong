@@ -225,15 +225,43 @@ pub(crate) fn check_address(
         .map_err(refusal)
 }
 
+/// The host of `uri`, an IPv6 address without its brackets.
+fn bare_host(uri: &Uri) -> &str {
+    let host = uri.host().unwrap_or_default();
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
 fn check_url(guard: &dyn NetworkAccessGuard, uri: &Uri) -> Result<(), HttpError> {
     guard.check_access(uri).map_err(refusal)?;
     // The connector does not resolve an IP literal.
-    let host = uri.host().unwrap_or_default();
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = bare_host(uri);
     match host.parse() {
         Ok(address) => check_address(guard, host, address),
         Err(_) => Ok(()),
     }
+}
+
+/// The addresses of `uri`'s host, for a client that opens its own connections: `guard` is asked
+/// about the URL and each address, as for a request. Connect to one of them, not to the name,
+/// which may resolve elsewhere the next time.
+pub async fn resolve_guarded(
+    guard: &dyn NetworkAccessGuard,
+    uri: &Uri,
+) -> Result<Vec<IpAddr>, HttpError> {
+    check_url(guard, uri)?;
+    let host = bare_host(uri);
+    let addresses: Vec<IpAddr> = tokio::net::lookup_host((host, 0))
+        .await
+        .map_err(|error| HttpError::from(format!("cannot resolve {host}: {error}")))?
+        .map(|address| address.ip())
+        .collect();
+    if addresses.is_empty() {
+        return Err(HttpError::from(format!("{host} has no address")));
+    }
+    for address in &addresses {
+        check_address(guard, host, *address)?;
+    }
+    Ok(addresses)
 }
 
 fn check_network_access(

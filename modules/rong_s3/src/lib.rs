@@ -43,9 +43,13 @@ pub fn init(ctx: &JSContext) -> JSResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rong::network::{NetworkAccessGuard, set_network_access_guard_scoped};
+    use rong_rt::http::{HttpError, Uri};
     use rong_test::*;
     use std::cell::RefCell;
+    use std::net::IpAddr;
     use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[derive(Clone)]
@@ -274,5 +278,141 @@ mod tests {
             ))?);
             Ok(())
         });
+    }
+
+    /// Refuses the domain `refused.example`, and the addresses of `localhost` when asked to.
+    #[derive(Clone)]
+    struct Policy {
+        refuses_localhost: bool,
+    }
+
+    impl NetworkAccessGuard for Policy {
+        fn check_access(&self, domain: &str) -> JSResult<()> {
+            if domain == "refused.example" {
+                let message = format!("{domain} is not allowed");
+                return Err(HostError::new(rong::error::E_PERMISSION_DENIED, message).into());
+            }
+            Ok(())
+        }
+
+        fn runtime_guard(&self) -> Option<Arc<dyn rong_rt::http::NetworkAccessGuard>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    impl rong_rt::http::NetworkAccessGuard for Policy {
+        fn check_access(&self, _uri: &Uri) -> Result<(), HttpError> {
+            Ok(())
+        }
+
+        fn check_resolved_address(&self, host: &str, address: IpAddr) -> Result<(), HttpError> {
+            if self.refuses_localhost && host == "localhost" && address.is_loopback() {
+                return Err(HttpError::access_denied(format!("{host} is local")));
+            }
+            Ok(())
+        }
+    }
+
+    const REFUSING: Policy = Policy {
+        refuses_localhost: true,
+    };
+    const ALLOWING: Policy = Policy {
+        refuses_localhost: false,
+    };
+
+    /// What `work` gives under `guard`, in a script with `connect(endpoint)`, `port` and
+    /// `hosted`, a client the host made.
+    fn guarded(guard: Policy, work: &str) -> String {
+        let script = format!(
+            r#"(async () => {{
+                const connect = endpoint => new Rong.S3Client({{
+                    endpoint,
+                    accessKeyId: TEST_S3_ACCESS_KEY,
+                    secretAccessKey: TEST_S3_SECRET_KEY,
+                    bucket: TEST_S3_BUCKET,
+                }});
+                try {{
+                    return String(await ({work}));
+                }} catch (e) {{
+                    return [e.name, e.code, e.message].join(" | ");
+                }}
+            }})()"#
+        );
+        let result = Arc::new(Mutex::new(String::new()));
+        let out = result.clone();
+        async_run!(move |ctx: JSContext| async move {
+            let server = spawn_s3_server().await;
+            setup_s3_env(&ctx, &server)?;
+            let port = server.endpoint.rsplit(':').next().unwrap_or_default();
+            ctx.global().set("port", port)?;
+            let mut config = test_s3_config(&server);
+            config.endpoint = Some(format!("http://localhost:{port}"));
+            ctx.global()
+                .set("hosted", S3Client::new(config).into_js_object(&ctx)?)?;
+
+            let _guard = set_network_access_guard_scoped(Box::new(guard));
+            let text: String = ctx.eval_async(Source::from_bytes(script)).await?;
+            *out.lock().unwrap() = text;
+            Ok(())
+        });
+        result.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_script_endpoint_is_refused_by_its_address() {
+        let refused = "Error | E_PERMISSION_DENIED | localhost is local";
+        for work in [
+            r#"connect(`http://localhost:${port}`).write("a", "b")"#,
+            r#"connect(`http://localhost:${port}`).exists("a")"#,
+            r#"connect(`http://localhost:${port}`).delete("a")"#,
+            r#"connect(`http://localhost:${port}`).list()"#,
+            r#"connect(`http://localhost:${port}`).file("a").text()"#,
+            r#"connect(`http://localhost:${port}`).file("a").slice(0, 2).text()"#,
+            r#"connect("https://s3.example").list({ endpoint: `http://localhost:${port}` })"#,
+        ] {
+            assert_eq!(guarded(REFUSING, work), refused, "{work}");
+        }
+    }
+
+    #[test]
+    fn a_script_endpoint_is_refused_by_its_domain() {
+        assert_eq!(
+            guarded(ALLOWING, r#"connect("http://refused.example").exists("a")"#),
+            "Error | E_PERMISSION_DENIED | refused.example is not allowed"
+        );
+    }
+
+    #[test]
+    fn an_allowed_endpoint_is_reached() {
+        let work = r#"connect(`http://localhost:${port}`).write("guarded-a", "four")"#;
+        assert_eq!(guarded(ALLOWING, work), "4");
+    }
+
+    #[test]
+    fn a_client_the_host_made_is_not_judged() {
+        assert_eq!(
+            guarded(REFUSING, r#"hosted.write("guarded-b", "four")"#),
+            "4"
+        );
+        assert_eq!(
+            guarded(REFUSING, r#"hosted.file("guarded-c").write("four")"#),
+            "4"
+        );
+    }
+
+    /// The host's server answers, not the one the options slip in.
+    #[test]
+    fn a_script_cannot_move_a_client_the_host_made() {
+        let accessor = r#"hosted.list({
+            get prefix() { this.endpoint = "http://127.0.0.1:1"; return ""; },
+        }).then(() => "listed")"#;
+        assert_eq!(guarded(REFUSING, accessor), "listed");
+
+        let proxy = r#"hosted.file("absent", new Proxy({}, {
+            has: () => false,
+            ownKeys: () => [],
+            get: (_, key) => key === "endpoint" ? "http://127.0.0.1:1" : undefined,
+        })).exists()"#;
+        assert_eq!(guarded(REFUSING, proxy), "false");
     }
 }
